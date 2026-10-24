@@ -16,6 +16,14 @@ class ExampleRobolectricTest {
   fun `read string from context`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val appName = context.getString(R.string.app_name)
-    assertEquals("My Application", appName)
+    assertEquals("OmniAgent", appName)
+  }
+
+  @Test
+  fun `verify personas loaded correctly`() {
+    val personas = com.example.data.model.Personas.ALL
+    assertTrue(personas.isNotEmpty())
+    val companion = com.example.data.model.Personas.getById("sierra-companion")
+    assertEquals("Sierra (Companion)", companion.name)
   }
 }
