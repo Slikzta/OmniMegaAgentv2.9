@@ -38,16 +38,17 @@ export default function LiveVoice() {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
   const [micRms, setMicRms] = useState(0);
+  const VOICE_THRESHOLD = 0.01;
   const MUTE_MIC_DURING_PLAYBACK = false;
   const isThinkingRef = useRef<boolean>(false);
   const workletChunkCountRef = useRef<number>(0);
   const audioSendCountRef = useRef<number>(0);
-  const lastVoiceActiveTimeRef = useRef<number>(0);
-  const voiceHangoverUntilRef = useRef<number>(0);
-  const speechStartTimeRef = useRef<number>(0);
+  const chunksReceivedCountRef = useRef<number>(0);
+  const chunksSentCountRef = useRef<number>(0);
+  const chunksDroppedCountRef = useRef<number>(0);
+  const peakRms20Ref = useRef<number>(0);
   const speechStartWhileSpeakingTimeRef = useRef<number>(0);
   const belowThresholdSinceRef = useRef<number>(0);
-  const preRollBufferRef = useRef<ArrayBuffer[]>([]);
   const isVoiceActiveRef = useRef<boolean>(false);
   const firstTranscriptLoggedRef = useRef<boolean>(false);
   const firstAudioLoggedRef = useRef<boolean>(false);
@@ -909,7 +910,7 @@ ${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult compa
                   startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
                   endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
                   prefixPaddingMs: 300,
-                  silenceDurationMs: 800,
+                  silenceDurationMs: 600,
                 },
               },
               systemInstruction: {
@@ -919,6 +920,7 @@ ${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult compa
               },
             },
           };
+          addDebugLog('Diag', `[Diag] LiveWS setup payload: ${JSON.stringify(setupMessage)}`);
           try {
             ws.send(JSON.stringify(setupMessage));
           } catch (sendErr: any) {
@@ -956,6 +958,33 @@ ${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult compa
               serverSubKeys = ` (serverContent: [${Object.keys(parsed.serverContent).join(', ')}])`;
             }
             addDebugLog('Diag', `[Diag] Server message keys: [${topKeys.join(', ')}]${serverSubKeys}`);
+
+            // Log full JSON (truncated to 300 chars) of every non-audio server message
+            const hasAudioPart = Boolean(parsed.serverContent?.modelTurn?.parts?.some((p: any) => p?.inlineData?.data));
+            if (!hasAudioPart) {
+              const truncatedJson = dataStr.length > 300 ? dataStr.slice(0, 300) + '...' : dataStr;
+              addDebugLog('Diag', `[Diag] Non-audio server message: ${truncatedJson}`);
+            }
+
+            // Handle voiceActivity start/end for the UI "hearing" state
+            const va = parsed.voiceActivity || parsed.serverContent?.voiceActivity;
+            if (va) {
+              const actType = String(va.activityType || va.voiceActivityType || va.type || (va.startOfSpeech ? 'START' : (va.endOfSpeech ? 'END' : '')));
+              addDebugLog('Diag', `[Diag] voiceActivity event: ${JSON.stringify(va)}`);
+              if (actType.includes('START') || va.startOfSpeech === true || va.active === true) {
+                setUserSpeechDetected(true);
+                setIsThinking(false);
+                isThinkingRef.current = false;
+              } else if (actType.includes('END') || va.endOfSpeech === true || va.active === false) {
+                setUserSpeechDetected(false);
+                userSpeechEndTimeRef.current = Date.now();
+              }
+            }
+
+            // Handle sessionResumptionUpdate
+            if (parsed.sessionResumptionUpdate) {
+              addDebugLog('Diag', `[Diag] sessionResumptionUpdate: ${JSON.stringify(parsed.sessionResumptionUpdate)}`);
+            }
 
             if (parsed.goAway) {
               addDebugLog('Diag', `[Diag] Server sent goAway: ${JSON.stringify(parsed.goAway)}`);
@@ -1421,7 +1450,12 @@ ${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult compa
   const startSession = async () => {
     const sessionStartTime = new Date().toISOString();
     addDebugLog('Session', `Starting voice session... [${sessionStartTime}]`);
+    addDebugLog('Diag', `[Diag] Session start: VOICE_THRESHOLD=${VOICE_THRESHOLD}`);
     console.log(`[Session] Starting voice session... [${sessionStartTime}]`);
+    chunksReceivedCountRef.current = 0;
+    chunksSentCountRef.current = 0;
+    chunksDroppedCountRef.current = 0;
+    peakRms20Ref.current = 0;
     setIsConnecting(true);
     setConnectionError(null);
 
@@ -2359,9 +2393,15 @@ ${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult compa
   };
 
   const sendRawAudioChunk = (pcmBuffer: ArrayBuffer) => {
-    if (mode === 'push' && !isPushing) return;
+    if (mode === 'push' && !isPushing) {
+      chunksDroppedCountRef.current++;
+      return;
+    }
     const ws = liveWsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN || !liveWsReadyRef.current) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !liveWsReadyRef.current) {
+      chunksDroppedCountRef.current++;
+      return;
+    }
 
     let binary = '';
     const bytes = new Uint8Array(pcmBuffer);
@@ -2382,62 +2422,58 @@ ${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult compa
         }
       }));
 
+      chunksSentCountRef.current++;
       audioSendCountRef.current++;
-      const sendCount = audioSendCountRef.current;
+      const sendCount = chunksSentCountRef.current;
       if (sendCount === 1) {
         addDebugLog('Diag', `[Diag] ws.send 1st audio chunk: shape=realtimeInput.audio, readyState=${ws.readyState}, base64Len=${base64Data.length}`);
       } else if (sendCount % 20 === 0) {
         addDebugLog('Diag', `[Diag] ws.send audio chunk #${sendCount}: shape=realtimeInput.audio, readyState=${ws.readyState}, base64Len=${base64Data.length}`);
       }
     } catch (sendErr: any) {
+      chunksDroppedCountRef.current++;
       console.warn("[LiveWS:MicStream] Failed sending audio chunk:", sendErr);
       addDebugLog('Diag', `[Diag] ws.send error: ${sendErr?.message || String(sendErr)}`);
     }
   };
 
   const handleIncomingPcmChunk = (pcmBuffer: ArrayBuffer) => {
+    chunksReceivedCountRef.current++;
     workletChunkCountRef.current++;
-    const chunkIdx = workletChunkCountRef.current;
+    const chunkIdx = chunksReceivedCountRef.current;
     const pcm16 = new Int16Array(pcmBuffer);
     const rms = computeRms(pcm16);
 
-    // [Diag] First worklet chunk byte length, then every 20th with RMS
+    // Track peak RMS over each 20-chunk window
+    if (rms > peakRms20Ref.current) {
+      peakRms20Ref.current = rms;
+    }
+
+    // [Diag] First worklet chunk, then every 20th with PEAK RMS over the 20-chunk window + stats
     if (chunkIdx === 1) {
-      addDebugLog('Diag', `[Diag] Worklet 1st chunk received: ${pcmBuffer.byteLength} bytes`);
+      addDebugLog('Diag', `[Diag] Worklet 1st chunk received: ${pcmBuffer.byteLength} bytes, RMS=${rms.toFixed(4)}`);
     } else if (chunkIdx % 20 === 0) {
-      addDebugLog('Diag', `[Diag] Worklet chunk #${chunkIdx}: ${pcmBuffer.byteLength} bytes, RMS=${rms.toFixed(4)}`);
+      addDebugLog(
+        'Diag',
+        `[Diag] Audio stats (chunk #${chunkIdx}): peakRMS_last20=${peakRms20Ref.current.toFixed(4)}, received=${chunkIdx}, sent=${chunksSentCountRef.current}, dropped=${chunksDroppedCountRef.current}`
+      );
+      peakRms20Ref.current = 0;
     }
 
     // Bind live chunk RMS to state for mic pulse animation
     setMicRms(rms);
 
     const now = Date.now();
-    const VOICE_THRESHOLD = 0.03;
     const isAboveThreshold = rms >= VOICE_THRESHOLD;
 
+    // Barge-in rule (~300ms sustained speech) strictly for deciding when to flush Sierra's playback, not for sending audio
     if (isAboveThreshold) {
-      belowThresholdSinceRef.current = 0;
-      if (!isVoiceActiveRef.current) {
-        if (speechStartTimeRef.current === 0) {
-          speechStartTimeRef.current = now;
-        }
-        isVoiceActiveRef.current = true;
-        setUserSpeechDetected(true);
-        setIsThinking(false);
-        isThinkingRef.current = false;
-        firstTranscriptLoggedRef.current = false;
-        firstAudioLoggedRef.current = false;
-      }
-      lastVoiceActiveTimeRef.current = now;
-      voiceHangoverUntilRef.current = now + 500; // ~500ms hangover
-
-      // Barge-in check: require sustained speech (~300ms) before treating mic input as barge-in
       if (isSpeakingRef.current || activeSourcesRef.current.length > 0) {
         if (speechStartWhileSpeakingTimeRef.current === 0) {
           speechStartWhileSpeakingTimeRef.current = now;
         }
         if (now - speechStartWhileSpeakingTimeRef.current >= 300) {
-          addDebugLog('Diag', `[Diag] Sustained user speech detected during playback (${now - speechStartWhileSpeakingTimeRef.current}ms). Triggering barge-in.`);
+          addDebugLog('Diag', `[Diag] Sustained user speech detected during playback (${now - speechStartWhileSpeakingTimeRef.current}ms). Triggering barge-in flush.`);
           stopPlayback();
           speechStartWhileSpeakingTimeRef.current = 0;
         }
@@ -2445,45 +2481,35 @@ ${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult compa
         speechStartWhileSpeakingTimeRef.current = 0;
       }
     } else {
-      // Below threshold
       speechStartWhileSpeakingTimeRef.current = 0;
+    }
+
+    // Fallback UI hearing state based on client RMS if server voiceActivity is not yet emitted
+    if (isAboveThreshold) {
+      belowThresholdSinceRef.current = 0;
+      if (!isVoiceActiveRef.current) {
+        isVoiceActiveRef.current = true;
+        setUserSpeechDetected(true);
+      }
+      userSpeechEndTimeRef.current = now;
+    } else {
       if (belowThresholdSinceRef.current === 0) {
         belowThresholdSinceRef.current = now;
       }
-
-      // Return to "listening" after ~700ms below voice threshold
       if (isVoiceActiveRef.current && (now - belowThresholdSinceRef.current >= 700)) {
         isVoiceActiveRef.current = false;
         setUserSpeechDetected(false);
-        userSpeechEndTimeRef.current = lastVoiceActiveTimeRef.current > 0 ? lastVoiceActiveTimeRef.current : now;
-        speechStartTimeRef.current = 0;
       }
     }
 
-    // Drop mic chunks during playback if MUTE_MIC_DURING_PLAYBACK is true
+    // Drop mic chunks during playback only if MUTE_MIC_DURING_PLAYBACK is true (default false)
     if (MUTE_MIC_DURING_PLAYBACK && (isSpeakingRef.current || activeSourcesRef.current.length > 0)) {
+      chunksDroppedCountRef.current++;
       return;
     }
 
-    // Audio transmission with ~300ms pre-roll and ~500ms hangover
-    const inSpeechOrHangover = isVoiceActiveRef.current || (now < voiceHangoverUntilRef.current);
-
-    if (inSpeechOrHangover) {
-      // Flush pre-roll buffer if non-empty
-      if (preRollBufferRef.current.length > 0) {
-        for (const preChunk of preRollBufferRef.current) {
-          sendRawAudioChunk(preChunk);
-        }
-        preRollBufferRef.current = [];
-      }
-      sendRawAudioChunk(pcmBuffer);
-    } else {
-      // Buffer circular ~300ms pre-roll (3 chunks of ~100ms)
-      preRollBufferRef.current.push(pcmBuffer.slice(0));
-      if (preRollBufferRef.current.length > 3) {
-        preRollBufferRef.current.shift();
-      }
-    }
+    // STREAM CONTINUOUSLY: send EVERY worklet chunk to Gemini Live after setupComplete, silence included
+    sendRawAudioChunk(pcmBuffer);
   };
 
   const startAudioCapture = async () => {
@@ -2499,6 +2525,13 @@ ${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult compa
         },
       });
       mediaStreamRef.current = stream;
+
+      // [Diag] Log getUserMedia track getSettings(), muted, enabled, and readyState on session start
+      const audioTrack = stream.getAudioTracks()[0];
+      if (audioTrack) {
+        const settings = audioTrack.getSettings ? JSON.stringify(audioTrack.getSettings()) : '{}';
+        addDebugLog('Diag', `[Diag] getUserMedia track: getSettings()=${settings}, muted=${audioTrack.muted}, enabled=${audioTrack.enabled}, readyState=${audioTrack.readyState}`);
+      }
 
       const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
       if (!micAudioContextRef.current || micAudioContextRef.current.state === 'closed') {
