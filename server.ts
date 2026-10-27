@@ -107,7 +107,8 @@ async function startServer() {
       gemini: {
         id: "gemini",
         name: "Google Gemini",
-        selectedModel: store.configs.gemini?.selectedModel || "gemini-3-flash-preview",
+        selectedModel: store.configs.gemini?.selectedModel || "gemini-3.5-flash-lite",
+        customModel: (store.configs.gemini as any)?.customModel || "",
         hasKey: Boolean(store.configs.gemini?.apiKey || process.env.GEMINI_API_KEY),
         isEnvKey: Boolean(!store.configs.gemini?.apiKey && process.env.GEMINI_API_KEY),
         contentCapability: PROVIDER_CONTENT_CAPABILITIES.gemini,
@@ -125,6 +126,7 @@ async function startServer() {
         id: "openai",
         name: "OpenAI",
         selectedModel: store.configs.openai?.selectedModel || "gpt-4o",
+        customModel: (store.configs.openai as any)?.customModel || "",
         baseUrl: store.configs.openai?.baseUrl || "https://api.openai.com/v1",
         hasKey: Boolean(store.configs.openai?.apiKey),
         contentCapability: PROVIDER_CONTENT_CAPABILITIES.openai,
@@ -142,6 +144,7 @@ async function startServer() {
         id: "anthropic",
         name: "Anthropic Claude",
         selectedModel: store.configs.anthropic?.selectedModel || "claude-3-7-sonnet-latest",
+        customModel: (store.configs.anthropic as any)?.customModel || "",
         baseUrl: store.configs.anthropic?.baseUrl || "https://api.anthropic.com/v1",
         hasKey: Boolean(store.configs.anthropic?.apiKey),
         contentCapability: PROVIDER_CONTENT_CAPABILITIES.anthropic,
@@ -159,6 +162,7 @@ async function startServer() {
         id: "custom",
         name: "Custom OpenAI-Compatible",
         selectedModel: store.configs.custom?.selectedModel || "llama-3.3-70b-versatile",
+        customModel: (store.configs.custom as any)?.customModel || "",
         baseUrl: store.configs.custom?.baseUrl || "https://api.groq.com/openai/v1",
         hasKey: Boolean(store.configs.custom?.apiKey),
         contentCapability: PROVIDER_CONTENT_CAPABILITIES.custom,
@@ -176,6 +180,7 @@ async function startServer() {
         id: "ollama",
         name: "Ollama (Local/Host)",
         selectedModel: store.configs.ollama?.selectedModel || "llama3.2",
+        customModel: (store.configs.ollama as any)?.customModel || "",
         baseUrl: store.configs.ollama?.baseUrl || "http://localhost:11434",
         hasKey: true, // Ollama does not require key
         contentCapability: PROVIDER_CONTENT_CAPABILITIES.ollama,
@@ -201,7 +206,7 @@ async function startServer() {
   app.post(["/api/providers/config", "/api/providers/save"], (req, res) => {
     const sId = getClientSessionId(req);
     const store = getSessionStore(sId);
-    const { activeProvider, providerId, apiKey, model, baseUrl } = req.body;
+    const { activeProvider, providerId, apiKey, model, customModel, baseUrl } = req.body;
 
     if (activeProvider && ["gemini", "openai", "anthropic", "custom", "ollama"].includes(activeProvider)) {
       (serverProviderStore[sId] as any)._activeProvider = activeProvider;
@@ -209,9 +214,10 @@ async function startServer() {
 
     if (providerId && store.configs[providerId]) {
       if (model !== undefined) store.configs[providerId].selectedModel = model;
+      if (customModel !== undefined) (store.configs[providerId] as any).customModel = customModel;
       if (baseUrl !== undefined) store.configs[providerId].baseUrl = baseUrl;
-      if (apiKey !== undefined && apiKey !== "") {
-        store.configs[providerId].apiKey = apiKey;
+      if (apiKey !== undefined && apiKey.trim() !== "") {
+        store.configs[providerId].apiKey = apiKey.trim();
       }
     }
 

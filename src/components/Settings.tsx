@@ -103,12 +103,16 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   // Save status
   const [isSaving, setIsSaving] = useState(false);
 
-  const loadConfig = async () => {
+  const loadConfig = async (preferredProviderId?: string) => {
     setIsLoading(true);
     try {
       const data = await getProvidersConfig();
       setConfig(data);
-      setSelectedProviderId(data.activeProvider || 'gemini');
+      if (preferredProviderId) {
+        setSelectedProviderId(preferredProviderId);
+      } else {
+        setSelectedProviderId((prev) => prev || data.activeProvider || 'gemini');
+      }
     } catch (err: any) {
       console.error('Failed to load settings:', err);
       toast.error('Could not load AI provider configuration');
@@ -121,14 +125,32 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
     loadConfig();
   }, []);
 
-  // Update form inputs when selected provider changes
+  // Update form inputs automatically when selected provider changes
   useEffect(() => {
     if (!config || !selectedProviderId) return;
     const provider = config.providers[selectedProviderId];
     if (provider) {
-      setFormModel(provider.selectedModel || PROVIDER_METADATA[selectedProviderId]?.models[0]?.id || '');
-      setFormUrl(provider.baseUrl || PROVIDER_METADATA[selectedProviderId]?.defaultUrl || '');
-      setFormKey(''); // Don't prepopulate masked keys in plain text
+      const meta = PROVIDER_METADATA[selectedProviderId];
+      const isPreset = meta?.models.some((m) => m.id === provider.selectedModel);
+
+      if (isPreset) {
+        setFormModel(provider.selectedModel);
+        setCustomModelInput(provider.customModel || '');
+      } else if (provider.selectedModel && provider.selectedModel !== 'custom-model' && provider.selectedModel !== 'custom-ollama') {
+        // Saved model is a custom model ID
+        setFormModel(
+          selectedProviderId === 'custom' ? 'custom-model' :
+          selectedProviderId === 'ollama' ? 'custom-ollama' :
+          'custom-model'
+        );
+        setCustomModelInput(provider.selectedModel);
+      } else {
+        setFormModel(meta?.models[0]?.id || '');
+        setCustomModelInput(provider.customModel || '');
+      }
+
+      setFormUrl(provider.baseUrl || meta?.defaultUrl || '');
+      setFormKey(''); // Keep blank to avoid exposing credentials
       setTestResult(null);
       setShowKey(false);
     }
@@ -138,11 +160,15 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
     setIsTesting(true);
     setTestResult(null);
 
-    const modelToUse = customModelInput.trim() || (
-      formModel === 'custom-model' || formModel === 'custom-ollama' 
-        ? '' 
-        : formModel
-    );
+    const trimmedCustom = customModelInput.trim();
+    let modelToUse: string;
+    if (trimmedCustom) {
+      modelToUse = trimmedCustom;
+    } else if (formModel && formModel !== 'custom-model' && formModel !== 'custom-ollama') {
+      modelToUse = formModel;
+    } else {
+      modelToUse = PROVIDER_METADATA[selectedProviderId]?.models[0]?.id || '';
+    }
 
     try {
       const result = await testProviderConnection({
@@ -173,18 +199,24 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   const handleSaveAndActivate = async (setAsActive: boolean = true) => {
     setIsSaving(true);
     try {
-      const modelToUse = customModelInput.trim() || (
-        formModel === 'custom-model' || formModel === 'custom-ollama'
-          ? ''
-          : formModel
-      );
+      const trimmedCustom = customModelInput.trim();
+      let modelToUse: string;
+      if (trimmedCustom) {
+        modelToUse = trimmedCustom;
+      } else if (formModel && formModel !== 'custom-model' && formModel !== 'custom-ollama') {
+        modelToUse = formModel;
+      } else {
+        modelToUse = PROVIDER_METADATA[selectedProviderId]?.models[0]?.id || '';
+      }
 
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem('sierra_live_voice_endpoint', liveVoiceWsUrl.trim() || DEFAULT_LIVE_WEBSOCKET_URL);
-        if (customModelInput.trim()) {
-          localStorage.setItem('sierra_live_voice_custom_model', customModelInput.trim());
-        } else {
-          localStorage.removeItem('sierra_live_voice_custom_model');
+      if (selectedProviderId === 'gemini') {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('sierra_live_voice_endpoint', liveVoiceWsUrl.trim() || DEFAULT_LIVE_WEBSOCKET_URL);
+          if (trimmedCustom) {
+            localStorage.setItem('sierra_live_voice_custom_model', trimmedCustom);
+          } else {
+            localStorage.removeItem('sierra_live_voice_custom_model');
+          }
         }
       }
 
@@ -193,10 +225,11 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
         providerId: selectedProviderId,
         apiKey: formKey.trim() || undefined,
         model: modelToUse || undefined,
+        customModel: trimmedCustom || undefined,
         baseUrl: formUrl.trim() || undefined,
       });
 
-      await loadConfig();
+      await loadConfig(selectedProviderId);
       toast.success(
         setAsActive 
           ? `${PROVIDER_METADATA[selectedProviderId]?.name} set as active AI provider!` 
@@ -565,9 +598,21 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                       <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
                         API Key {metadata?.needsKey ? '(Required)' : '(Optional)'}
                       </label>
-                      {currentProvider?.isEnvKey && (
-                        <span className="text-[11px] text-green-400 flex items-center gap-1 font-medium">
+                      {currentProvider?.isEnvKey ? (
+                        <span className="text-[11px] text-green-400 flex items-center gap-1 font-medium bg-green-500/10 px-2.5 py-0.5 rounded-full border border-green-500/20">
                           <Check className="w-3 h-3" /> System Environment Key Configured
+                        </span>
+                      ) : currentProvider?.hasKey ? (
+                        <span className="text-[11px] text-emerald-400 flex items-center gap-1 font-medium bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/20">
+                          <ShieldCheck className="w-3 h-3" /> Saved & Configured (Protected)
+                        </span>
+                      ) : metadata?.needsKey ? (
+                        <span className="text-[11px] text-amber-400 flex items-center gap-1 font-medium bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20">
+                          <AlertCircle className="w-3 h-3" /> Key Needed
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-zinc-500">
+                          Optional / Local
                         </span>
                       )}
                     </div>
@@ -580,7 +625,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                           currentProvider?.isEnvKey
                             ? 'Using server GEMINI_API_KEY (leave empty or enter custom key)'
                             : currentProvider?.hasKey
-                            ? '•••••••••••••••••••••••• (Leave blank to keep existing)'
+                            ? '•••••••••••••••••••••••• (Leave blank to keep saved key)'
                             : 'Enter API key...'
                         }
                         className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-11 pr-10 font-mono text-xs"
@@ -593,9 +638,15 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                         {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
                     </div>
-                    <p className="text-[11px] text-zinc-500">
-                      Keys are protected server-side and never exposed in client bundles or public databases.
-                    </p>
+                    {currentProvider?.hasKey && !formKey ? (
+                      <p className="text-[11px] text-emerald-400/90 flex items-center gap-1.5 font-medium">
+                        <Check className="w-3.5 h-3.5" /> A secure key is stored for {metadata?.name}. Leave this field blank to keep it untouched.
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-zinc-500">
+                        Keys are protected securely and never exposed in plain-text client bundles.
+                      </p>
+                    )}
                   </div>
 
                   {/* Test Connection Result Box */}

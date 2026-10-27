@@ -139,6 +139,7 @@ export interface ProviderInfo {
   id: string;
   name: string;
   selectedModel: string;
+  customModel?: string;
   baseUrl?: string;
   hasKey: boolean;
   isEnvKey?: boolean;
@@ -336,6 +337,20 @@ export function getSelectedModelForProvider(providerId: string): string {
 export function getModelsForProvider(providerId: string): ModelOption[] {
   const meta = PROVIDER_METADATA[providerId];
   const list = meta?.models ? [...meta.models] : [];
+
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
+      if (rawConfig) {
+        const configMap = JSON.parse(rawConfig);
+        const custom = configMap[providerId]?.customModel;
+        if (custom && typeof custom === 'string' && custom.trim() && !list.some(m => m.id === custom.trim())) {
+          list.push({ id: custom.trim(), name: `${custom.trim()} (Custom)` });
+        }
+      }
+    } catch {}
+  }
+
   const currentSelected = getSelectedModelForProvider(providerId);
   if (
     currentSelected &&
@@ -439,20 +454,21 @@ export function useActiveProviderConfig() {
 }
 
 export async function getProvidersConfig(): Promise<ProvidersConfigResponse> {
-  if (Capacitor.isNativePlatform()) {
+  const keys = getNativeStoredKeys();
+  const rawConfig = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_CONFIG) : null;
+  const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
+  const active = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_KEY_ACTIVE)) || "gemini";
+
+  if (Capacitor.isNativePlatform() || (typeof window === 'undefined' && typeof process !== 'undefined')) {
     try {
-      const active = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_KEY_ACTIVE)) || "gemini";
-      const rawConfig = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_CONFIG) : null;
       const providers = getDefaultProvidersMap();
       if (rawConfig) {
-        const parsed = JSON.parse(rawConfig);
-        const keys = getNativeStoredKeys();
-        for (const [id, prov] of Object.entries(parsed as Record<string, Partial<ProviderInfo>>)) {
+        for (const [id, prov] of Object.entries(configMap as Record<string, Partial<ProviderInfo>>)) {
           if (providers[id]) {
             providers[id] = {
               ...providers[id],
               ...prov,
-              hasKey: Boolean(keys[id]),
+              hasKey: Boolean(keys[id] || (prov as any).apiKey),
             };
           }
         }
@@ -478,23 +494,39 @@ export async function getProvidersConfig(): Promise<ProvidersConfigResponse> {
   if (!res.ok) throw new Error(`Failed to load providers config: ${res.statusText}`);
   const json = await res.json();
 
+  // Merge server response with persistent client storage so local user customizations take precedence
+  const effectiveActive = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_KEY_ACTIVE)) || json.activeProvider || 'gemini';
+  const mergedProviders = { ...json.providers };
+
+  for (const [id, prov] of Object.entries(mergedProviders as Record<string, ProviderInfo>)) {
+    const local = configMap[id];
+    if (local) {
+      if (local.selectedModel) prov.selectedModel = local.selectedModel;
+      if (local.customModel) prov.customModel = local.customModel;
+      if (local.baseUrl) prov.baseUrl = local.baseUrl;
+      if (local.apiKey || keys[id]) prov.hasKey = true;
+    }
+  }
+
   // Synchronize active provider and models to client localStorage cache
-  if (typeof localStorage !== 'undefined' && json.activeProvider) {
+  if (typeof localStorage !== 'undefined') {
     try {
-      localStorage.setItem(STORAGE_KEY_ACTIVE, json.activeProvider);
-      const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
-      const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
-      for (const [id, prov] of Object.entries(json.providers || {})) {
+      localStorage.setItem(STORAGE_KEY_ACTIVE, effectiveActive);
+      for (const [id, prov] of Object.entries(mergedProviders as Record<string, ProviderInfo>)) {
         if (!configMap[id]) configMap[id] = {};
-        if ((prov as any).selectedModel) configMap[id].selectedModel = (prov as any).selectedModel;
-        if ((prov as any).baseUrl) configMap[id].baseUrl = (prov as any).baseUrl;
+        if (prov.selectedModel && !configMap[id].selectedModel) configMap[id].selectedModel = prov.selectedModel;
+        if (prov.customModel && !configMap[id].customModel) configMap[id].customModel = prov.customModel;
+        if (prov.baseUrl && !configMap[id].baseUrl) configMap[id].baseUrl = prov.baseUrl;
       }
       localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(configMap));
       emitProviderChange();
     } catch {}
   }
 
-  return json;
+  return {
+    activeProvider: effectiveActive,
+    providers: mergedProviders,
+  };
 }
 
 export async function saveProviderConfig(data: {
@@ -502,6 +534,7 @@ export async function saveProviderConfig(data: {
   providerId?: string;
   apiKey?: string;
   model?: string;
+  customModel?: string;
   baseUrl?: string;
 }): Promise<{ success: boolean; activeProvider: string }> {
   // Always update persistent client storage cache synchronously for instant UI reactivity
@@ -518,6 +551,7 @@ export async function saveProviderConfig(data: {
         const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
         if (!configMap[data.providerId]) configMap[data.providerId] = {};
         if (data.model !== undefined) configMap[data.providerId].selectedModel = data.model;
+        if (data.customModel !== undefined) configMap[data.providerId].customModel = data.customModel;
         if (data.baseUrl !== undefined) configMap[data.providerId].baseUrl = data.baseUrl;
         // Save the API key to the exact same persistent on-device storage object as the other settings
         if (data.apiKey !== undefined && data.apiKey.trim() !== '') {
@@ -534,7 +568,7 @@ export async function saveProviderConfig(data: {
   // Notify all UI subscribers immediately
   emitProviderChange();
 
-  if (Capacitor.isNativePlatform()) {
+  if (Capacitor.isNativePlatform() || (typeof window === 'undefined' && typeof process !== 'undefined')) {
     return { success: true, activeProvider: active };
   }
 
@@ -657,13 +691,19 @@ export async function testProviderConnection(data: {
   }
 
   try {
+    const keys = getNativeStoredKeys();
+    const effectiveKey = data.apiKey?.trim() || keys[data.providerId];
+    const payload = {
+      ...data,
+      apiKey: effectiveKey || undefined,
+    };
     const res = await fetch('/api/providers/test', {
       method: 'POST',
       headers: { 
         'Content-Type': 'application/json',
         'Accept': 'application/json',
       },
-      body: JSON.stringify(data),
+      body: JSON.stringify(payload),
     });
 
     const contentType = res.headers.get('content-type') || '';

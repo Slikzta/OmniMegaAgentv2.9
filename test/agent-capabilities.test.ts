@@ -1066,3 +1066,83 @@ test("Shared Provider and Model Selection Synchronization", async () => {
   assert.strictEqual(getSelectedModelForProvider("custom"), "llama-3.3-70b-versatile");
   assert.strictEqual(getSelectedModelForProvider("ollama"), "llama3.2");
 });
+
+test("Per-Provider Settings Persistence & Key Preservation", async () => {
+  const { 
+    saveProviderConfig, 
+    getProvidersConfig, 
+    STORAGE_KEY_CONFIG, 
+    STORAGE_KEY_ACTIVE 
+  } = await import("../src/lib/providers.ts");
+
+  // Mock localStorage for isolated lifecycle test
+  const storageMock: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (key: string) => storageMock[key] ?? null,
+    setItem: (key: string, val: string) => { storageMock[key] = String(val); },
+    removeItem: (key: string) => { delete storageMock[key]; },
+    clear: () => { Object.keys(storageMock).forEach(k => delete storageMock[k]); },
+  };
+
+  // 1. Save Gemini configuration with API key and specific model
+  await saveProviderConfig({
+    activeProvider: "gemini",
+    providerId: "gemini",
+    apiKey: "gemini-secret-test-key",
+    model: "gemini-3.8-flash",
+  });
+
+  // Verify Gemini stored in localStorage
+  let configMap = JSON.parse(storageMock[STORAGE_KEY_CONFIG] || "{}");
+  assert.strictEqual(configMap.gemini?.apiKey, "gemini-secret-test-key");
+  assert.strictEqual(configMap.gemini?.selectedModel, "gemini-3.8-flash");
+  assert.strictEqual(storageMock[STORAGE_KEY_ACTIVE], "gemini");
+
+  // 2. Switch to Custom provider with custom endpoint, custom model ID, and API key
+  await saveProviderConfig({
+    activeProvider: "custom",
+    providerId: "custom",
+    apiKey: "groq-custom-key-12345",
+    model: "deepseek-ai/DeepSeek-V3",
+    customModel: "deepseek-ai/DeepSeek-V3",
+    baseUrl: "https://api.together.xyz/v1",
+  });
+
+  configMap = JSON.parse(storageMock[STORAGE_KEY_CONFIG] || "{}");
+  assert.strictEqual(storageMock[STORAGE_KEY_ACTIVE], "custom");
+  assert.strictEqual(configMap.custom?.selectedModel, "deepseek-ai/DeepSeek-V3");
+  assert.strictEqual(configMap.custom?.customModel, "deepseek-ai/DeepSeek-V3");
+  assert.strictEqual(configMap.custom?.baseUrl, "https://api.together.xyz/v1");
+  assert.strictEqual(configMap.custom?.apiKey, "groq-custom-key-12345");
+
+  // 3. Confirm Gemini's settings were NOT overwritten or cleared when switching to Custom
+  assert.strictEqual(configMap.gemini?.apiKey, "gemini-secret-test-key");
+  assert.strictEqual(configMap.gemini?.selectedModel, "gemini-3.8-flash");
+
+  // 4. Save Gemini settings with BLANK apiKey (leaving password field empty)
+  // Must preserve previously saved "gemini-secret-test-key"
+  await saveProviderConfig({
+    providerId: "gemini",
+    apiKey: "", // Blank key field
+    model: "gemini-3.8-live",
+  });
+
+  configMap = JSON.parse(storageMock[STORAGE_KEY_CONFIG] || "{}");
+  assert.strictEqual(configMap.gemini?.apiKey, "gemini-secret-test-key", "Empty apiKey field must preserve previously saved key");
+  assert.strictEqual(configMap.gemini?.selectedModel, "gemini-3.8-live");
+
+  // 5. Confirm Custom settings are still fully intact after modifying Gemini
+  assert.strictEqual(configMap.custom?.selectedModel, "deepseek-ai/DeepSeek-V3");
+  assert.strictEqual(configMap.custom?.customModel, "deepseek-ai/DeepSeek-V3");
+  assert.strictEqual(configMap.custom?.baseUrl, "https://api.together.xyz/v1");
+  assert.strictEqual(configMap.custom?.apiKey, "groq-custom-key-12345");
+
+  // 6. Test getProvidersConfig restores both providers correctly
+  const fullConfig = await getProvidersConfig();
+  assert.strictEqual(fullConfig.providers.gemini.selectedModel, "gemini-3.8-live");
+  assert.strictEqual(fullConfig.providers.gemini.hasKey, true);
+  assert.strictEqual(fullConfig.providers.custom.selectedModel, "deepseek-ai/DeepSeek-V3");
+  assert.strictEqual(fullConfig.providers.custom.baseUrl, "https://api.together.xyz/v1");
+  assert.strictEqual(fullConfig.providers.custom.hasKey, true);
+});
+
