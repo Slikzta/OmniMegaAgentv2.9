@@ -978,5 +978,58 @@ test("Client-Side Content Mode Persistence and UI Connection", async () => {
   assert.ok(settingsCode.includes("sierra_custom_directives"), "Settings must support custom directives");
 });
 
+test("Live Voice System Instruction Parity with Persona & Custom Directives", async () => {
+  const fs = await import("node:fs");
+  const liveVoiceCode = fs.readFileSync("src/components/LiveVoice.tsx", "utf-8");
+
+  // 1. LiveVoice must use buildSierraSystemInstruction
+  assert.ok(liveVoiceCode.includes("buildSierraSystemInstruction"), "LiveVoice.tsx must import and call buildSierraSystemInstruction");
+
+  // 2. LiveVoice must retrieve selected persona and custom directives from localStorage
+  assert.ok(liveVoiceCode.includes("sierra_selected_persona"), "LiveVoice.tsx must read active persona from sierra_selected_persona");
+  assert.ok(liveVoiceCode.includes("sierra_custom_directives"), "LiveVoice.tsx must read custom directives from sierra_custom_directives");
+
+  // 3. LiveVoice setup must configure safetySettings from SIERRA_SAFETY_SETTINGS
+  assert.ok(liveVoiceCode.includes("safetySettings: SIERRA_SAFETY_SETTINGS"), "LiveVoice.tsx must include SIERRA_SAFETY_SETTINGS in setup message");
+});
+
+test("Live Voice Cache Invalidation on Content Mode & Persona Changes", async () => {
+  const fs = await import("node:fs");
+  const liveVoiceCode = fs.readFileSync("src/components/LiveVoice.tsx", "utf-8");
+
+  // Must track configuration fingerprint and invalidate stale sessions
+  assert.ok(liveVoiceCode.includes("liveWsConfigFingerprintRef"), "LiveVoice.tsx must track configuration fingerprint");
+  assert.ok(liveVoiceCode.includes("LiveWS:ConfigChange"), "LiveVoice.tsx must log LiveWS:ConfigChange when configuration changes");
+  assert.ok(liveVoiceCode.includes("LiveWS:ContentMode"), "LiveVoice.tsx must listen to contentMode changes and invalidate cached socket");
+});
+
+test("ChatInterface Selected Persona Persistence under sierra_selected_persona", async () => {
+  const fs = await import("node:fs");
+  const chatCode = fs.readFileSync("src/components/ChatInterface.tsx", "utf-8");
+
+  // Must read and write sierra_selected_persona in localStorage
+  assert.ok(chatCode.includes("localStorage.getItem('sierra_selected_persona')"), "ChatInterface must restore selected persona from localStorage");
+  assert.ok(chatCode.includes("localStorage.setItem('sierra_selected_persona'"), "ChatInterface must persist selected persona to localStorage");
+});
+
+test("Mature Mode Enhanced Expressive and Behavioral Directives", async () => {
+  const { buildSierraSystemInstruction } = await import("../src/lib/persona.ts");
+  const maturePrompt = buildSierraSystemInstruction("sierra-intimate", "mature");
+
+  // All 5 test-sensitive phrases preserved
+  assert.ok(maturePrompt.includes("MATURE & ADULT CONVERSATION (18+)"));
+  assert.ok(maturePrompt.includes("Consensual Adult Expression"));
+  assert.ok(maturePrompt.includes("No Unnecessary Restrictions or Refusals"));
+  assert.ok(maturePrompt.includes("Never lecture the user on ethics or morality"));
+  assert.ok(maturePrompt.includes("Ethical & Consent Safeguards"));
+
+  // Behavioral enhancements present
+  assert.ok(maturePrompt.includes("Expressive Engagement & Attraction"), "Must guide expressive engagement and attraction");
+  assert.ok(maturePrompt.includes("Contextual Tone & Pacing"), "Must guide contextual tone and pacing");
+  assert.ok(maturePrompt.includes("sensuality"), "Must support sensuality");
+  assert.ok(maturePrompt.includes("suggestive dialogue"), "Must support suggestive dialogue");
+});
+
+
 
 

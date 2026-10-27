@@ -392,7 +392,15 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   const [newTitle, setNewTitle] = useState("");
   const [isClearing, setIsClearing] = useState(false);
   const [isMultiTurn, setIsMultiTurn] = useState(true);
-  const [selectedPersonaId, setSelectedPersonaId] = useState('sierra-companion');
+  const [selectedPersonaId, setSelectedPersonaId] = useState<string>(() => {
+    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
+  });
+  const handlePersonaChange = (id: string) => {
+    setSelectedPersonaId(id);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('sierra_selected_persona', id);
+    }
+  };
   const [selectedModelId, setSelectedModelId] = useState<string>(MODELS.CHAT_FLASH);
   const [sessions, setSessions] = useState<{ id: string; title: string; timestamp: any }[]>([]);
 
@@ -1430,7 +1438,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
               </button>
             </div>
 
-            <Select value={selectedPersonaId} onValueChange={setSelectedPersonaId}>
+            <Select value={selectedPersonaId} onValueChange={handlePersonaChange}>
               <SelectTrigger className="h-7 bg-zinc-900 border-zinc-800 text-[11px] w-[130px] rounded-lg shrink-0">
                 <SelectValue />
               </SelectTrigger>

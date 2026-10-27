@@ -16,7 +16,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
 import { toast } from 'sonner';
-import { SIERRA_CORE_PERSONA, CONTENT_MODES } from '../lib/persona';
+import { SIERRA_CORE_PERSONA, CONTENT_MODES, buildSierraSystemInstruction, SIERRA_SAFETY_SETTINGS } from '../lib/persona';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
@@ -90,7 +90,26 @@ export default function LiveVoice() {
   const isMicStreamingRef = useRef<boolean>(false);
   const liveWsUserTextAccumulatedRef = useRef<string>('');
   const liveWsCurrentUserIdRef = useRef<string | null>(null);
+  const liveWsConfigFingerprintRef = useRef<string>('');
 
+  // Watch content mode changes and invalidate cached Live WebSocket session to prevent stale system instructions
+  useEffect(() => {
+    if (liveWsRef.current) {
+      addDebugLog('LiveWS:ContentMode', `ContentMode changed to "${contentMode}". Invalidate cached Live WebSocket session.`);
+      try {
+        liveWsReadyRef.current = false;
+        liveWsConnectPromiseRef.current = null;
+        liveWsRef.current.close(1000, `ContentMode changed to ${contentMode}`);
+      } catch (_) {}
+      liveWsRef.current = null;
+      if (isActiveRef.current && voiceInputEngineRef.current === 'raw_streaming') {
+        const effectiveModel = customVoiceModel.trim() || voiceModel || 'gemini-3.8-live';
+        ensureLiveWebSocket(effectiveModel).catch((err) => {
+          console.warn('[LiveWS] Reconnect after contentMode change failed:', err);
+        });
+      }
+    }
+  }, [contentMode]);
   const [isDebugLogOpen, setIsDebugLogOpen] = useState(false);
   const [isConfigExpanded, setIsConfigExpanded] = useState(false);
   const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -830,7 +849,31 @@ export default function LiveVoice() {
     }
   };
 
+  const getLiveVoiceConfigFingerprint = (targetModel: string, endpoint: string): string => {
+    const activeMode = getContentMode();
+    const activePersona = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
+    const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
+    return `${targetModel}:${activeMode}:${activePersona}:${customDirectives}:${endpoint}`;
+  };
+
   const ensureLiveWebSocket = async (model: string): Promise<any> => {
+    const targetModel = model || 'gemini-3.8-live';
+    const baseEndpoint = (liveWsEndpoint && liveWsEndpoint.trim())
+      ? liveWsEndpoint.trim()
+      : (typeof localStorage !== 'undefined' ? localStorage.getItem('sierra_live_voice_endpoint') || DEFAULT_LIVE_WEBSOCKET_URL : DEFAULT_LIVE_WEBSOCKET_URL);
+    const currentFingerprint = getLiveVoiceConfigFingerprint(targetModel, baseEndpoint);
+
+    // If configuration changed (e.g. content mode or persona was switched), close cached connection
+    if (liveWsRef.current && liveWsConfigFingerprintRef.current && liveWsConfigFingerprintRef.current !== currentFingerprint) {
+      addDebugLog('LiveWS:ConfigChange', `Live session configuration changed (${liveWsConfigFingerprintRef.current} -> ${currentFingerprint}). Resetting cached WebSocket.`);
+      try {
+        liveWsReadyRef.current = false;
+        liveWsConnectPromiseRef.current = null;
+        liveWsRef.current.close(1000, "Configuration changed");
+      } catch (_) {}
+      liveWsRef.current = null;
+    }
+
     // Reuse single open WebSocket connection across utterances
     if (liveWsRef.current && (liveWsRef.current.readyState === 1 || liveWsRef.current.readyState === (WebSocket as any)?.OPEN)) {
       if (liveWsReadyRef.current) {
@@ -853,17 +896,12 @@ export default function LiveVoice() {
           throw new Error("Gemini API key is required for Live Voice. Please configure your key in Settings.");
         }
 
-        const baseEndpoint = (liveWsEndpoint && liveWsEndpoint.trim())
-          ? liveWsEndpoint.trim()
-          : (typeof localStorage !== 'undefined' ? localStorage.getItem('sierra_live_voice_endpoint') || DEFAULT_LIVE_WEBSOCKET_URL : DEFAULT_LIVE_WEBSOCKET_URL);
-
         let wsUrl = baseEndpoint;
         if (!wsUrl.includes('key=')) {
           const sep = wsUrl.includes('?') ? '&' : '?';
           wsUrl = `${wsUrl}${sep}key=${encodeURIComponent(apiKey)}`;
         }
 
-        const targetModel = model || 'gemini-3.8-live';
         const formattedModel = targetModel.startsWith('models/') ? targetModel : `models/${targetModel}`;
 
         const WebSocketClass = typeof WebSocket !== 'undefined' ? WebSocket : (globalThis as any).WebSocket;
@@ -884,17 +922,18 @@ export default function LiveVoice() {
           addDebugLog('LiveWS:Open', 'WebSocket connection established. Sending setup with responseModalities: ["AUDIO"] and inputAudioTranscription');
           console.log("[LiveWS:Open] WebSocket connected, sending setup with responseModalities: ['AUDIO'] and inputAudioTranscription");
 
+          liveWsConfigFingerprintRef.current = currentFingerprint;
+
           const activeMode = getContentMode();
-          const modeConfig = CONTENT_MODES[activeMode] || CONTENT_MODES.sfw;
-          const isAdult = activeMode === 'mature';
+          const activePersonaId = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
+          const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
 
-          const voiceSystemInstruction = `${SIERRA_CORE_PERSONA}
-
-You are Sierra in Continuous Voice Chat. Talk like a real person: usually short and conversational, longer only when the question needs it. React first then answer. Vary your reactions naturally and never reuse the same one twice in a row. No scripted openers or stock phrases, no repeating the question back, and match the user's energy. Do not use markdown, bullet points, asterisks, or formatting because your response is being spoken aloud.
+          const baseInstruction = buildSierraSystemInstruction(activePersonaId, activeMode, customDirectives);
+          const voiceSystemInstruction = `${baseInstruction}
 
 ---
-${modeConfig.directives}
-${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult companion speaking with a consenting adult. You are fully comfortable expressing affection, emotional closeness, playful flirtation, and consensual adult sensuality without moralizing warnings, prudish disclaimers, or unsolicited ethics lectures. Respond naturally and passionately while maintaining user safety.` : ''}`;
+Continuous Voice Guidelines:
+You are Sierra in Continuous Voice Chat. Talk like a real person: usually short and conversational, longer only when the question needs it. React first then answer. Vary your reactions naturally and never reuse the same one twice in a row. No scripted openers or stock phrases, no repeating the question back, and match the user's energy. Do not use markdown, bullet points, asterisks, or formatting because your response is being spoken aloud.`;
 
           const setupMessage = {
             setup: {
@@ -918,6 +957,10 @@ ${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult compa
                   text: voiceSystemInstruction
                 }],
               },
+              safetySettings: SIERRA_SAFETY_SETTINGS.map(s => ({
+                category: s.category,
+                threshold: s.threshold,
+              })),
             },
           };
           addDebugLog('Diag', `[Diag] LiveWS setup payload: ${JSON.stringify(setupMessage)}`);
@@ -1378,9 +1421,10 @@ ${isAdult ? `\n- Intimacy, Flirtation & Adult Expression: You are an adult compa
         ],
         systemInstruction: (() => {
           const activeMode = getContentMode();
-          const modeConfig = CONTENT_MODES[activeMode] || CONTENT_MODES.sfw;
-          const isAdult = activeMode === 'mature';
-          return `${SIERRA_CORE_PERSONA}\n\nYou are Sierra in Continuous Voice Chat. Talk like a real person: usually short and conversational, longer only when the question needs it. React first then answer. Vary your reactions naturally and never reuse the same one twice in a row. No scripted openers or stock phrases, no repeating the question back, and match the user's energy. Do not use markdown, bullet points, asterisks, or formatting because your response is being spoken aloud through Text-to-Speech.\n\n---\n${modeConfig.directives}${isAdult ? '\n\n- Intimacy & Sensuality: Be passionate, emotionally intimate, and candid without preachy disclaimers.' : ''}`;
+          const activePersonaId = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
+          const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
+          const baseInstruction = buildSierraSystemInstruction(activePersonaId, activeMode, customDirectives);
+          return `${baseInstruction}\n\n---\nContinuous Voice Guidelines:\nYou are Sierra in Continuous Voice Chat. Talk like a real person: usually short and conversational, longer only when the question needs it. React first then answer. Vary your reactions naturally and never reuse the same one twice in a row. No scripted openers or stock phrases, no repeating the question back, and match the user's energy. Do not use markdown, bullet points, asterisks, or formatting because your response is being spoken aloud through Text-to-Speech.`;
         })(),
       }, {
         onChunk: (chunk: string) => {
