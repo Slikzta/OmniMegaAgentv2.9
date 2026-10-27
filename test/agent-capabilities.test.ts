@@ -989,8 +989,9 @@ test("Live Voice System Instruction Parity with Persona & Custom Directives", as
   assert.ok(liveVoiceCode.includes("sierra_selected_persona"), "LiveVoice.tsx must read active persona from sierra_selected_persona");
   assert.ok(liveVoiceCode.includes("sierra_custom_directives"), "LiveVoice.tsx must read custom directives from sierra_custom_directives");
 
-  // 3. LiveVoice setup must configure safetySettings from SIERRA_SAFETY_SETTINGS
-  assert.ok(liveVoiceCode.includes("safetySettings: SIERRA_SAFETY_SETTINGS"), "LiveVoice.tsx must include SIERRA_SAFETY_SETTINGS in setup message");
+  // 3. LiveVoice setup payload must NOT include safetySettings (rejected by Live endpoint with Error 1007) and must retain AUDIO modality
+  assert.ok(!liveVoiceCode.includes("safetySettings:"), "LiveVoice.tsx setup payload must not include safetySettings (rejected by Live endpoint with error 1007)");
+  assert.ok(liveVoiceCode.includes('responseModalities: ["AUDIO"]'), "LiveVoice.tsx setup payload must retain required AUDIO response modality");
 });
 
 test("Live Voice Cache Invalidation on Content Mode & Persona Changes", async () => {

@@ -16,7 +16,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
 import { toast } from 'sonner';
-import { SIERRA_CORE_PERSONA, CONTENT_MODES, buildSierraSystemInstruction, SIERRA_SAFETY_SETTINGS } from '../lib/persona';
+import { SIERRA_CORE_PERSONA, CONTENT_MODES, buildSierraSystemInstruction } from '../lib/persona';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
@@ -957,10 +957,6 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
                   text: voiceSystemInstruction
                 }],
               },
-              safetySettings: SIERRA_SAFETY_SETTINGS.map(s => ({
-                category: s.category,
-                threshold: s.threshold,
-              })),
             },
           };
           addDebugLog('Diag', `[Diag] LiveWS setup payload: ${JSON.stringify(setupMessage)}`);
