@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { isGeminiLiveModel, testGeminiLiveWebSocket, streamGeminiLiveWebSocket } from './gemini';
 import { ContentMode, SIERRA_SAFETY_SETTINGS } from './persona';
@@ -48,6 +49,92 @@ export const PROVIDER_CONTENT_CAPABILITIES: Record<string, ProviderContentCapabi
   },
 };
 
+export interface ModelOption {
+  id: string;
+  name: string;
+}
+
+export interface ProviderMeta {
+  name: string;
+  badge: string;
+  description: string;
+  models: ModelOption[];
+  defaultUrl?: string;
+  urlPlaceholder?: string;
+  needsKey: boolean;
+}
+
+export const PROVIDER_METADATA: Record<string, ProviderMeta> = {
+  gemini: {
+    name: 'Google Gemini',
+    badge: 'Native • Multimodal • Live Voice',
+    description: 'High-speed reasoning, 2M+ context window, Google Search and Maps grounding, and Gemini Live Voice.',
+    models: [
+      { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite (Recommended • Fast)' },
+      { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash (Latest Flagship)' },
+      { id: 'gemini-3.8-live', name: 'Gemini 3.8 Live (Fast Spoken Dialogue)' },
+      { id: 'gemini-3.8-live-extended-thinking', name: 'Gemini 3.8 Live Extended Thinking (Deep Parallel Reasoning)' },
+      { id: 'gemini-3-flash-preview', name: 'Gemini 3 Flash Preview' },
+      { id: 'gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro (Deep Reasoner)' },
+    ],
+    needsKey: true,
+  },
+  openai: {
+    name: 'OpenAI',
+    badge: 'GPT-4o • Reasoning',
+    description: 'Industry-standard flagship models with multimodal vision and conversational reasoning.',
+    models: [
+      { id: 'gpt-4o', name: 'GPT-4o (Omni Multimodal)' },
+      { id: 'gpt-4o-mini', name: 'GPT-4o Mini (Fast & Cost-effective)' },
+      { id: 'o1', name: 'o1 (Deep STEM Reasoning)' },
+      { id: 'o3-mini', name: 'o3-mini (Next-Gen Reasoning)' },
+    ],
+    defaultUrl: 'https://api.openai.com/v1',
+    urlPlaceholder: 'https://api.openai.com/v1',
+    needsKey: true,
+  },
+  anthropic: {
+    name: 'Anthropic Claude',
+    badge: 'Claude 3.7 • Extended Thinking',
+    description: 'Nuanced conversational prose, human-like empathy, creative roleplay, and deep technical comprehension.',
+    models: [
+      { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet (Hybrid Reasoning)' },
+      { id: 'claude-3-5-sonnet-latest', name: 'Claude 3.5 Sonnet (Nuanced & Sharp)' },
+      { id: 'claude-3-5-haiku-latest', name: 'Claude 3.5 Haiku (Instant Pacing)' },
+    ],
+    defaultUrl: 'https://api.anthropic.com/v1',
+    urlPlaceholder: 'https://api.anthropic.com/v1',
+    needsKey: true,
+  },
+  custom: {
+    name: 'Custom OpenAI-Compatible',
+    badge: 'Groq • Together • DeepSeek • LocalAI',
+    description: 'Any OpenAI API compatible endpoint including Groq, Together AI, DeepSeek, vLLM, or OpenRouter.',
+    models: [
+      { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B Versatile' },
+      { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+      { id: 'custom-model', name: 'Custom Model ID (Type below)' },
+    ],
+    defaultUrl: 'https://api.groq.com/openai/v1',
+    urlPlaceholder: 'https://api.groq.com/openai/v1',
+    needsKey: false,
+  },
+  ollama: {
+    name: 'Ollama (Local / Remote)',
+    badge: 'Private • Offline • Self-Hosted',
+    description: 'Run private local open-source models on your local machine or reachable local network host.',
+    models: [
+      { id: 'llama3.2', name: 'Llama 3.2 (Default)' },
+      { id: 'mistral', name: 'Mistral 7B' },
+      { id: 'qwen2.5', name: 'Qwen 2.5' },
+      { id: 'custom-ollama', name: 'Custom Ollama Model' },
+    ],
+    defaultUrl: 'http://localhost:11434',
+    urlPlaceholder: 'http://localhost:11434',
+    needsKey: false,
+  },
+};
+
 export interface ProviderInfo {
   id: string;
   name: string;
@@ -72,9 +159,9 @@ export interface ProvidersConfigResponse {
   providers: Record<string, ProviderInfo>;
 }
 
-const STORAGE_KEY_CONFIG = 'omni_providers_config';
-const STORAGE_KEY_ACTIVE = 'omni_active_provider';
-const STORAGE_KEY_KEYS = 'omni_provider_keys';
+export const STORAGE_KEY_CONFIG = 'omni_providers_config';
+export const STORAGE_KEY_ACTIVE = 'omni_active_provider';
+export const STORAGE_KEY_KEYS = 'omni_provider_keys';
 
 export function getNativeStoredKeys(): Record<string, string> {
   const result: Record<string, string> = {};
@@ -214,6 +301,143 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
   };
 }
 
+// Reactive Store for Cross-Component Synchronization (Settings & Chat)
+const providerListeners = new Set<() => void>();
+
+export function subscribeProviders(listener: () => void): () => void {
+  providerListeners.add(listener);
+  return () => {
+    providerListeners.delete(listener);
+  };
+}
+
+export function getActiveProviderId(): string {
+  if (typeof localStorage !== 'undefined') {
+    const active = localStorage.getItem(STORAGE_KEY_ACTIVE);
+    if (active && PROVIDER_METADATA[active]) return active;
+  }
+  return 'gemini';
+}
+
+export function getSelectedModelForProvider(providerId: string): string {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
+      if (rawConfig) {
+        const configMap = JSON.parse(rawConfig);
+        const saved = configMap[providerId]?.selectedModel;
+        if (saved && saved !== 'custom-model' && saved !== 'custom-ollama') return saved;
+      }
+    } catch {}
+  }
+  return PROVIDER_METADATA[providerId]?.models[0]?.id || 'gemini-3.5-flash-lite';
+}
+
+export function getModelsForProvider(providerId: string): ModelOption[] {
+  const meta = PROVIDER_METADATA[providerId];
+  const list = meta?.models ? [...meta.models] : [];
+  const currentSelected = getSelectedModelForProvider(providerId);
+  if (
+    currentSelected &&
+    currentSelected !== 'custom-model' &&
+    currentSelected !== 'custom-ollama' &&
+    !list.some(m => m.id === currentSelected)
+  ) {
+    list.push({ id: currentSelected, name: currentSelected });
+  }
+  return list;
+}
+
+interface ActiveProviderSnapshot {
+  activeProvider: string;
+  selectedModel: string;
+  version: number;
+}
+
+let providerStoreVersion = 0;
+let cachedSnapshot: ActiveProviderSnapshot = {
+  activeProvider: 'gemini',
+  selectedModel: 'gemini-3.5-flash-lite',
+  version: 0,
+};
+
+function getActiveProviderSnapshot(): ActiveProviderSnapshot {
+  const active = getActiveProviderId();
+  const model = getSelectedModelForProvider(active);
+  if (cachedSnapshot.activeProvider !== active || cachedSnapshot.selectedModel !== model) {
+    providerStoreVersion++;
+    cachedSnapshot = {
+      activeProvider: active,
+      selectedModel: model,
+      version: providerStoreVersion,
+    };
+  }
+  return cachedSnapshot;
+}
+
+export function emitProviderChange() {
+  providerStoreVersion++;
+  cachedSnapshot = {
+    activeProvider: getActiveProviderId(),
+    selectedModel: getSelectedModelForProvider(getActiveProviderId()),
+    version: providerStoreVersion,
+  };
+  for (const listener of providerListeners) {
+    try {
+      listener();
+    } catch (e) {
+      console.error('[ProviderStore] Listener error:', e);
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('omni_providers_updated'));
+    } catch {}
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.key === STORAGE_KEY_ACTIVE || e.key === STORAGE_KEY_CONFIG) {
+      emitProviderChange();
+    }
+  });
+}
+
+export function useActiveProviderConfig() {
+  const snapshot = useSyncExternalStore(
+    subscribeProviders,
+    getActiveProviderSnapshot,
+    () => ({
+      activeProvider: 'gemini',
+      selectedModel: 'gemini-3.5-flash-lite',
+      version: 0,
+    })
+  );
+
+  const activeProvider = snapshot.activeProvider;
+  const selectedModel = snapshot.selectedModel;
+  const providerMeta = PROVIDER_METADATA[activeProvider] || PROVIDER_METADATA.gemini;
+  const models = getModelsForProvider(activeProvider);
+
+  const setModel = async (newModel: string) => {
+    await saveProviderConfig({ providerId: activeProvider, model: newModel });
+  };
+
+  const setProvider = async (newProvider: string) => {
+    await saveProviderConfig({ activeProvider: newProvider });
+  };
+
+  return {
+    activeProvider,
+    selectedModel,
+    providerMeta,
+    models,
+    setModel,
+    setProvider,
+  };
+}
+
 export async function getProvidersConfig(): Promise<ProvidersConfigResponse> {
   if (Capacitor.isNativePlatform()) {
     try {
@@ -252,7 +476,25 @@ export async function getProvidersConfig(): Promise<ProvidersConfigResponse> {
   }
 
   if (!res.ok) throw new Error(`Failed to load providers config: ${res.statusText}`);
-  return res.json();
+  const json = await res.json();
+
+  // Synchronize active provider and models to client localStorage cache
+  if (typeof localStorage !== 'undefined' && json.activeProvider) {
+    try {
+      localStorage.setItem(STORAGE_KEY_ACTIVE, json.activeProvider);
+      const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
+      const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
+      for (const [id, prov] of Object.entries(json.providers || {})) {
+        if (!configMap[id]) configMap[id] = {};
+        if ((prov as any).selectedModel) configMap[id].selectedModel = (prov as any).selectedModel;
+        if ((prov as any).baseUrl) configMap[id].baseUrl = (prov as any).baseUrl;
+      }
+      localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(configMap));
+      emitProviderChange();
+    } catch {}
+  }
+
+  return json;
 }
 
 export async function saveProviderConfig(data: {
@@ -262,15 +504,17 @@ export async function saveProviderConfig(data: {
   model?: string;
   baseUrl?: string;
 }): Promise<{ success: boolean; activeProvider: string }> {
-  if (Capacitor.isNativePlatform()) {
-    try {
-      let active = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_KEY_ACTIVE)) || "gemini";
+  // Always update persistent client storage cache synchronously for instant UI reactivity
+  let active = 'gemini';
+  try {
+    if (typeof localStorage !== 'undefined') {
+      active = localStorage.getItem(STORAGE_KEY_ACTIVE) || 'gemini';
       if (data.activeProvider) {
         active = data.activeProvider;
         localStorage.setItem(STORAGE_KEY_ACTIVE, active);
       }
       if (data.providerId) {
-        const rawConfig = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_CONFIG) : null;
+        const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
         const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
         if (!configMap[data.providerId]) configMap[data.providerId] = {};
         if (data.model !== undefined) configMap[data.providerId].selectedModel = data.model;
@@ -280,14 +524,18 @@ export async function saveProviderConfig(data: {
           configMap[data.providerId].apiKey = data.apiKey.trim();
           saveNativeStoredKey(data.providerId, data.apiKey.trim());
         }
-        if (typeof localStorage !== 'undefined') {
-          localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(configMap));
-        }
+        localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(configMap));
       }
-      return { success: true, activeProvider: active };
-    } catch (e: any) {
-      throw new Error(`Failed to save settings locally on device: ${e.message}`);
     }
+  } catch (e: any) {
+    console.warn('[saveProviderConfig] Client cache update error:', e);
+  }
+
+  // Notify all UI subscribers immediately
+  emitProviderChange();
+
+  if (Capacitor.isNativePlatform()) {
+    return { success: true, activeProvider: active };
   }
 
   const res = await fetch('/api/providers/config', {
@@ -526,118 +774,375 @@ export async function streamChat(
     }
   }
 
-  // On native Capacitor, call Gemini API directly from client with saved key
+  // Resolve effective provider and model from shared provider configuration
+  const effectiveProvider = params.provider || getActiveProviderId();
+  const effectiveModel = params.model || getSelectedModelForProvider(effectiveProvider);
+  params = {
+    ...params,
+    provider: effectiveProvider,
+    model: effectiveModel,
+  };
+
+  // On native Capacitor, call provider APIs directly from client with saved keys and endpoints
   if (Capacitor.isNativePlatform()) {
     const keys = getNativeStoredKeys();
-    const effectiveKey = keys[params.provider || 'gemini'] || keys.gemini;
+    const rawConfig = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_CONFIG) : null;
+    const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
 
-    if (!effectiveKey) {
-      callbacks.onError(new Error("Gemini API key is required. Please set your key in Settings."));
+    // 1. Google Gemini Provider
+    if (effectiveProvider === 'gemini') {
+      const effectiveKey = keys.gemini || keys[effectiveProvider];
+      if (!effectiveKey) {
+        callbacks.onError(new Error("Gemini API key is required. Please set your key in Settings."));
+        return () => controller.abort();
+      }
+
+      const model = (params.model && !isGeminiLiveModel(params.model)) ? params.model : "gemini-2.5-flash";
+
+      const contents = params.messages.map((m) => {
+        const parts: any[] = [{ text: m.content || "" }];
+        if (Array.isArray(m.attachments)) {
+          m.attachments.forEach((att: string) => {
+            if (att.startsWith("data:")) {
+              const [header, b64] = att.split(";base64,");
+              const mimeType = header.replace("data:", "");
+              parts.push({
+                inlineData: { mimeType, data: b64 }
+              });
+            }
+          });
+        }
+        return {
+          role: m.role === "assistant" || m.role === "model" ? "model" : "user",
+          parts
+        };
+      });
+
+      const tools: any[] = [];
+      if (params.useSearch) tools.push({ googleSearch: {} });
+
+      const reqBody: any = {
+        contents,
+        generationConfig: {
+          temperature: params.temperature,
+          topP: params.topP,
+          topK: params.topK,
+        },
+        safetySettings: SIERRA_SAFETY_SETTINGS,
+      };
+      if (params.systemInstruction) {
+        reqBody.systemInstruction = {
+          parts: [{ text: params.systemInstruction }]
+        };
+      }
+      if (tools.length > 0) {
+        reqBody.tools = tools;
+      }
+
+      (async () => {
+        try {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${effectiveKey}`;
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(reqBody),
+            signal: controller.signal,
+          });
+
+          if (!res.ok) {
+            const errText = await res.text();
+            callbacks.onError(new Error(`Gemini API error (${res.status}): ${errText.slice(0, 200)}`));
+            return;
+          }
+
+          const reader = res.body?.getReader();
+          if (!reader) {
+            callbacks.onError(new Error('No response stream available.'));
+            return;
+          }
+
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed || !trimmed.startsWith('data: ')) continue;
+              const dataStr = trimmed.slice(6);
+              try {
+                const data = JSON.parse(dataStr);
+                const textChunk = data.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (textChunk) {
+                  callbacks.onChunk(textChunk);
+                }
+                const grounding = data.candidates?.[0]?.groundingMetadata;
+                if (grounding && callbacks.onMetadata) {
+                  callbacks.onMetadata(grounding);
+                }
+              } catch (_) {}
+            }
+          }
+          callbacks.onDone();
+        } catch (err: any) {
+          if (err.name !== 'AbortError') {
+            callbacks.onError(err);
+          }
+        }
+      })();
+
       return () => controller.abort();
     }
 
-    const model = (params.model && !isGeminiLiveModel(params.model)) ? params.model : "gemini-2.5-flash";
-
-    // Format messages for Gemini API
-    const contents = params.messages.map((m) => {
-      const parts: any[] = [{ text: m.content || "" }];
-      if (Array.isArray(m.attachments)) {
-        m.attachments.forEach((att: string) => {
-          if (att.startsWith("data:")) {
-            const [header, b64] = att.split(";base64,");
-            const mimeType = header.replace("data:", "");
-            parts.push({
-              inlineData: { mimeType, data: b64 }
-            });
-          }
-        });
+    // 2. OpenAI & Custom OpenAI-compatible Provider (Groq, OpenRouter, DeepSeek, etc.)
+    if (effectiveProvider === 'openai' || effectiveProvider === 'custom') {
+      const effectiveKey = keys[effectiveProvider] || configMap[effectiveProvider]?.apiKey;
+      if (effectiveProvider === 'openai' && !effectiveKey) {
+        callbacks.onError(new Error("OpenAI API key is required. Please set your key in Settings."));
+        return () => controller.abort();
       }
-      return {
-        role: m.role === "assistant" || m.role === "model" ? "model" : "user",
-        parts
-      };
-    });
 
-    const tools: any[] = [];
-    if (params.useSearch) tools.push({ googleSearch: {} });
+      const defaultBaseUrl = effectiveProvider === 'openai' ? 'https://api.openai.com/v1' : 'https://api.groq.com/openai/v1';
+      const baseUrl = (configMap[effectiveProvider]?.baseUrl || defaultBaseUrl).replace(/\/+$/, '');
+      const url = `${baseUrl}/chat/completions`;
+      const model = effectiveModel || (effectiveProvider === 'openai' ? 'gpt-4o' : 'llama-3.3-70b-versatile');
 
-    const reqBody: any = {
-      contents,
-      generationConfig: {
-        temperature: params.temperature,
-        topP: params.topP,
-        topK: params.topK,
-      },
-      safetySettings: SIERRA_SAFETY_SETTINGS,
-    };
-    if (params.systemInstruction) {
-      reqBody.systemInstruction = {
-        parts: [{ text: params.systemInstruction }]
-      };
-    }
-    if (tools.length > 0) {
-      reqBody.tools = tools;
-    }
-
-    (async () => {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${effectiveKey}`;
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(reqBody),
-          signal: controller.signal,
-        });
-
-        if (!res.ok) {
-          const errText = await res.text();
-          callbacks.onError(new Error(`Gemini API error (${res.status}): ${errText.slice(0, 200)}`));
-          return;
-        }
-
-        const reader = res.body?.getReader();
-        if (!reader) {
-          callbacks.onError(new Error('No response stream available.'));
-          return;
-        }
-
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || !trimmed.startsWith('data: ')) continue;
-            const dataStr = trimmed.slice(6);
-            try {
-              const data = JSON.parse(dataStr);
-              const textChunk = data.candidates?.[0]?.content?.parts?.[0]?.text;
-              if (textChunk) {
-                callbacks.onChunk(textChunk);
-              }
-              const grounding = data.candidates?.[0]?.groundingMetadata;
-              if (grounding && callbacks.onMetadata) {
-                callbacks.onMetadata(grounding);
-              }
-            } catch (_) {}
-          }
-        }
-        callbacks.onDone();
-      } catch (err: any) {
-        if (err.name !== 'AbortError') {
-          callbacks.onError(err);
-        }
+      const formattedMsgs: any[] = [];
+      if (params.systemInstruction) {
+        formattedMsgs.push({ role: 'system', content: params.systemInstruction });
       }
-    })();
+      for (const m of params.messages) {
+        const role = m.role === 'model' ? 'assistant' : m.role;
+        formattedMsgs.push({ role, content: m.content || '' });
+      }
 
-    return () => controller.abort();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (effectiveKey) headers['Authorization'] = `Bearer ${effectiveKey}`;
+
+      (async () => {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model,
+              messages: formattedMsgs,
+              temperature: params.temperature,
+              top_p: params.topP,
+              stream: true,
+            }),
+            signal: controller.signal,
+          });
+
+          if (!res.ok) {
+            const errText = await res.text();
+            callbacks.onError(new Error(`${effectiveProvider.toUpperCase()} API error (${res.status}): ${errText.slice(0, 200)}`));
+            return;
+          }
+
+          const reader = res.body?.getReader();
+          if (!reader) {
+            callbacks.onError(new Error('No response stream available.'));
+            return;
+          }
+
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed || !trimmed.startsWith('data: ')) continue;
+              const dataStr = trimmed.slice(6);
+              if (dataStr === '[DONE]') continue;
+              try {
+                const data = JSON.parse(dataStr);
+                const deltaText = data.choices?.[0]?.delta?.content;
+                if (deltaText) {
+                  callbacks.onChunk(deltaText);
+                }
+              } catch (_) {}
+            }
+          }
+          callbacks.onDone();
+        } catch (err: any) {
+          if (err.name !== 'AbortError') callbacks.onError(err);
+        }
+      })();
+
+      return () => controller.abort();
+    }
+
+    // 3. Anthropic Claude Provider
+    if (effectiveProvider === 'anthropic') {
+      const effectiveKey = keys.anthropic || configMap.anthropic?.apiKey;
+      if (!effectiveKey) {
+        callbacks.onError(new Error("Anthropic API key is required. Please set your key in Settings."));
+        return () => controller.abort();
+      }
+
+      const baseUrl = (configMap.anthropic?.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, '');
+      const url = `${baseUrl}/v1/messages`;
+      const model = effectiveModel || 'claude-3-7-sonnet-latest';
+
+      const formattedMsgs: any[] = [];
+      for (const m of params.messages) {
+        const role = m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user';
+        formattedMsgs.push({ role, content: m.content || '' });
+      }
+
+      (async () => {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-key': effectiveKey,
+              'anthropic-version': '2023-06-01',
+              'dangerously-allow-browser': 'true',
+            },
+            body: JSON.stringify({
+              model,
+              messages: formattedMsgs,
+              system: params.systemInstruction || undefined,
+              max_tokens: 4096,
+              temperature: params.temperature,
+              stream: true,
+            }),
+            signal: controller.signal,
+          });
+
+          if (!res.ok) {
+            const errText = await res.text();
+            callbacks.onError(new Error(`Anthropic API error (${res.status}): ${errText.slice(0, 200)}`));
+            return;
+          }
+
+          const reader = res.body?.getReader();
+          if (!reader) {
+            callbacks.onError(new Error('No response stream available.'));
+            return;
+          }
+
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed || !trimmed.startsWith('data: ')) continue;
+              const dataStr = trimmed.slice(6);
+              try {
+                const data = JSON.parse(dataStr);
+                if (data.type === 'content_block_delta' && data.delta?.text) {
+                  callbacks.onChunk(data.delta.text);
+                }
+              } catch (_) {}
+            }
+          }
+          callbacks.onDone();
+        } catch (err: any) {
+          if (err.name !== 'AbortError') callbacks.onError(err);
+        }
+      })();
+
+      return () => controller.abort();
+    }
+
+    // 4. Ollama (Local / Host) Provider
+    if (effectiveProvider === 'ollama') {
+      const baseUrl = (configMap.ollama?.baseUrl || 'http://localhost:11434').replace(/\/+$/, '');
+      const url = `${baseUrl}/api/chat`;
+      const model = effectiveModel || 'llama3.2';
+
+      const formattedMsgs: any[] = [];
+      if (params.systemInstruction) {
+        formattedMsgs.push({ role: 'system', content: params.systemInstruction });
+      }
+      for (const m of params.messages) {
+        const role = m.role === 'model' ? 'assistant' : m.role;
+        formattedMsgs.push({ role, content: m.content || '' });
+      }
+
+      (async () => {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model,
+              messages: formattedMsgs,
+              stream: true,
+              options: {
+                temperature: params.temperature,
+                top_p: params.topP,
+              },
+            }),
+            signal: controller.signal,
+          });
+
+          if (!res.ok) {
+            const errText = await res.text();
+            callbacks.onError(new Error(`Ollama API error (${res.status}): ${errText.slice(0, 200)}`));
+            return;
+          }
+
+          const reader = res.body?.getReader();
+          if (!reader) {
+            callbacks.onError(new Error('No response stream available.'));
+            return;
+          }
+
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              try {
+                const data = JSON.parse(trimmed);
+                if (data.message?.content) {
+                  callbacks.onChunk(data.message.content);
+                }
+              } catch (_) {}
+            }
+          }
+          callbacks.onDone();
+        } catch (err: any) {
+          if (err.name !== 'AbortError') callbacks.onError(err);
+        }
+      })();
+
+      return () => controller.abort();
+    }
   }
 
   // Web dev behavior remains unchanged

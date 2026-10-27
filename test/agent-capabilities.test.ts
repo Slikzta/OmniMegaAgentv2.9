@@ -1031,6 +1031,38 @@ test("Mature Mode Enhanced Expressive and Behavioral Directives", async () => {
   assert.ok(maturePrompt.includes("suggestive dialogue"), "Must support suggestive dialogue");
 });
 
+test("Shared Provider and Model Selection Synchronization", async () => {
+  const providersModule = await import("../src/lib/providers.ts");
+  const fs = await import("node:fs");
+  const chatCode = fs.readFileSync("src/components/ChatInterface.tsx", "utf-8");
+  const settingsCode = fs.readFileSync("src/components/Settings.tsx", "utf-8");
 
+  // 1. PROVIDER_METADATA must define models for all 5 providers
+  const { PROVIDER_METADATA, getActiveProviderId, getSelectedModelForProvider, getModelsForProvider } = providersModule;
+  assert.ok(PROVIDER_METADATA.gemini, "Gemini metadata must exist");
+  assert.ok(PROVIDER_METADATA.openai, "OpenAI metadata must exist");
+  assert.ok(PROVIDER_METADATA.anthropic, "Anthropic metadata must exist");
+  assert.ok(PROVIDER_METADATA.custom, "Custom metadata must exist");
+  assert.ok(PROVIDER_METADATA.ollama, "Ollama metadata must exist");
 
+  assert.ok(PROVIDER_METADATA.openai.models.some((m: any) => m.id === "gpt-4o"), "OpenAI must contain gpt-4o");
+  assert.ok(PROVIDER_METADATA.anthropic.models.some((m: any) => m.id === "claude-3-7-sonnet-latest"), "Anthropic must contain claude-3-7-sonnet-latest");
+  assert.ok(PROVIDER_METADATA.custom.models.some((m: any) => m.id === "llama-3.3-70b-versatile"), "Custom must contain llama-3.3-70b-versatile");
+  assert.ok(PROVIDER_METADATA.ollama.models.some((m: any) => m.id === "llama3.2"), "Ollama must contain llama3.2");
 
+  // 2. Settings.tsx must import PROVIDER_METADATA from providers.ts
+  assert.ok(settingsCode.includes("PROVIDER_METADATA"), "Settings.tsx must reference PROVIDER_METADATA");
+  assert.ok(settingsCode.includes("from '../lib/providers'"), "Settings.tsx must import from providers.ts");
+
+  // 3. ChatInterface.tsx must use useActiveProviderConfig and pass provider to streamChat
+  assert.ok(chatCode.includes("useActiveProviderConfig"), "ChatInterface.tsx must use useActiveProviderConfig");
+  assert.ok(chatCode.includes("provider: activeProvider,"), "ChatInterface.tsx must pass activeProvider to streamChat");
+  assert.ok(chatCode.includes("availableChatModels"), "ChatInterface.tsx must derive models from active provider");
+
+  // 4. Default model resolution
+  assert.strictEqual(getSelectedModelForProvider("gemini"), "gemini-3.5-flash-lite");
+  assert.strictEqual(getSelectedModelForProvider("openai"), "gpt-4o");
+  assert.strictEqual(getSelectedModelForProvider("anthropic"), "claude-3-7-sonnet-latest");
+  assert.strictEqual(getSelectedModelForProvider("custom"), "llama-3.3-70b-versatile");
+  assert.strictEqual(getSelectedModelForProvider("ollama"), "llama3.2");
+});

@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { auth, db, useSafeAuthState } from '../lib/firebase';
 import { collection, addDoc, query, orderBy, onSnapshot, serverTimestamp, doc, updateDoc, deleteDoc, getDocs, getDoc, setDoc } from 'firebase/firestore';
 import { MODELS } from '../lib/gemini';
-import { streamChat, generateMediaImage, generateMediaVideo } from '../lib/providers';
+import { streamChat, generateMediaImage, generateMediaVideo, useActiveProviderConfig, saveProviderConfig } from '../lib/providers';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
@@ -401,7 +401,30 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       localStorage.setItem('sierra_selected_persona', id);
     }
   };
-  const [selectedModelId, setSelectedModelId] = useState<string>(MODELS.CHAT_FLASH);
+  
+  // Shared Provider and Model Store (Synchronized with Settings)
+  const {
+    activeProvider,
+    selectedModel: activeProviderModel,
+    providerMeta: activeProviderMeta,
+    models: providerModels,
+    setModel: setActiveProviderModel,
+  } = useActiveProviderConfig();
+
+  const [selectedModelId, setSelectedModelId] = useState<string>(activeProviderModel || MODELS.CHAT_FLASH);
+
+  useEffect(() => {
+    if (activeProviderModel) {
+      setSelectedModelId(activeProviderModel);
+    }
+  }, [activeProviderModel, activeProvider]);
+
+  const handleModelChange = (modelId: string) => {
+    setSelectedModelId(modelId);
+    setActiveProviderModel(modelId);
+  };
+
+  const availableChatModels = providerModels.length > 0 ? providerModels : CHAT_MODELS;
   const [sessions, setSessions] = useState<{ id: string; title: string; timestamp: any }[]>([]);
 
   // Sierra Content Mode State (Shared Store: SFW vs. Mature / Adult 18+, persisted under 'sierra_content_mode')
@@ -955,7 +978,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
             role: 'model',
             content: "",
             timestamp: Date.now(),
-            modelName: CHAT_MODELS.find(m => m.id === selectedModelId)?.name || selectedModelId,
+            modelName: availableChatModels.find(m => m.id === selectedModelId)?.name || selectedModelId,
             contentMode,
           });
         } catch (error) {
@@ -971,6 +994,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
           {
             messages: formattedMessages,
             systemInstruction: effectiveInstruction,
+            provider: activeProvider,
             model: selectedModelId,
             contentMode,
             temperature,
@@ -1007,7 +1031,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
         role: 'model',
         content: fullContent,
         timestamp: Date.now(),
-        modelName: CHAT_MODELS.find(m => m.id === selectedModelId)?.name || selectedModelId,
+        modelName: availableChatModels.find(m => m.id === selectedModelId)?.name || selectedModelId,
         groundingMetadata: lastMetadata
       };
 
@@ -1230,16 +1254,30 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                 </div>
               )}
 
-              <Select value={selectedModelId} onValueChange={setSelectedModelId}>
-                <SelectTrigger className="h-7 bg-purple-500/10 border-purple-500/20 text-[10px] font-bold text-purple-400 uppercase tracking-wider w-fit px-2 rounded-full shrink-0">
-                  <div className="flex items-center gap-1">
-                    <div className="w-1.5 h-1.5 rounded-full bg-purple-500 animate-pulse" />
-                    <SelectValue />
+              <Select value={selectedModelId} onValueChange={handleModelChange}>
+                <SelectTrigger className="h-7 bg-zinc-900 border-zinc-700/80 text-[10px] font-bold text-zinc-200 tracking-wider w-fit max-w-[240px] px-2.5 rounded-full shrink-0 shadow-sm hover:border-zinc-500 transition-colors">
+                  <div className="flex items-center gap-1.5 truncate">
+                    <span className={cn(
+                      "w-1.5 h-1.5 rounded-full shrink-0",
+                      activeProvider === 'gemini' ? "bg-purple-400 animate-pulse" :
+                      activeProvider === 'openai' ? "bg-emerald-400" :
+                      activeProvider === 'anthropic' ? "bg-amber-400" :
+                      activeProvider === 'custom' ? "bg-blue-400" : "bg-cyan-400"
+                    )} />
+                    <span className="text-[9px] font-extrabold uppercase text-zinc-400 tracking-wider shrink-0">
+                      {activeProviderMeta?.name ? activeProviderMeta.name.split(' ')[0] : activeProvider}:
+                    </span>
+                    <span className="truncate">
+                      {availableChatModels.find(m => m.id === selectedModelId)?.name?.split('(')[0]?.trim() || selectedModelId}
+                    </span>
                   </div>
                 </SelectTrigger>
-                <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
-                  {CHAT_MODELS.map(m => (
-                    <SelectItem key={m.id} value={m.id}>
+                <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100 max-h-80">
+                  <div className="px-2 py-1 text-[9px] font-bold text-zinc-400 uppercase tracking-wider border-b border-zinc-800/60 mb-1">
+                    {activeProviderMeta?.name || activeProvider} Models
+                  </div>
+                  {availableChatModels.map(m => (
+                    <SelectItem key={m.id} value={m.id} className="text-xs">
                       {m.name}
                     </SelectItem>
                   ))}

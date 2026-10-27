@@ -38,92 +38,19 @@ import { cn } from '../lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
 import { CONTENT_MODES, ContentMode, SIERRA_CORE_PERSONA, SIERRA_PERSONAS } from '../lib/persona';
 import { useContentMode } from '../lib/contentModeStore';
-import { PROVIDER_CONTENT_CAPABILITIES } from '../lib/providers';
+import { 
+  PROVIDER_CONTENT_CAPABILITIES, 
+  PROVIDER_METADATA, 
+  ProviderMeta 
+} from '../lib/providers';
+
+export { PROVIDER_METADATA };
 
 import { DEFAULT_LIVE_WEBSOCKET_URL } from '../lib/gemini';
 
 interface SettingsProps {
   onNavigateToChat?: () => void;
 }
-
-const PROVIDER_METADATA: Record<string, {
-  name: string;
-  badge: string;
-  description: string;
-  models: { id: string; name: string }[];
-  defaultUrl?: string;
-  urlPlaceholder?: string;
-  needsKey: boolean;
-}> = {
-  gemini: {
-    name: 'Google Gemini',
-    badge: 'Native • Multimodal • Live Voice',
-    description: 'High-speed reasoning, 2M+ context window, Google Search and Maps grounding, and Gemini Live Voice.',
-    models: [
-      { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite (Recommended • Fast)' },
-      { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash (Latest Flagship)' },
-      { id: 'gemini-3.8-live', name: 'Gemini 3.8 Live (Fast Spoken Dialogue)' },
-      { id: 'gemini-3.8-live-extended-thinking', name: 'Gemini 3.8 Live Extended Thinking (Deep Parallel Reasoning)' },
-      { id: 'gemini-3-flash-preview', name: 'Gemini 3 Flash Preview' },
-      { id: 'gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro (Deep Reasoner)' },
-    ],
-    needsKey: true,
-  },
-  openai: {
-    name: 'OpenAI',
-    badge: 'GPT-4o • Reasoning',
-    description: 'Industry-standard flagship models with multimodal vision and conversational reasoning.',
-    models: [
-      { id: 'gpt-4o', name: 'GPT-4o (Omni Multimodal)' },
-      { id: 'gpt-4o-mini', name: 'GPT-4o Mini (Fast & Cost-effective)' },
-      { id: 'o1', name: 'o1 (Deep STEM Reasoning)' },
-      { id: 'o3-mini', name: 'o3-mini (Next-Gen Reasoning)' },
-    ],
-    defaultUrl: 'https://api.openai.com/v1',
-    urlPlaceholder: 'https://api.openai.com/v1',
-    needsKey: true,
-  },
-  anthropic: {
-    name: 'Anthropic Claude',
-    badge: 'Claude 3.7 • Extended Thinking',
-    description: 'Nuanced conversational prose, human-like empathy, creative roleplay, and deep technical comprehension.',
-    models: [
-      { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet (Hybrid Reasoning)' },
-      { id: 'claude-3-5-sonnet-latest', name: 'Claude 3.5 Sonnet (Nuanced & Sharp)' },
-      { id: 'claude-3-5-haiku-latest', name: 'Claude 3.5 Haiku (Instant Pacing)' },
-    ],
-    defaultUrl: 'https://api.anthropic.com/v1',
-    urlPlaceholder: 'https://api.anthropic.com/v1',
-    needsKey: true,
-  },
-  custom: {
-    name: 'Custom OpenAI-Compatible',
-    badge: 'Groq • Together • DeepSeek • LocalAI',
-    description: 'Any OpenAI API compatible endpoint including Groq, Together AI, DeepSeek, vLLM, or OpenRouter.',
-    models: [
-      { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B Versatile' },
-      { id: 'deepseek-chat', name: 'DeepSeek Chat' },
-      { id: 'custom-model', name: 'Custom Model ID (Type below)' },
-    ],
-    defaultUrl: 'https://api.groq.com/openai/v1',
-    urlPlaceholder: 'https://api.groq.com/openai/v1',
-    needsKey: false,
-  },
-  ollama: {
-    name: 'Ollama (Local / Remote)',
-    badge: 'Private • Offline • Self-Hosted',
-    description: 'Run private local open-source models on your local machine or reachable local network host.',
-    models: [
-      { id: 'llama3.2', name: 'Llama 3.2 (Default)' },
-      { id: 'mistral', name: 'Mistral 7B' },
-      { id: 'qwen2.5', name: 'Qwen 2.5' },
-      { id: 'custom-ollama', name: 'Custom Ollama Model' },
-    ],
-    defaultUrl: 'http://localhost:11434',
-    urlPlaceholder: 'http://localhost:11434',
-    needsKey: false,
-  },
-};
 
 export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   const [config, setConfig] = useState<ProvidersConfigResponse | null>(null);
