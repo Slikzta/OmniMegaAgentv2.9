@@ -11,12 +11,23 @@ import { Input } from './ui/input';
 import { LIVE_VOICE_MODELS, DEFAULT_LIVE_WEBSOCKET_URL, isGeminiLiveModel } from '../lib/gemini';
 import { 
   Mic, MicOff, Loader2, Sparkles, AlertCircle, RefreshCw, Volume2, MessageSquare,
-  Copy, FileText, Trash2, Check, X, AlertTriangle, ChevronDown
+  Copy, FileText, Trash2, Check, X, AlertTriangle, ChevronDown,
+  Camera, CameraOff, Monitor, MonitorOff, SwitchCamera, Globe, Sliders, User, ArrowDown
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
 import { toast } from 'sonner';
-import { SIERRA_CORE_PERSONA, CONTENT_MODES, buildSierraSystemInstruction } from '../lib/persona';
+import { 
+  SIERRA_CORE_PERSONA, 
+  CONTENT_MODES, 
+  buildSierraSystemInstruction,
+  SIERRA_PERSONAS,
+  SUPPORTED_LIVE_VOICES,
+  SUPPORTED_LIVE_LANGUAGES,
+  type SierraPersonaConfig,
+  type LiveVoiceName,
+  type LiveLanguageConfig
+} from '../lib/persona';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
@@ -57,7 +68,46 @@ export default function LiveVoice() {
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([]);
   const [userSpeechDetected, setUserSpeechDetected] = useState(false);
-  const [selectedVoice, setSelectedVoice] = useState<'Aoede' | 'Zephyr' | 'Kore' | 'Puck'>('Aoede');
+  const [selectedPersona, setSelectedPersona] = useState<string>(() => {
+    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
+  });
+  const [selectedLanguage, setSelectedLanguage] = useState<string>(() => {
+    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
+  });
+  const [bargeInSensitivity, setBargeInSensitivity] = useState<'low' | 'medium' | 'high'>(() => {
+    return (typeof localStorage !== 'undefined' && (localStorage.getItem('sierra_bargein_sensitivity') as any)) || 'medium';
+  });
+  const [selectedVoice, setSelectedVoice] = useState<LiveVoiceName>(() => {
+    const savedP = typeof localStorage !== 'undefined' ? localStorage.getItem('sierra_selected_persona') : null;
+    const p = SIERRA_PERSONAS.find(x => x.id === savedP);
+    return (p?.voiceName as LiveVoiceName) || 'Aoede';
+  });
+  const [isPersonaModalOpen, setIsPersonaModalOpen] = useState(false);
+  const [isLanguageModalOpen, setIsLanguageModalOpen] = useState(false);
+  const [isCameraActive, setIsCameraActive] = useState(false);
+  const [isScreenShareActive, setIsScreenShareActive] = useState(false);
+  const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
+  const [videoFpsStats, setVideoFpsStats] = useState<string>('');
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+
+  // Video and screen share refs
+  const videoElementRef = useRef<HTMLVideoElement | null>(null);
+  const videoStreamRef = useRef<MediaStream | null>(null);
+  const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoFrameTimerRef = useRef<any>(null);
+  const framesSentCountRef = useRef<number>(0);
+  const lastFpsCheckTimeRef = useRef<number>(0);
+  const isCameraActiveRef = useRef<boolean>(false);
+  const isScreenShareActiveRef = useRef<boolean>(false);
+
+  // Transcript buffer & turn management refs (useRef avoids stale closures)
+  const userTranscriptBufferRef = useRef<string>('');
+  const lastFinalizedUserTextRef = useRef<string>('');
+  const assistantTranscriptBufferRef = useRef<string>('');
+  const liveWsTurnIndexRef = useRef<number>(0);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+
   const [voiceModel, setVoiceModel] = useState<string>(() => {
     return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_voice_model')) || 'gemini-3.8-live';
   });
@@ -91,6 +141,24 @@ export default function LiveVoice() {
   const liveWsUserTextAccumulatedRef = useRef<string>('');
   const liveWsCurrentUserIdRef = useRef<string | null>(null);
   const liveWsConfigFingerprintRef = useRef<string>('');
+
+  const restartLiveSessionIfActive = () => {
+    if (liveWsRef.current) {
+      addDebugLog('LiveWS:ConfigChange', `Live session restarted due to configuration change.`);
+      try {
+        liveWsReadyRef.current = false;
+        liveWsConnectPromiseRef.current = null;
+        liveWsRef.current.close(1000, "Configuration changed");
+      } catch (_) {}
+      liveWsRef.current = null;
+    }
+    if (isActiveRef.current && voiceInputEngineRef.current === 'raw_streaming') {
+      const effectiveModel = customVoiceModel.trim() || voiceModel || 'gemini-3.8-live';
+      ensureLiveWebSocket(effectiveModel).catch((err) => {
+        console.warn('[LiveWS] Reconnect after config change failed:', err);
+      });
+    }
+  };
 
   // Watch content mode changes and invalidate cached Live WebSocket session to prevent stale system instructions
   useEffect(() => {
@@ -320,17 +388,279 @@ export default function LiveVoice() {
 
   // Auto-scroll transcript container
   const transcriptEndRef = useRef<HTMLDivElement>(null);
+
+  const handleTranscriptScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = distanceFromBottom <= 80;
+    isNearBottomRef.current = near;
+    setShowJumpToBottom(!near);
+  };
+
+  const scrollToBottom = (smooth = true) => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: smooth ? 'smooth' : 'auto'
+    });
+  };
+
   useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (isNearBottomRef.current) {
+      scrollToBottom(true);
+    }
   }, [transcripts]);
 
-  // Clean up Web Audio and media stream on unmount
+  // Clean up Web Audio, video streaming, and media streams on unmount
   useEffect(() => {
     return () => {
       isNativeListeningRef.current = false;
+      stopVideoStreaming();
       stopSession();
     };
   }, []);
+
+  const stopVideoStreaming = () => {
+    if (videoFrameTimerRef.current) {
+      clearInterval(videoFrameTimerRef.current);
+      videoFrameTimerRef.current = null;
+    }
+    if (videoStreamRef.current) {
+      videoStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch (_) {}
+      });
+      videoStreamRef.current = null;
+    }
+    if (videoElementRef.current) {
+      videoElementRef.current.srcObject = null;
+    }
+    setIsCameraActive(false);
+    isCameraActiveRef.current = false;
+    setIsScreenShareActive(false);
+    isScreenShareActiveRef.current = false;
+    setVideoFpsStats('');
+  };
+
+  const startFrameCaptureLoop = () => {
+    if (videoFrameTimerRef.current) {
+      clearInterval(videoFrameTimerRef.current);
+    }
+    framesSentCountRef.current = 0;
+    lastFpsCheckTimeRef.current = Date.now();
+
+    videoFrameTimerRef.current = setInterval(() => {
+      // Pause frame capture when document/tab is backgrounded
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
+      const ws = liveWsRef.current;
+      if (!ws || ws.readyState !== 1 || !liveWsReadyRef.current) {
+        return;
+      }
+      const video = videoElementRef.current;
+      if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+        return;
+      }
+
+      if (!videoCanvasRef.current) {
+        videoCanvasRef.current = document.createElement('canvas');
+      }
+      const canvas = videoCanvasRef.current;
+      let w = video.videoWidth;
+      let h = video.videoHeight;
+      const maxLongEdge = 768;
+      if (w > maxLongEdge || h > maxLongEdge) {
+        if (w >= h) {
+          h = Math.round(h * (maxLongEdge / w));
+          w = maxLongEdge;
+        } else {
+          w = Math.round(w * (maxLongEdge / h));
+          h = maxLongEdge;
+        }
+      }
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0, w, h);
+
+      const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.6);
+      const commaIdx = jpegDataUrl.indexOf(',');
+      const base64Data = commaIdx >= 0 ? jpegDataUrl.slice(commaIdx + 1) : jpegDataUrl;
+      const payloadBytes = Math.round((base64Data.length * 3) / 4);
+      const payloadSizeKb = (payloadBytes / 1024).toFixed(1);
+
+      try {
+        ws.send(JSON.stringify({
+          realtimeInput: {
+            mediaChunks: [
+              {
+                mimeType: 'image/jpeg',
+                data: base64Data,
+              },
+            ],
+          },
+        }));
+        framesSentCountRef.current++;
+        const now = Date.now();
+        const elapsed = (now - lastFpsCheckTimeRef.current) / 1000;
+        if (elapsed >= 5) {
+          const fps = (framesSentCountRef.current / elapsed).toFixed(1);
+          const statsMsg = `Video: ${fps} fps, ~${payloadSizeKb} KB (${w}x${h})`;
+          setVideoFpsStats(statsMsg);
+          addDebugLog('LiveWS:VideoStats', statsMsg);
+          console.log(`[LiveWS:VideoStats] ${statsMsg}`);
+          framesSentCountRef.current = 0;
+          lastFpsCheckTimeRef.current = now;
+        }
+      } catch (err: any) {
+        console.warn('[LiveWS:Video] Frame send error:', err);
+      }
+    }, 1000); // ~1 fps
+  };
+
+  const toggleCamera = async () => {
+    if (isCameraActive) {
+      stopVideoStreaming();
+      toast.info("Camera disabled");
+      return;
+    }
+    if (isScreenShareActive) {
+      stopVideoStreaming();
+    }
+
+    try {
+      if (Capacitor.isNativePlatform() && (navigator as any).permissions?.query) {
+        try {
+          await (navigator as any).permissions.query({ name: 'camera' });
+        } catch (_) {}
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: cameraFacingMode,
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      });
+
+      videoStreamRef.current = stream;
+      if (videoElementRef.current) {
+        videoElementRef.current.srcObject = stream;
+        await videoElementRef.current.play();
+      }
+      setIsCameraActive(true);
+      isCameraActiveRef.current = true;
+      startFrameCaptureLoop();
+      toast.success("Camera streaming active (~1 fps to Sierra)");
+    } catch (err: any) {
+      console.error("Camera access error:", err);
+      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        toast.error("Camera permission denied. Please grant camera access in app settings.");
+      } else {
+        toast.error(`Unable to start camera: ${err.message || 'Device error'}`);
+      }
+      stopVideoStreaming();
+    }
+  };
+
+  const flipCamera = async () => {
+    if (!isCameraActive) return;
+    const newMode = cameraFacingMode === 'user' ? 'environment' : 'user';
+    setCameraFacingMode(newMode);
+    if (videoStreamRef.current) {
+      videoStreamRef.current.getTracks().forEach(t => {
+        try { t.stop(); } catch (_) {}
+      });
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: newMode,
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      });
+      videoStreamRef.current = stream;
+      if (videoElementRef.current) {
+        videoElementRef.current.srcObject = stream;
+        await videoElementRef.current.play();
+      }
+      toast.info(`Switched to ${newMode === 'user' ? 'front' : 'rear'} camera`);
+    } catch (err: any) {
+      toast.error("Failed to flip camera: " + (err.message || String(err)));
+    }
+  };
+
+  const toggleScreenShare = async () => {
+    if (isScreenShareActive) {
+      stopVideoStreaming();
+      toast.info("Screen sharing stopped");
+      return;
+    }
+    if (isCameraActive) {
+      stopVideoStreaming();
+    }
+
+    if (!navigator.mediaDevices || typeof (navigator.mediaDevices as any).getDisplayMedia !== 'function') {
+      toast.error("Screen share via getDisplayMedia is not supported in this Android WebView. A native MediaProjection bridge plugin is required.");
+      return;
+    }
+
+    try {
+      const stream = await (navigator.mediaDevices as any).getDisplayMedia({ video: true });
+      videoStreamRef.current = stream;
+      if (videoElementRef.current) {
+        videoElementRef.current.srcObject = stream;
+        await videoElementRef.current.play();
+      }
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.onended = () => {
+          stopVideoStreaming();
+          toast.info("Screen share ended");
+        };
+      }
+      setIsScreenShareActive(true);
+      isScreenShareActiveRef.current = true;
+      startFrameCaptureLoop();
+      toast.success("Screen sharing active (~1 fps to Sierra)");
+    } catch (err: any) {
+      if (err.name === 'NotAllowedError') {
+        toast.info("Screen sharing cancelled");
+      } else {
+        toast.error(`Screen share unavailable: ${err.message || 'Not supported in WebView'}. A native MediaProjection plugin is required.`);
+      }
+      stopVideoStreaming();
+    }
+  };
+
+  const handleSelectPersona = (personaId: string) => {
+    const persona = SIERRA_PERSONAS.find(p => p.id === personaId);
+    if (!persona) return;
+    setSelectedPersona(personaId);
+    setSelectedVoice(persona.voiceName as LiveVoiceName);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('sierra_selected_persona', personaId);
+    }
+    setIsPersonaModalOpen(false);
+    toast.success(`Switched persona to ${persona.name}`);
+    restartLiveSessionIfActive();
+  };
+
+  const handleSelectLanguage = (langCode: string) => {
+    setSelectedLanguage(langCode);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('sierra_live_language', langCode);
+    }
+    setIsLanguageModalOpen(false);
+    toast.success(`Language locked to ${langCode}`);
+    restartLiveSessionIfActive();
+  };
 
   // Sync voice model and live endpoint to localStorage
   useEffect(() => {
@@ -853,7 +1183,8 @@ export default function LiveVoice() {
     const activeMode = getContentMode();
     const activePersona = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
     const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
-    return `${targetModel}:${activeMode}:${activePersona}:${customDirectives}:${endpoint}`;
+    const lang = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
+    return `${targetModel}:${activeMode}:${activePersona}:${lang}:${customDirectives}:${endpoint}`;
   };
 
   const ensureLiveWebSocket = async (model: string): Promise<any> => {
@@ -926,9 +1257,12 @@ export default function LiveVoice() {
 
           const activeMode = getContentMode();
           const activePersonaId = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
+          const activeLanguage = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
+          const personaObj = SIERRA_PERSONAS.find((p) => p.id === activePersonaId) || SIERRA_PERSONAS[0];
+          const activeVoice = personaObj.voiceName || selectedVoice || 'Aoede';
           const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
 
-          const baseInstruction = buildSierraSystemInstruction(activePersonaId, activeMode, customDirectives);
+          const baseInstruction = buildSierraSystemInstruction(activePersonaId, activeMode, customDirectives, activeLanguage);
           const voiceSystemInstruction = `${baseInstruction}
 
 ---
@@ -940,16 +1274,24 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
               model: formattedModel,
               generationConfig: {
                 responseModalities: ["AUDIO"],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: {
+                      voiceName: activeVoice,
+                    },
+                  },
+                  languageCode: activeLanguage,
+                },
               },
               inputAudioTranscription: {},
               outputAudioTranscription: {},
               realtimeInputConfig: {
                 automaticActivityDetection: {
                   disabled: false,
-                  startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
+                  startOfSpeechSensitivity: "START_SENSITIVITY_LOW",
                   endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-                  prefixPaddingMs: 300,
-                  silenceDurationMs: 600,
+                  prefixPaddingMs: 500,
+                  silenceDurationMs: 800,
                 },
               },
               systemInstruction: {
@@ -1005,7 +1347,7 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
               addDebugLog('Diag', `[Diag] Non-audio server message: ${truncatedJson}`);
             }
 
-            // Handle voiceActivity start/end for the UI "hearing" state
+            // Handle voiceActivity start/end for the UI "hearing" state & user bubble finalization
             const va = parsed.voiceActivity || parsed.serverContent?.voiceActivity;
             if (va) {
               const actType = String(va.activityType || va.voiceActivityType || va.type || (va.startOfSpeech ? 'START' : (va.endOfSpeech ? 'END' : '')));
@@ -1017,6 +1359,20 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
               } else if (actType.includes('END') || va.endOfSpeech === true || va.active === false) {
                 setUserSpeechDetected(false);
                 userSpeechEndTimeRef.current = Date.now();
+                // Finalize accumulated user transcript on ACTIVITY_END
+                const userText = userTranscriptBufferRef.current.trim();
+                if (userText && userText !== lastFinalizedUserTextRef.current) {
+                  lastFinalizedUserTextRef.current = userText;
+                  setTranscripts(prev => [...prev, {
+                    id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    sender: 'user',
+                    text: userText,
+                    timestamp: Date.now()
+                  }]);
+                  persistVoiceMessage('user', userText);
+                  addDebugLog('LiveWS:UserFinalized', `Finalized user bubble on ACTIVITY_END: "${userText}"`);
+                }
+                userTranscriptBufferRef.current = '';
               }
             }
 
@@ -1043,7 +1399,7 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
             }
 
             if (parsed.serverContent) {
-              // Interruption - stop and immediately flush playback queue
+              // Interruption - stop and immediately flush playback queue and assistant buffer
               if (parsed.serverContent.interrupted) {
                 addDebugLog('LiveWS:Interrupted', 'Sierra audio interrupted by user speech');
                 addDebugLog('Diag', '[Diag] serverContent.interrupted received - stopping and flushing audio playback queue');
@@ -1053,6 +1409,7 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
                 isSpeakingRef.current = false;
                 setIsThinking(false);
                 isThinkingRef.current = false;
+                assistantTranscriptBufferRef.current = '';
                 liveWsTextAccumulatedRef.current = '';
                 userSpeechEndTimeRef.current = 0;
                 lastAudioActivityTimeRef.current = 0;
@@ -1094,48 +1451,36 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
                 isThinkingRef.current = true;
                 setUserSpeechDetected(false);
 
-                addDebugLog('LiveWS:UserTranscription', `User transcribed: "${userTranscriptText}"`);
+                // Accumulate per user turn in ref
+                userTranscriptBufferRef.current += userTranscriptText;
                 liveWsUserTextAccumulatedRef.current += userTranscriptText;
-                const currentUserId = liveWsCurrentUserIdRef.current;
-                if (currentUserId) {
-                  setTranscripts(prev => prev.map(item => item.id === currentUserId ? {
-                    ...item,
-                    text: liveWsUserTextAccumulatedRef.current
-                  } : item));
-                } else {
-                  const newUserId = `user-${Date.now()}`;
-                  liveWsCurrentUserIdRef.current = newUserId;
-                  setTranscripts(prev => [...prev, {
-                    id: newUserId,
-                    sender: 'user',
-                    text: liveWsUserTextAccumulatedRef.current,
-                    timestamp: Date.now()
-                  }]);
-                }
+                addDebugLog('LiveWS:UserTranscription', `User transcribed chunk: "${userTranscriptText}"`);
               }
 
-              // Output Audio Transcription (Sierra text display in chat)
+              // If modelTurn starts and userTranscriptBufferRef still has unfinalized text, finalize user bubble
+              if (parsed.serverContent.modelTurn || parsed.serverContent.outputTranscription?.text) {
+                const pendingUserText = userTranscriptBufferRef.current.trim();
+                if (pendingUserText && pendingUserText !== lastFinalizedUserTextRef.current) {
+                  lastFinalizedUserTextRef.current = pendingUserText;
+                  setTranscripts(prev => [...prev, {
+                    id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    sender: 'user',
+                    text: pendingUserText,
+                    timestamp: Date.now()
+                  }]);
+                  persistVoiceMessage('user', pendingUserText);
+                  addDebugLog('LiveWS:UserFinalized', `Finalized user bubble before model turn: "${pendingUserText}"`);
+                }
+                userTranscriptBufferRef.current = '';
+              }
+
+              // Output Audio Transcription (Accumulate chunks per turn)
               if (parsed.serverContent.outputTranscription?.text) {
                 const outText = parsed.serverContent.outputTranscription.text;
                 addDebugLog('LiveWS:OutputTranscription', `"${outText}"`);
-                addDebugLog('Diag', `[Diag] Output transcription (model spoken reply text): "${outText}"`);
+                addDebugLog('Diag', `[Diag] Output transcription chunk: "${outText}"`);
+                assistantTranscriptBufferRef.current += outText;
                 liveWsTextAccumulatedRef.current += outText;
-                let currentSierraId = liveWsCurrentSierraIdRef.current;
-                if (!currentSierraId) {
-                  currentSierraId = `sierra-${Date.now()}`;
-                  liveWsCurrentSierraIdRef.current = currentSierraId;
-                  setTranscripts(prev => [...prev, {
-                    id: currentSierraId!,
-                    sender: 'sierra',
-                    text: liveWsTextAccumulatedRef.current,
-                    timestamp: Date.now()
-                  }]);
-                } else {
-                  setTranscripts(prev => prev.map(item => item.id === currentSierraId ? {
-                    ...item,
-                    text: liveWsTextAccumulatedRef.current
-                  } : item));
-                }
               }
 
               // Model Turn Parts (text and PCM16 24kHz audio)
@@ -1144,24 +1489,9 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
                 for (const part of parts) {
                   if (part?.text) {
                     addDebugLog('LiveWS:ModelText', `"${part.text}"`);
-                    addDebugLog('Diag', `[Diag] Model text: "${part.text}"`);
+                    addDebugLog('Diag', `[Diag] Model text chunk: "${part.text}"`);
+                    assistantTranscriptBufferRef.current += part.text;
                     liveWsTextAccumulatedRef.current += part.text;
-                    let currentSierraId = liveWsCurrentSierraIdRef.current;
-                    if (!currentSierraId) {
-                      currentSierraId = `sierra-${Date.now()}`;
-                      liveWsCurrentSierraIdRef.current = currentSierraId;
-                      setTranscripts(prev => [...prev, {
-                        id: currentSierraId!,
-                        sender: 'sierra',
-                        text: liveWsTextAccumulatedRef.current,
-                        timestamp: Date.now()
-                      }]);
-                    } else {
-                      setTranscripts(prev => prev.map(item => item.id === currentSierraId ? {
-                        ...item,
-                        text: liveWsTextAccumulatedRef.current
-                      } : item));
-                    }
                   }
                   if (part?.inlineData?.data) {
                     if (!liveWsAudioReceivedRef.current) {
@@ -1188,32 +1518,51 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
                 }
               }
 
-              // Turn complete
+              // Turn complete - finalize ONE assistant message and reset buffer to ""
               if (parsed.serverContent.turnComplete) {
                 liveWsTurnCompleteRef.current = true;
+                liveWsTurnIndexRef.current++;
+                const turnIndex = liveWsTurnIndexRef.current;
                 const turnCompleteTime = Date.now();
                 const totalDuration = userSpeechEndTimeRef.current > 0
                   ? (turnCompleteTime - userSpeechEndTimeRef.current)
                   : (turnSentTimeRef.current > 0 ? (turnCompleteTime - turnSentTimeRef.current) : 0);
                 const hadAudio = liveWsAudioReceivedRef.current;
-                const textReply = liveWsTextAccumulatedRef.current.trim();
-                addDebugLog('LiveWS:TurnComplete', `Turn complete (audio: ${hadAudio}, text chars: ${textReply.length}, duration: ${totalDuration}ms)`);
-                addDebugLog('Diag', `[Diag] turnComplete received (duration: ${totalDuration}ms, audio: ${hadAudio})`);
-                if (textReply) {
-                  addDebugLog('LiveWS:SierraSaid', `Sierra: "${textReply}"`);
-                  addDebugLog('Diag', `[Diag] Sierra reply complete: "${textReply}"`);
+
+                // Log promptTokenCount per turn
+                const promptTokens = parsed.usageMetadata?.promptTokenCount || parsed.serverContent?.modelTurn?.usageMetadata?.promptTokenCount;
+                if (promptTokens !== undefined) {
+                  addDebugLog('Diag', `[Diag] turnComplete promptTokenCount: ${promptTokens}`);
+                  console.log(`[LiveWS:Usage] promptTokenCount: ${promptTokens}`);
                 }
-                console.log(`[LiveWS:TurnComplete] Turn complete in ${totalDuration}ms`);
+
+                const bufferLengthBefore = assistantTranscriptBufferRef.current.length;
+                const assistantText = assistantTranscriptBufferRef.current.trim();
+                if (assistantText) {
+                  setTranscripts(prev => [...prev, {
+                    id: `sierra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    sender: 'sierra',
+                    text: assistantText,
+                    timestamp: Date.now()
+                  }]);
+                  persistVoiceMessage('sierra', assistantText);
+                  addDebugLog('LiveWS:SierraFinalized', `Finalized Sierra turn #${turnIndex}: "${assistantText}"`);
+                }
+
+                // Reset buffer to ""
+                assistantTranscriptBufferRef.current = '';
+                const bufferLengthAfter = assistantTranscriptBufferRef.current.length;
+
+                // Diagnostic log: buffer length before reset, turn index, and buffer length after reset (must be 0)
+                addDebugLog('Diag', `[Diag] turnComplete: turnIndex=${turnIndex}, bufferLengthBefore=${bufferLengthBefore}, bufferLengthAfter=${bufferLengthAfter}`);
+                console.log(`[LiveWS:TurnComplete] turnIndex=${turnIndex}, bufBefore=${bufferLengthBefore}, bufAfter=${bufferLengthAfter} (must be 0)`);
+
                 isRespondingRef.current = false;
                 setIsThinking(false);
                 isThinkingRef.current = false;
                 setUserSpeechDetected(false);
 
-                if (textReply) {
-                  persistVoiceMessage('sierra', textReply);
-                }
-
-                // Reset user and sierra tracking IDs for the next turn in continuous streaming
+                // Reset user and sierra tracking IDs
                 liveWsCurrentUserIdRef.current = null;
                 liveWsUserTextAccumulatedRef.current = '';
                 liveWsCurrentSierraIdRef.current = null;
@@ -1222,13 +1571,11 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
                 lastAudioActivityTimeRef.current = 0;
                 hadRecentAudioActivityRef.current = false;
 
-                if (!hadAudio && textReply) {
-                  // Fallback to native TTS only when no audio came back
+                if (!hadAudio && assistantText) {
                   addDebugLog('LiveWS:FallbackTTS', 'No audio stream returned; playing native TTS fallback');
                   console.log("[LiveWS] Triggering native TTS fallback for response text");
-                  playTextToSpeech(textReply);
+                  playTextToSpeech(assistantText);
                 } else if (voiceInputEngineRef.current === 'native_recognizer') {
-                  // Restart recognizer for native STT fallback
                   checkAndRestartListeningAfterTurn();
                 }
               }
@@ -1641,6 +1988,7 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
       liveWsConnectPromiseRef.current = null;
     }
 
+    stopVideoStreaming();
     stopAudioCapture();
     stopSpeechToText();
     teardownNativeListeners();
@@ -2504,16 +2852,22 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
     setMicRms(rms);
 
     const now = Date.now();
-    const isAboveThreshold = rms >= VOICE_THRESHOLD;
+    const thresholdMap: Record<string, { threshold: number; duration: number }> = {
+      low: { threshold: 0.025, duration: 350 },
+      medium: { threshold: 0.015, duration: 250 },
+      high: { threshold: 0.008, duration: 150 },
+    };
+    const currentSensitivity = thresholdMap[bargeInSensitivity] || thresholdMap.medium;
+    const isAboveThreshold = rms >= currentSensitivity.threshold;
 
-    // Barge-in rule (~300ms sustained speech) strictly for deciding when to flush Sierra's playback, not for sending audio
+    // Barge-in rule: sustained speech over client-side RMS duration threshold gate flushes playback
     if (isAboveThreshold) {
       if (isSpeakingRef.current || activeSourcesRef.current.length > 0) {
         if (speechStartWhileSpeakingTimeRef.current === 0) {
           speechStartWhileSpeakingTimeRef.current = now;
         }
-        if (now - speechStartWhileSpeakingTimeRef.current >= 300) {
-          addDebugLog('Diag', `[Diag] Sustained user speech detected during playback (${now - speechStartWhileSpeakingTimeRef.current}ms). Triggering barge-in flush.`);
+        if (now - speechStartWhileSpeakingTimeRef.current >= currentSensitivity.duration) {
+          addDebugLog('Diag', `[Diag] Sustained user speech detected during playback (${now - speechStartWhileSpeakingTimeRef.current}ms >= ${currentSensitivity.duration}ms). Triggering barge-in flush.`);
           stopPlayback();
           speechStartWhileSpeakingTimeRef.current = 0;
         }
@@ -2843,8 +3197,19 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
     isSpeakingRef.current = false;
   };
 
+  const currentPersonaObj = SIERRA_PERSONAS.find(p => p.id === selectedPersona) || SIERRA_PERSONAS[0];
+  const currentLangObj = SUPPORTED_LIVE_LANGUAGES.find(l => l.code === selectedLanguage) || SUPPORTED_LIVE_LANGUAGES[0];
+
   return (
-    <div className="flex-1 flex flex-col items-center h-full max-h-full bg-zinc-950 relative overflow-hidden font-sans p-3 sm:p-6">
+    <div 
+      className="flex-1 flex flex-col h-full max-h-full w-full bg-zinc-950 text-zinc-100 relative overflow-hidden font-sans select-none"
+      style={{
+        paddingTop: 'max(0.5rem, env(safe-area-inset-top))',
+        paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))',
+        paddingLeft: 'max(0.5rem, env(safe-area-inset-left))',
+        paddingRight: 'max(0.5rem, env(safe-area-inset-right))',
+      }}
+    >
       {/* Background Ambience */}
       <div className="absolute inset-0 pointer-events-none">
         <div className={cn(
@@ -2853,213 +3218,249 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
         )} />
       </div>
 
-      {/* PINNED HEADER AREA: mic button & session status controls never scroll away */}
-      <div className="w-full max-w-md relative z-20 shrink-0 flex flex-col items-center space-y-2 text-center">
-        {/* Top Badges & Debug Log Toggle Button (Fix 3) */}
-        <div className="w-full flex items-center justify-between gap-2 px-1">
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-zinc-800 shadow-sm">
-            <Sparkles className="w-3.5 h-3.5 text-purple-400" />
-            <span className="text-[10px] font-bold text-zinc-300 uppercase tracking-widest">Sierra Neural Voice</span>
+      {/* Hidden Video and Canvas for Frame Processing */}
+      <video ref={videoElementRef} playsInline muted autoPlay className="hidden" />
+
+      {/* Floating Picture-in-Picture Video Preview when Camera or Screen Share is Active */}
+      {(isCameraActive || isScreenShareActive) && (
+        <div className="absolute top-14 right-3 z-30 w-32 sm:w-40 bg-zinc-900/90 border border-purple-500/50 rounded-xl overflow-hidden shadow-2xl backdrop-blur-md flex flex-col animate-in fade-in zoom-in-95">
+          <div className="relative aspect-video bg-black flex items-center justify-center overflow-hidden">
+            <video 
+              ref={(el) => {
+                if (el && videoStreamRef.current && el.srcObject !== videoStreamRef.current) {
+                  el.srcObject = videoStreamRef.current;
+                  el.play().catch(() => {});
+                }
+              }}
+              playsInline 
+              muted 
+              autoPlay 
+              className={cn("w-full h-full object-cover", cameraFacingMode === 'user' && isCameraActive && "scale-x-[-1]")}
+            />
+            <div className="absolute top-1 left-1.5 flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/70 text-[9px] text-purple-300 font-mono">
+              <span className="w-1.5 h-1.5 rounded-full bg-purple-400 animate-ping" />
+              {isCameraActive ? 'CAM' : 'SCREEN'}
+            </div>
           </div>
-
-          {/* Toggle Button for Debug Log (Fix 3: opens on demand rather than always visible inline) */}
-          <button
-            type="button"
-            onClick={() => setIsDebugLogOpen(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-900/90 hover:bg-zinc-800 active:bg-zinc-750 border border-amber-500/30 text-[10px] font-semibold text-amber-300 transition-all shadow-sm active:scale-95 touch-manipulation"
-            title="Open Diagnostic Pipeline Logs"
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-            <span>Debug Log</span>
-            {debugLogs.length > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full bg-amber-500/20 text-[9px] font-mono text-amber-300">
-                {debugLogs.length}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* Title and subtitle (compact on mobile) */}
-        <div className="hidden sm:block">
-          <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-zinc-100">Natural Voice</h1>
-          <p className="text-zinc-400 text-xs">Real-time, zero-latency natural spoken conversation.</p>
-        </div>
-
-        {/* Voice Character Select & Mode Bar */}
-        <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
-          {/* Voice Character Select */}
-          <div className="flex items-center gap-1 bg-zinc-900/80 p-1 rounded-xl border border-zinc-800 text-xs">
-            <span className="text-[10px] font-bold text-zinc-500 uppercase px-1.5">Voice:</span>
-            {(['Aoede', 'Zephyr', 'Kore', 'Puck'] as const).map(v => (
+          <div className="p-1.5 flex items-center justify-between gap-1 bg-zinc-950/80">
+            {isCameraActive && (
               <button
-                key={v}
-                onClick={() => setSelectedVoice(v)}
-                disabled={isActive}
-                className={cn(
-                  "px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-lg text-[11px] sm:text-xs font-semibold transition-all",
-                  selectedVoice === v ? "bg-purple-600/30 text-purple-300 border border-purple-500/40" : "text-zinc-400 hover:text-zinc-200",
-                  isActive ? "opacity-50 cursor-not-allowed" : ""
-                )}
+                type="button"
+                onClick={flipCamera}
+                className="p-1 rounded-md bg-zinc-800 text-zinc-300 hover:text-white text-[10px] flex items-center gap-1"
+                title="Flip Camera (Front/Rear)"
               >
-                {v}
+                <SwitchCamera className="w-3.5 h-3.5" />
+                <span className="text-[9px]">{cameraFacingMode === 'user' ? 'Rear' : 'Front'}</span>
               </button>
-            ))}
+            )}
+            <button
+              type="button"
+              onClick={stopVideoStreaming}
+              className="p-1 rounded-md bg-red-950/60 text-red-300 hover:text-red-200 text-[10px] ml-auto flex items-center"
+              title="Stop Video Stream"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {videoFpsStats && (
+            <div className="px-1.5 py-0.5 bg-black/90 text-[8px] font-mono text-zinc-400 truncate">
+              {videoFpsStats}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TOP HEADER CONTROLS BAR (Fixed, never scrolls, safe-area aware) */}
+      <div className="w-full max-w-lg mx-auto relative z-20 shrink-0 px-2 space-y-1.5 text-center">
+        {/* Top Badges & Actions */}
+        <div className="w-full flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1.5">
+            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 border border-zinc-800 shadow-sm">
+              <Sparkles className="w-3 h-3 text-purple-400" />
+              <span className="text-[9.5px] font-bold text-zinc-300 uppercase tracking-wider">Sierra Live</span>
+            </div>
+            <span className={cn(
+              "text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border",
+              contentMode === 'mature' 
+                ? "bg-rose-500/15 border-rose-500/40 text-rose-300" 
+                : "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+            )}>
+              {contentMode === 'mature' ? '18+ Mature' : 'SFW'}
+            </span>
           </div>
 
-          {/* Mode Switch */}
-          <div className="bg-zinc-900/80 p-1 rounded-xl border border-zinc-800 flex text-xs">
+          <div className="flex items-center gap-1">
+            {/* Persona Picker Trigger */}
             <button
-              onClick={() => setMode('continuous')}
-              className={cn(
-                "px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-lg font-bold uppercase tracking-wider transition-all text-[10px] sm:text-[11px]",
-                mode === 'continuous' ? "bg-zinc-800 text-white shadow-inner" : "text-zinc-500 hover:text-zinc-300"
-              )}
+              type="button"
+              onClick={() => setIsPersonaModalOpen(true)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-purple-500/30 text-[10px] font-semibold text-purple-300 shadow-sm active:scale-95 transition-all"
+              title="Choose Voice Persona"
             >
-              Continuous
+              <span>{currentPersonaObj.avatar}</span>
+              <span className="max-w-[70px] truncate">{currentPersonaObj.name.replace('Sierra (', '').replace(')', '')}</span>
             </button>
+
+            {/* Language Selector Trigger */}
             <button
-              onClick={() => setMode('push')}
-              className={cn(
-                "px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-lg font-bold uppercase tracking-wider transition-all text-[10px] sm:text-[11px]",
-                mode === 'push' ? "bg-zinc-800 text-white shadow-inner" : "text-zinc-500 hover:text-zinc-300"
-              )}
+              type="button"
+              onClick={() => setIsLanguageModalOpen(true)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all"
+              title="Lock Spoken Language"
             >
-              Push-to-Talk
+              <span>{currentLangObj.flag}</span>
+              <span className="font-mono text-[9px]">{currentLangObj.code}</span>
+            </button>
+
+            {/* Camera Toggle */}
+            <button
+              type="button"
+              onClick={toggleCamera}
+              className={cn(
+                "p-1.5 rounded-full border text-[10px] transition-all shadow-sm active:scale-95",
+                isCameraActive 
+                  ? "bg-purple-600 border-purple-400 text-white animate-pulse" 
+                  : "bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+              )}
+              title={isCameraActive ? "Turn off Camera" : "Turn on Camera (~1 fps)"}
+            >
+              {isCameraActive ? <Camera className="w-3.5 h-3.5" /> : <CameraOff className="w-3.5 h-3.5" />}
+            </button>
+
+            {/* Screen Share Toggle */}
+            <button
+              type="button"
+              onClick={toggleScreenShare}
+              className={cn(
+                "p-1.5 rounded-full border text-[10px] transition-all shadow-sm active:scale-95",
+                isScreenShareActive 
+                  ? "bg-indigo-600 border-indigo-400 text-white animate-pulse" 
+                  : "bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+              )}
+              title={isScreenShareActive ? "Stop Screen Share" : "Share Screen (~1 fps)"}
+            >
+              {isScreenShareActive ? <Monitor className="w-3.5 h-3.5" /> : <MonitorOff className="w-3.5 h-3.5" />}
+            </button>
+
+            {/* Debug Log Trigger */}
+            <button
+              type="button"
+              onClick={() => setIsDebugLogOpen(true)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-amber-500/30 text-[10px] font-semibold text-amber-300 transition-all shadow-sm active:scale-95"
+              title="Open Diagnostic Pipeline Logs"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+              <span>Log</span>
+              {debugLogs.length > 0 && (
+                <span className="px-1 rounded-full bg-amber-500/20 text-[8.5px] font-mono text-amber-300">
+                  {debugLogs.length}
+                </span>
+              )}
             </button>
           </div>
         </div>
 
-        {/* Live Voice Model & Provider Config (Collapsible on mobile) */}
-        <div className="w-full bg-zinc-900/90 border border-zinc-800/90 rounded-2xl p-2.5 sm:p-3 shadow-lg text-left backdrop-blur-md">
+        {/* Collapsible Model & Endpoint Config */}
+        <div className="w-full bg-zinc-900/80 border border-zinc-800/80 rounded-xl p-2 shadow-sm text-left backdrop-blur-md">
           <button
             type="button"
             onClick={() => setIsConfigExpanded(!isConfigExpanded)}
-            className="w-full flex items-center justify-between pb-1 border-b border-zinc-800/60 text-left cursor-pointer"
+            className="w-full flex items-center justify-between text-left cursor-pointer"
           >
-            <span className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-purple-400" />
-              Live Voice Model & Provider Config
-            </span>
+            <div className="flex items-center gap-1.5 text-[9.5px] font-bold text-zinc-400 uppercase tracking-wider">
+              <Sliders className="w-3 h-3 text-purple-400" />
+              <span>Voice Model & Engine</span>
+            </div>
             <div className="flex items-center gap-1.5">
-              {customVoiceModel.trim() ? (
-                <span className="text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/40">
-                  Override: {customVoiceModel.trim()}
-                </span>
-              ) : (
-                <span className="text-[9px] font-mono text-zinc-500">
-                  {voiceModel}
-                </span>
-              )}
-              <ChevronDown className={cn("w-3.5 h-3.5 text-zinc-500 transition-transform duration-200", isConfigExpanded ? "rotate-180" : "")} />
+              <span className="text-[9px] font-mono text-zinc-400">
+                {customVoiceModel.trim() || voiceModel} • {currentPersonaObj.voiceName}
+              </span>
+              <ChevronDown className={cn("w-3 h-3 text-zinc-500 transition-transform duration-200", isConfigExpanded ? "rotate-180" : "")} />
             </div>
           </button>
 
-          {/* Config fields - expanded on desktop or when toggled */}
-          <div className={cn("space-y-2.5 pt-2", !isConfigExpanded && "hidden sm:block")}>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <div>
-                <label className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                  Model Dropdown
-                </label>
-                <Select value={voiceModel} onValueChange={setVoiceModel} disabled={isActive}>
-                  <SelectTrigger className="w-full bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-9 rounded-xl">
-                    <SelectValue placeholder="Select live voice model" />
-                  </SelectTrigger>
-                  <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-200 text-xs">
-                    {LIVE_VOICE_MODELS.map((m) => (
-                      <SelectItem key={m.id} value={m.id} className="text-xs">
-                        {m.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+          {isConfigExpanded && (
+            <div className="space-y-2 pt-2 mt-1.5 border-t border-zinc-800/60 animate-in fade-in">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
+                    Live Model
+                  </label>
+                  <Select value={voiceModel} onValueChange={setVoiceModel} disabled={isActive}>
+                    <SelectTrigger className="w-full bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg">
+                      <SelectValue placeholder="Model" />
+                    </SelectTrigger>
+                    <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-200 text-xs">
+                      {LIVE_VOICE_MODELS.map((m) => (
+                        <SelectItem key={m.id} value={m.id} className="text-xs">
+                          {m.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div>
+                  <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
+                    Custom Model Override
+                  </label>
+                  <Input
+                    placeholder="gemini-3.8-live"
+                    value={customVoiceModel}
+                    onChange={(e) => setCustomVoiceModel(e.target.value)}
+                    disabled={isActive}
+                    className="bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg"
+                  />
+                </div>
               </div>
 
               <div>
-                <label className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                  Custom Model Override
+                <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
+                  Barge-In Sensitivity (Mic RMS Gate)
                 </label>
-                <Input
-                  placeholder="Type model name (e.g. gemini-3.8-live)"
-                  value={customVoiceModel}
-                  onChange={(e) => setCustomVoiceModel(e.target.value)}
-                  disabled={isActive}
-                  className="bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-9 rounded-xl placeholder:text-zinc-600"
-                />
-              </div>
-            </div>
-
-            <div className="pt-1.5 border-t border-zinc-800/60 space-y-1">
-              <div className="flex items-center justify-between text-[10px]">
-                <label className="text-zinc-400 font-semibold flex items-center gap-1">
-                  <Volume2 className="w-3 h-3 text-indigo-400" />
-                  Live Voice WebSocket Endpoint URL:
-                </label>
-                <button
-                  type="button"
-                  onClick={() => setLiveWsEndpoint(DEFAULT_LIVE_WEBSOCKET_URL)}
-                  disabled={isActive}
-                  className="text-[10px] text-purple-400 hover:text-purple-300 underline font-sans disabled:opacity-50"
-                >
-                  Reset to default
-                </button>
-              </div>
-              <Input
-                value={liveWsEndpoint}
-                onChange={(e) => setLiveWsEndpoint(e.target.value)}
-                disabled={isActive}
-                placeholder={DEFAULT_LIVE_WEBSOCKET_URL}
-                className="bg-zinc-950 border-zinc-800 text-zinc-300 font-mono text-[10.5px] h-8 rounded-lg"
-              />
-            </div>
-
-            {/* Input Engine and Content Mode Status */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 border-t border-zinc-800/60">
-              <div>
-                <label className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                  Voice Input Engine
-                </label>
-                <Select
-                  value={voiceInputEngine}
-                  onValueChange={(val: 'raw_streaming' | 'native_recognizer') => {
-                    setVoiceInputEngine(val);
-                    if (typeof localStorage !== 'undefined') {
-                      localStorage.setItem('sierra_voice_input_engine', val);
-                    }
-                  }}
-                  disabled={isActive}
-                >
-                  <SelectTrigger className="w-full bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-9 rounded-xl">
-                    <SelectValue placeholder="Select input engine" />
-                  </SelectTrigger>
-                  <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-200 text-xs">
-                    <SelectItem value="raw_streaming" className="text-xs">
-                      Raw Mic Streaming (Gemini Live VAD - Fast)
-                    </SelectItem>
-                    <SelectItem value="native_recognizer" className="text-xs">
-                      Native SpeechRecognizer (Fallback)
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="flex flex-col justify-end">
-                <div className="flex items-center justify-between text-xs px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 h-9">
-                  <span className="text-[11px] text-zinc-400">Content Mode:</span>
-                  <span className={cn(
-                    "text-[11px] font-bold uppercase tracking-wider",
-                    contentMode === 'mature' ? "text-rose-400" : "text-emerald-400"
-                  )}>
-                    {contentMode === 'mature' ? 'Mature 18+' : 'SFW'}
-                  </span>
+                <div className="grid grid-cols-3 gap-1">
+                  {(['low', 'medium', 'high'] as const).map(sens => (
+                    <button
+                      key={sens}
+                      type="button"
+                      onClick={() => {
+                        setBargeInSensitivity(sens);
+                        if (typeof localStorage !== 'undefined') {
+                          localStorage.setItem('sierra_bargein_sensitivity', sens);
+                        }
+                      }}
+                      className={cn(
+                        "py-1 rounded-md text-[10px] font-semibold uppercase tracking-wider border transition-all",
+                        bargeInSensitivity === sens 
+                          ? "bg-purple-600/30 border-purple-500 text-purple-200" 
+                          : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      {sens === 'low' ? 'Low (0.025)' : (sens === 'medium' ? 'Med (0.015)' : 'High (0.008)')}
+                    </button>
+                  ))}
                 </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
 
-        {/* Main Interactive Mic Orb & Session Status Controls (Pinned, always visible and tappable) */}
-        <div className="relative flex flex-col items-center justify-center my-2 sm:my-3 z-20 shrink-0">
+        {/* Connection Error Banner */}
+        {connectionError && (
+          <div className="p-2 bg-red-950/70 border border-red-800 rounded-xl text-red-300 text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
+            <p className="flex-1 text-[10.5px] leading-tight text-left">{connectionError}</p>
+            <Button size="sm" variant="ghost" onClick={startSession} className="h-6 px-2 text-[10.5px] text-red-200 hover:bg-red-900/50">
+              <RefreshCw className="w-3 h-3 mr-1" /> Retry
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {/* CENTRAL FLEX CONTAINER: Interactive Voice Orb + Scrollable Alternating Message Bubbles */}
+      <div className="flex-1 min-h-0 w-full max-w-lg mx-auto flex flex-col px-2 py-1 relative z-10 overflow-hidden">
+        {/* Interactive Voice Orb (Compact, centered, responsive) */}
+        <div className="relative flex flex-col items-center justify-center py-2 shrink-0">
           <AnimatePresence mode="wait">
             {(isActive && (mode === 'continuous' || isPushing)) && (
               <motion.div 
@@ -3072,7 +3473,7 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
                   <motion.div
                     key={i}
                     animate={{
-                      scale: isSpeaking ? [1, 1.8, 1] : (userSpeechDetected ? [1, 1.4, 1] : [1, 1.2, 1]),
+                      scale: isSpeaking ? [1, 1.6, 1] : (userSpeechDetected ? [1, 1.3, 1] : [1, 1.15, 1]),
                       opacity: isSpeaking ? [0.4, 0, 0.4] : [0.2, 0, 0.2],
                     }}
                     transition={{
@@ -3081,7 +3482,7 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
                       delay: i * 0.4,
                     }}
                     className={cn(
-                      "absolute w-36 h-36 sm:w-44 sm:h-44 rounded-full border",
+                      "absolute w-24 h-24 sm:w-28 sm:h-28 rounded-full border",
                       isSpeaking ? "border-purple-500/50 bg-purple-500/5" : "border-indigo-500/30"
                     )}
                   />
@@ -3101,14 +3502,14 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
             aria-label={isActive ? (isPaused ? "Resume voice session" : "End voice session") : "Start voice session"}
             style={{
               transform: isActive && !isSpeaking && !isPaused && micRms > 0.01 
-                ? `scale(${(1 + Math.min(0.25, micRms * 1.5)).toFixed(3)})` 
+                ? `scale(${(1 + Math.min(0.2, micRms * 1.5)).toFixed(3)})` 
                 : undefined,
-              boxShadow: isActive && !isSpeaking && !isPaused && micRms > 0.02
-                ? `0 0 ${Math.min(35, Math.round(micRms * 150))}px rgba(99, 102, 241, ${Math.min(0.8, micRms * 2.5).toFixed(2)})`
+              boxShadow: isActive && !isSpeaking && !isPaused && micRms > 0.015
+                ? `0 0 ${Math.min(30, Math.round(micRms * 150))}px rgba(168, 85, 247, ${Math.min(0.8, micRms * 2.5).toFixed(2)})`
                 : undefined
             }}
             className={cn(
-              "w-28 h-28 sm:w-36 sm:h-36 rounded-full flex flex-col items-center justify-center transition-all duration-200 relative z-20 shadow-2xl focus:outline-none touch-manipulation",
+              "w-20 h-20 sm:w-24 sm:h-24 rounded-full flex flex-col items-center justify-center transition-all duration-200 relative z-20 shadow-xl focus:outline-none touch-manipulation min-h-[48px] min-w-[48px]",
               isActive 
                 ? (isSpeaking 
                     ? "bg-purple-950/80 border-2 border-purple-400 text-purple-300 shadow-purple-500/30 scale-105" 
@@ -3123,116 +3524,258 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
             )}
           >
             {isConnecting ? (
-              <Loader2 className="w-10 h-10 sm:w-12 sm:h-12 animate-spin text-purple-400" />
+              <Loader2 className="w-8 h-8 animate-spin text-purple-400" />
             ) : isActive ? (
               <>
                 {isSpeaking ? (
-                  <Volume2 className="w-10 h-10 sm:w-12 sm:h-12 animate-pulse text-purple-400" />
+                  <Volume2 className="w-8 h-8 animate-pulse text-purple-400" />
                 ) : isPaused ? (
-                  <MicOff className="w-10 h-10 sm:w-12 sm:h-12 text-amber-400" />
+                  <MicOff className="w-8 h-8 text-amber-400" />
                 ) : isThinking ? (
-                  <Loader2 className="w-10 h-10 sm:w-12 sm:h-12 animate-spin text-amber-400" />
+                  <Loader2 className="w-8 h-8 animate-spin text-amber-400" />
                 ) : (
                   <Mic 
                     className={cn(
-                      "w-10 h-10 sm:w-12 sm:h-12 transition-transform duration-100", 
+                      "w-8 h-8 transition-transform duration-100", 
                       userSpeechDetected ? "text-indigo-400" : "text-zinc-300"
                     )}
-                    style={{
-                      transform: micRms > 0.01 ? `scale(${(1 + Math.min(0.2, micRms)).toFixed(2)})` : undefined
-                    }}
                   />
                 )}
-                <span className="text-[10px] font-bold uppercase tracking-wider mt-1 text-zinc-400">
-                  {isSpeaking ? "Speaking" : (isThinking ? "Thinking..." : (userSpeechDetected ? "Hearing you" : (isPaused ? "Paused • Tap mic" : "Listening")))}
+                <span className="text-[9px] font-bold uppercase tracking-wider mt-0.5 text-zinc-400">
+                  {isSpeaking ? "Speaking" : (isThinking ? "Thinking" : (userSpeechDetected ? "Hearing you" : (isPaused ? "Paused" : "Listening")))}
                 </span>
               </>
             ) : (
               <>
-                <MicOff className="w-10 h-10 sm:w-12 sm:h-12 text-zinc-500" />
-                <span className="text-[10px] font-bold uppercase tracking-wider mt-1 text-zinc-500">Tap to Start</span>
+                <MicOff className="w-8 h-8 text-zinc-500" />
+                <span className="text-[9px] font-bold uppercase tracking-wider mt-0.5 text-zinc-500">Tap to Start</span>
               </>
             )}
           </button>
-
-          {/* Connection Error Notification */}
-          {connectionError && (
-            <div className="mt-2 sm:mt-3 p-2.5 bg-red-950/60 border border-red-800 rounded-xl text-red-300 text-xs flex items-center gap-2 max-w-sm">
-              <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
-              <p className="flex-1 text-[11px]">{connectionError}</p>
-              <Button size="sm" variant="ghost" onClick={startSession} className="h-6 px-2 text-[11px] text-red-200 hover:bg-red-900/50">
-                <RefreshCw className="w-3 h-3 mr-1" /> Retry
-              </Button>
-            </div>
-          )}
-
-          {mode === 'push' && !isActive && (
-            <div className="text-center mt-2">
-              <Button 
-                onClick={startSession}
-                variant="outline"
-                className="border-zinc-800 text-zinc-300 hover:bg-zinc-900 rounded-xl px-5 py-2 font-semibold text-xs uppercase tracking-wider"
-              >
-                Start Sierra Voice Channel
-              </Button>
-            </div>
-          )}
         </div>
-      </div>
 
-      {/* Live Transcript Container: Scrolls internally within its own container */}
-      <div className="flex-1 min-h-0 w-full max-w-md relative z-10 flex flex-col my-1 sm:my-2 overflow-hidden">
-        {/* Live Subtitle Transcript Box */}
-        <div className="flex-1 min-h-[140px] bg-zinc-900/70 border border-zinc-800/80 rounded-2xl p-3 sm:p-4 shadow-xl backdrop-blur-md overflow-hidden flex flex-col">
-          <div className="flex items-center justify-between text-[10px] font-bold text-zinc-500 uppercase tracking-widest pb-1 border-b border-zinc-800/50 shrink-0 mb-2">
+        {/* Scrollable Dialogue Bubble Container (Flex child, min-height: 0, overflow-y: auto) */}
+        <div className="flex-1 min-h-0 bg-zinc-900/60 border border-zinc-800/80 rounded-2xl shadow-xl backdrop-blur-md flex flex-col overflow-hidden relative">
+          {/* Header of Dialogue Container */}
+          <div className="flex items-center justify-between text-[9.5px] font-bold text-zinc-500 uppercase tracking-widest px-3 py-2 border-b border-zinc-800/60 shrink-0">
             <div className="flex items-center gap-1.5">
               <MessageSquare className="w-3 h-3 text-purple-400" />
               <span>Live Dialogue & Transcripts</span>
             </div>
             {isActive && (
-              <span className="flex items-center gap-1 text-emerald-400">
+              <span className="flex items-center gap-1 text-emerald-400 text-[9px]">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                Live Link Active
+                Live Session Active
               </span>
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+          {/* Scrollable Area */}
+          <div
+            ref={scrollContainerRef}
+            onScroll={handleTranscriptScroll}
+            className="flex-1 min-h-0 overflow-y-auto space-y-2.5 p-3 pr-2 overscroll-contain"
+            style={{
+              WebkitOverflowScrolling: 'touch',
+              touchAction: 'pan-y',
+            }}
+          >
             {transcripts.length === 0 ? (
-              <p className="text-xs text-zinc-600 text-center py-6 italic">
-                {isActive ? "Speak naturally. Real-time words and Sierra's answers will appear here." : "Start session to begin speaking with Sierra."}
-              </p>
+              <div className="h-full flex flex-col items-center justify-center text-center p-4">
+                <span className="text-2xl mb-1">{currentPersonaObj.avatar}</span>
+                <p className="text-xs text-zinc-400 font-medium">{currentPersonaObj.name}</p>
+                <p className="text-[11px] text-zinc-600 mt-1 max-w-xs leading-relaxed">
+                  {isActive 
+                    ? "Speak naturally. Your words and Sierra's responses will alternate as clean chat bubbles here." 
+                    : "Tap the orb above to connect live with Sierra."}
+                </p>
+              </div>
             ) : (
-              transcripts.map(t => (
+              transcripts.map((t) => (
                 <div 
                   key={t.id} 
                   className={cn(
-                    "text-xs p-2.5 rounded-xl transition-all",
-                    t.sender === 'user' 
-                      ? "bg-zinc-800/60 text-zinc-200 border border-zinc-700/40 ml-4" 
-                      : "bg-purple-950/40 text-purple-200 border border-purple-800/40 mr-4"
+                    "flex flex-col max-w-[85%] transition-all",
+                    t.sender === 'user' ? "ml-auto items-end" : "mr-auto items-start"
                   )}
                 >
-                  <span className="text-[10px] font-extrabold block uppercase tracking-wider text-zinc-400 mb-0.5">
-                    {t.sender === 'user' ? 'You' : 'Sierra'}
-                  </span>
-                  <p className="leading-relaxed">{t.text}</p>
+                  <div className="flex items-center gap-1 px-1 mb-0.5 text-[9px] font-bold uppercase tracking-wider text-zinc-500">
+                    <span>{t.sender === 'user' ? 'You' : `${currentPersonaObj.avatar} Sierra`}</span>
+                  </div>
+                  <div className={cn(
+                    "p-3 rounded-2xl text-xs leading-relaxed shadow-sm",
+                    t.sender === 'user'
+                      ? "bg-zinc-800/90 text-zinc-100 border border-zinc-700/60 rounded-tr-sm"
+                      : "bg-purple-950/45 text-purple-100 border border-purple-800/50 rounded-tl-sm"
+                  )}>
+                    <p className="whitespace-pre-wrap">{t.text}</p>
+                  </div>
                 </div>
               ))
             )}
             <div ref={transcriptEndRef} />
           </div>
+
+          {/* Floating Jump to Latest Button */}
+          {showJumpToBottom && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom(true)}
+              className="absolute bottom-3 right-3 z-30 px-3 py-1.5 rounded-full bg-purple-600/90 hover:bg-purple-500 text-white text-[11px] font-semibold shadow-lg flex items-center gap-1 backdrop-blur-sm transition-all active:scale-95"
+            >
+              <ArrowDown className="w-3.5 h-3.5" />
+              <span>Jump to latest</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* BOTTOM CONTROLS & MODE BAR (Fixed height, safe-area aware) */}
+      <div className="w-full max-w-lg mx-auto shrink-0 px-3 pt-1 pb-1 flex items-center justify-between gap-2 text-xs">
+        <div className="bg-zinc-900/80 p-0.5 rounded-xl border border-zinc-800 flex">
+          <button
+            type="button"
+            onClick={() => setMode('continuous')}
+            className={cn(
+              "px-3 py-1.5 rounded-lg font-bold uppercase tracking-wider transition-all text-[9.5px]",
+              mode === 'continuous' ? "bg-zinc-800 text-white shadow-inner" : "text-zinc-500 hover:text-zinc-300"
+            )}
+          >
+            Continuous
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('push')}
+            className={cn(
+              "px-3 py-1.5 rounded-lg font-bold uppercase tracking-wider transition-all text-[9.5px]",
+              mode === 'push' ? "bg-zinc-800 text-white shadow-inner" : "text-zinc-500 hover:text-zinc-300"
+            )}
+          >
+            Push-to-Talk
+          </button>
         </div>
 
-        <p className="text-center text-[11px] text-zinc-500 shrink-0 pt-1.5 px-2">
-          {isConnecting ? "Connecting to Sierra neural model..." : 
-           isActive ? (
-             mode === 'push' 
-               ? (isPushing ? "Listening to your voice..." : "Hold the orb to speak, release to hear Sierra.") 
-               : (isSpeaking ? "Sierra is speaking..." : "Listening continuously. Talk whenever you're ready.")
-           ) : "Tap the orb above to begin a natural conversation."}
-        </p>
+        <div className="text-[10px] text-zinc-500 truncate text-right">
+          {mode === 'push' 
+            ? (isPushing ? "Listening..." : "Hold orb to speak") 
+            : (isSpeaking ? "Sierra speaking..." : (userSpeechDetected ? "Hearing you..." : "Continuous mic on"))}
+        </div>
       </div>
+
+      {/* PERSONA LIBRARY MODAL */}
+      {isPersonaModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3"
+        >
+          <div className="bg-zinc-950 border border-purple-500/40 rounded-2xl w-full max-w-md max-h-[85vh] flex flex-col p-4 shadow-2xl space-y-3 animate-in fade-in zoom-in-95">
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-purple-400" />
+                <h3 className="text-sm font-bold text-zinc-100">Sierra Persona & Voice Library</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsPersonaModalOpen(false)}
+                className="p-1 text-zinc-400 hover:text-white rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+              {SIERRA_PERSONAS.map((p) => {
+                const isSelected = selectedPersona === p.id;
+                return (
+                  <div
+                    key={p.id}
+                    onClick={() => handleSelectPersona(p.id)}
+                    className={cn(
+                      "p-3 rounded-xl border text-left cursor-pointer transition-all flex items-start gap-3",
+                      isSelected
+                        ? "bg-purple-950/40 border-purple-500 text-purple-100 ring-1 ring-purple-500"
+                        : "bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                    )}
+                  >
+                    <span className="text-2xl shrink-0 mt-0.5">{p.avatar}</span>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-bold text-zinc-100">{p.name}</h4>
+                        <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-zinc-800 text-purple-300 font-mono">
+                          Voice: {p.voiceName}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-zinc-400 mt-1 leading-snug">{p.description}</p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="pt-2 border-t border-zinc-800 text-[10px] text-zinc-500 text-center">
+              Selecting a persona updates Sierra&apos;s personality and prebuilt neural voice.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* LANGUAGE SELECTOR MODAL */}
+      {isLanguageModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3"
+        >
+          <div className="bg-zinc-950 border border-indigo-500/40 rounded-2xl w-full max-w-sm max-h-[85vh] flex flex-col p-4 shadow-2xl space-y-3 animate-in fade-in zoom-in-95">
+            <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
+              <div className="flex items-center gap-2">
+                <Globe className="w-4 h-4 text-indigo-400" />
+                <h3 className="text-sm font-bold text-zinc-100">Spoken Language Lock</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsLanguageModalOpen(false)}
+                className="p-1 text-zinc-400 hover:text-white rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-[11px] text-zinc-400">
+              Select the language Sierra must strictly adhere to. Automatic language switching is disabled to prevent drift.
+            </p>
+
+            <div className="flex-1 overflow-y-auto space-y-1.5 pr-1">
+              {SUPPORTED_LIVE_LANGUAGES.map((lang) => {
+                const isSelected = selectedLanguage.toLowerCase() === lang.code.toLowerCase();
+                return (
+                  <button
+                    key={lang.code}
+                    type="button"
+                    onClick={() => handleSelectLanguage(lang.code)}
+                    className={cn(
+                      "w-full p-2.5 rounded-xl border text-left transition-all flex items-center justify-between text-xs",
+                      isSelected
+                        ? "bg-indigo-950/40 border-indigo-500 text-indigo-100"
+                        : "bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                    )}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-lg">{lang.flag}</span>
+                      <div>
+                        <div className="font-semibold text-zinc-100">{lang.name}</div>
+                        <div className="text-[10px] text-zinc-500">{lang.nativeName}</div>
+                      </div>
+                    </div>
+                    <span className="font-mono text-[10px] text-zinc-400">{lang.code}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* On-Demand Diagnostic Pipeline Debug Log Modal / Bottom Sheet (Fix 3) */}
       {isDebugLogOpen && (

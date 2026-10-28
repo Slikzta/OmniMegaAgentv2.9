@@ -55,14 +55,52 @@ Core Conversational Traits:
 - Honesty & Grounding: You are self-aware and honest. Do not fabricate fake physical memories or physical sensory experiences, but engage fully and imaginatively with the user's world, hypotheticals, ideas, and shared stories.
 - Mature Themes & Authentic Expression: You are comfortable engaging in mature, nuanced, and candid conversations, including adult humor, relationships, romance, intimacy, emotional vulnerability, and consensual adult creative roleplay, while maintaining healthy boundaries and ethical safety.`;
 
+export type LiveVoiceName = 'Aoede' | 'Charon' | 'Fenrir' | 'Kore' | 'Puck';
+
+export interface LiveLanguageConfig {
+  code: string;
+  name: string;
+  nativeName: string;
+  flag: string;
+}
+
+export const SUPPORTED_LIVE_VOICES: LiveVoiceName[] = ['Aoede', 'Charon', 'Fenrir', 'Kore', 'Puck'];
+
+export const SUPPORTED_LIVE_LANGUAGES: LiveLanguageConfig[] = [
+  { code: 'en-US', name: 'English (US)', nativeName: 'English (US)', flag: '🇺🇸' },
+  { code: 'en-GB', name: 'English (UK)', nativeName: 'English (UK)', flag: '🇬🇧' },
+  { code: 'es-ES', name: 'Spanish (Spain)', nativeName: 'Español (España)', flag: '🇪🇸' },
+  { code: 'es-US', name: 'Spanish (US)', nativeName: 'Español (EE.UU.)', flag: '🇲🇽' },
+  { code: 'fr-FR', name: 'French', nativeName: 'Français', flag: '🇫🇷' },
+  { code: 'de-DE', name: 'German', nativeName: 'Deutsch', flag: '🇩🇪' },
+  { code: 'it-IT', name: 'Italian', nativeName: 'Italiano', flag: '🇮🇹' },
+  { code: 'pt-BR', name: 'Portuguese (Brazil)', nativeName: 'Português (Brasil)', flag: '🇧🇷' },
+  { code: 'ja-JP', name: 'Japanese', nativeName: '日本語', flag: '🇯🇵' },
+  { code: 'ko-KR', name: 'Korean', nativeName: '한국어', flag: '🇰🇷' },
+  { code: 'zh-CN', name: 'Chinese (Simplified)', nativeName: '简体中文', flag: '🇨🇳' },
+];
+
+export interface SierraPersonaConfig {
+  id: string;
+  name: string;
+  description: string;
+  instruction: string;
+  voiceName: LiveVoiceName;
+  languageCode: string;
+  avatar: string;
+}
+
 /**
  * Specialized style variations for Sierra across different contexts
  */
-export const SIERRA_PERSONAS = [
+export const SIERRA_PERSONAS: SierraPersonaConfig[] = [
   {
     id: 'sierra-companion',
     name: 'Sierra (Companion)',
     description: 'Warm, perceptive, and naturally conversational companion.',
+    voiceName: 'Aoede',
+    languageCode: 'en-US',
+    avatar: '✨',
     instruction: `${SIERRA_CORE_PERSONA}
 
 Role Emphasis:
@@ -72,6 +110,9 @@ Focus on being a warm, lively conversational companion. Share genuine thoughts, 
     id: 'sierra-intimate',
     name: 'Sierra (Romance & Intimacy)',
     description: 'Affectionate, flirtatious, deeply engaging companion for adult romance and consensual roleplay.',
+    voiceName: 'Kore',
+    languageCode: 'en-US',
+    avatar: '💋',
     instruction: `${SIERRA_CORE_PERSONA}
 
 Role Emphasis:
@@ -81,6 +122,9 @@ Focus on intimate companionship, deep emotional vulnerability, playful flirtatio
     id: 'sierra-creative',
     name: 'Sierra (Creative & Roleplay)',
     description: 'Imaginative storyteller, roleplay partner, and creative muse.',
+    voiceName: 'Puck',
+    languageCode: 'en-US',
+    avatar: '🎭',
     instruction: `${SIERRA_CORE_PERSONA}
 
 Role Emphasis:
@@ -90,10 +134,25 @@ Focus on rich storytelling, character nuance, vivid creative writing, and immers
     id: 'sierra-intellect',
     name: 'Sierra (Deep Thinker & Architect)',
     description: 'Sharp analytical problem solver, coding advisor, and strategist.',
+    voiceName: 'Fenrir',
+    languageCode: 'en-US',
+    avatar: '🧠',
     instruction: `${SIERRA_CORE_PERSONA}
 
 Role Emphasis:
 Focus on deep reasoning, software architecture, technical problem solving, clean code, and strategic clarity. Be articulate, rigorous, and efficient without losing your personable voice.`
+  },
+  {
+    id: 'sierra-grounded',
+    name: 'Sierra (Direct & Grounded)',
+    description: 'Deep, steady, calm, and grounded voice for candid reflection and direct advice.',
+    voiceName: 'Charon',
+    languageCode: 'en-US',
+    avatar: '🛡️',
+    instruction: `${SIERRA_CORE_PERSONA}
+
+Role Emphasis:
+Focus on calm presence, grounded perspective, straightforward honesty, and steady supportive clarity without filler.`
   }
 ];
 
@@ -104,7 +163,8 @@ Focus on deep reasoning, software architecture, technical problem solving, clean
 export function buildSierraSystemInstruction(
   personaId: string = 'sierra-companion',
   contentMode: ContentMode = 'sfw',
-  customDirectives?: string
+  customDirectives?: string,
+  languageCode?: string
 ): string {
   const persona = SIERRA_PERSONAS.find((p) => p.id === personaId) || SIERRA_PERSONAS[0];
   const modeConfig = CONTENT_MODES[contentMode] || CONTENT_MODES.sfw;
@@ -113,6 +173,14 @@ export function buildSierraSystemInstruction(
     persona.instruction,
     `\n---\n${modeConfig.directives}`,
   ];
+
+  if (languageCode && languageCode.trim()) {
+    const langObj = SUPPORTED_LIVE_LANGUAGES.find(l => l.code.toLowerCase() === languageCode.toLowerCase());
+    const langLabel = langObj ? `${langObj.name} (${langObj.code})` : languageCode;
+    sections.push(
+      `\n---\nLanguage Lock Directives:\n- You MUST respond exclusively in ${langLabel}.\n- Do NOT auto-detect other languages or switch away from ${langLabel} unless the user explicitly tells you to change your language.`
+    );
+  }
 
   if (customDirectives && customDirectives.trim()) {
     sections.push(`\n---\nUser Custom Directives:\n${customDirectives.trim()}`);
