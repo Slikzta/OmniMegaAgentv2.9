@@ -380,6 +380,8 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const messageListContainerRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef<boolean>(true);
   const [useSearch, setUseSearch] = useState(true);
   const [useMaps, setUseMaps] = useState(false);
   const [isListening, setIsListening] = useState(false);
@@ -914,11 +916,38 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     }
   };
 
-  useEffect(() => {
+  const handleMessageListScroll = () => {
+    const el = messageListContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    // 80-120px threshold; updated strictly in ref without triggering re-renders
+    isNearBottomRef.current = distanceFromBottom <= 100;
+  };
+
+  const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
     if (scrollRef.current) {
-      scrollRef.current.scrollIntoView({ behavior: 'smooth' });
+      scrollRef.current.scrollIntoView({ behavior });
+    } else if (messageListContainerRef.current) {
+      messageListContainerRef.current.scrollTo({
+        top: messageListContainerRef.current.scrollHeight,
+        behavior
+      });
     }
-  }, [messages]);
+  };
+
+  useEffect(() => {
+    if (isNearBottomRef.current) {
+      scrollToBottom('smooth');
+    }
+  }, [messages, streamingContent]);
+
+  useEffect(() => {
+    isNearBottomRef.current = true;
+    const timer = setTimeout(() => {
+      scrollToBottom('auto');
+    }, 50);
+    return () => clearTimeout(timer);
+  }, [sessionId]);
 
   const handleSend = async () => {
     const messageText = input.trim();
@@ -934,6 +963,8 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     };
 
     setMessages(prev => [...prev, userMessage]);
+    isNearBottomRef.current = true;
+    scrollToBottom('smooth');
     setIsLoading(true);
     setInput('');
     setAttachments([]);
@@ -1066,7 +1097,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   return (
     <>
       <div 
-        className="flex h-full w-full overflow-hidden relative"
+        className="flex h-full min-h-0 w-full overflow-hidden relative"
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
@@ -1197,8 +1228,8 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
           )}
         </AnimatePresence>
 
-      <div className="flex flex-col h-full flex-1 min-w-0 bg-zinc-950 relative">
-        <header className="p-3 sm:p-4 border-b border-zinc-800 flex flex-col gap-2 bg-zinc-950/50 backdrop-blur-md sticky top-0 z-10">
+      <div className="flex flex-col h-full min-h-0 flex-1 min-w-0 bg-zinc-950 relative overflow-hidden">
+        <header className="p-3 sm:p-4 border-b border-zinc-800 flex flex-col gap-2 bg-zinc-950/50 backdrop-blur-md sticky top-0 z-10 shrink-0">
           {/* Main Top Header Row */}
           <div className="flex items-center justify-between gap-2 w-full min-w-0">
             {/* Left: Chat Picker Button + Title + Model Selector */}
@@ -1637,7 +1668,12 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
         )}
       </AnimatePresence>
 
-      <ScrollArea className="flex-1 p-4">
+      <div 
+        ref={messageListContainerRef}
+        onScroll={handleMessageListScroll}
+        style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+        className="flex-1 min-h-0 overflow-y-auto p-4 select-text overscroll-contain"
+      >
         <div className="space-y-6 pb-20">
           {messages.length === 0 && !isLoading && (
             <div className="h-full flex flex-col items-center justify-center text-center space-y-8 py-12">
@@ -1986,9 +2022,9 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
           )}
           <div ref={scrollRef} />
         </div>
-      </ScrollArea>
+      </div>
 
-      <div className="p-4 bg-gradient-to-t from-zinc-950 via-zinc-950 to-transparent">
+      <div className="p-4 bg-gradient-to-t from-zinc-950 via-zinc-950 to-transparent shrink-0 z-10">
         <div className="relative max-w-4xl mx-auto">
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-2 mb-2 p-2 bg-zinc-900/50 border border-zinc-800 rounded-xl">

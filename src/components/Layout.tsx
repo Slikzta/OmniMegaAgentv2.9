@@ -49,7 +49,7 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
   const currentTabItem = navItems.find((n) => n.id === activeTab);
 
   return (
-    <div className="flex flex-col md:flex-row h-screen w-screen bg-zinc-950 text-zinc-100 overflow-hidden font-sans select-none">
+    <div className="flex flex-col md:flex-row h-[100dvh] min-h-0 w-screen bg-zinc-950 text-zinc-100 overflow-hidden font-sans select-none">
       {/* Mobile Top App Bar */}
       <header className="md:hidden flex items-center justify-between px-4 py-2.5 bg-zinc-900/90 border-b border-zinc-800/80 backdrop-blur-xl z-30 shrink-0">
         <div className="flex items-center gap-2.5">
@@ -170,7 +170,7 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
       </aside>
 
       {/* Main Content Area */}
-      <main className="flex-1 flex flex-col relative overflow-hidden bg-zinc-950 min-w-0">
+      <main className="flex-1 flex flex-col relative overflow-hidden bg-zinc-950 min-w-0 min-h-0">
         {children}
       </main>
 
