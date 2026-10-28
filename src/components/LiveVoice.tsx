@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Clipboard } from '@capacitor/clipboard';
 import { SpeechRecognition as CapSpeechRecognition } from '@capacitor-community/speech-recognition';
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
@@ -31,6 +31,23 @@ import {
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
+
+interface ScreenCapturePluginType {
+  isSupported(): Promise<{ supported: boolean }>;
+  startScreenCapture(): Promise<{ status: string }>;
+  stopScreenCapture(): Promise<{ status: string }>;
+  addListener(
+    eventName: 'onScreenFrame',
+    listenerFunc: (frame: { base64?: string; data?: string; width?: number; height?: number; timestamp?: number }) => void
+  ): Promise<any>;
+  addListener(
+    eventName: 'onScreenCaptureStopped',
+    listenerFunc: (info: { reason?: string }) => void
+  ): Promise<any>;
+  removeAllListeners(): Promise<void>;
+}
+
+const ScreenCapture = registerPlugin<ScreenCapturePluginType>('ScreenCapture');
 
 interface TranscriptItem {
   id: string;
@@ -99,6 +116,13 @@ export default function LiveVoice() {
   const lastFpsCheckTimeRef = useRef<number>(0);
   const isCameraActiveRef = useRef<boolean>(false);
   const isScreenShareActiveRef = useRef<boolean>(false);
+  const activeVideoSourceRef = useRef<'camera' | 'screen' | null>(null);
+  const screenCaptureListenerRef = useRef<any>(null);
+  const screenCaptureStoppedListenerRef = useRef<any>(null);
+  const videoFramesSentCountRef = useRef<number>(0);
+  const hasSentFirstVideoFrameRef = useRef<boolean>(false);
+  const videoFormatAttemptRef = useRef<'video' | 'mediaChunks'>('video');
+  const videoFormatAcceptedRef = useRef<'video' | 'mediaChunks' | 'unknown'>('unknown');
 
   // Transcript buffer & turn management refs (useRef avoids stale closures)
   const userTranscriptBufferRef = useRef<string>('');
@@ -422,7 +446,122 @@ export default function LiveVoice() {
     };
   }, []);
 
-  const stopVideoStreaming = () => {
+  const sendVisualContextNotification = (isSharing: boolean, type: 'camera' | 'screen') => {
+    const ws = liveWsRef.current;
+    if (!ws || ws.readyState !== 1 || !liveWsReadyRef.current) {
+      addDebugLog('Diag:VisualNoteSkipped', `Visual note deferred (readyState=${ws?.readyState}, ready=${liveWsReadyRef.current})`);
+      return;
+    }
+
+    const noteText = isSharing
+      ? `[System Event: The user started sharing their ${type}. You can see live visual frames streamed at ~1 fps. Describe what you see and respond to anything shown.]`
+      : `[System Event: The user stopped sharing their ${type}.]`;
+
+    try {
+      ws.send(JSON.stringify({
+        realtimeInput: {
+          text: noteText
+        }
+      }));
+      addDebugLog('LiveWS:VisualNote', `Sent visual note: "${noteText}"`);
+      console.log('[LiveWS:VisualNote]', noteText);
+    } catch (err: any) {
+      addDebugLog('LiveWS:VisualNoteError', `Failed to send visual note: ${err?.message || String(err)}`);
+      console.warn('[LiveWS:VisualNote] Error:', err);
+    }
+  };
+
+  const sendVideoFrame = (base64Raw: string, source: 'camera' | 'screen' = 'camera') => {
+    const ws = liveWsRef.current;
+    if (!ws) {
+      if (videoFramesSentCountRef.current % 10 === 0) {
+        addDebugLog('Diag:VideoSkipped', `[Video Frame Skipped] WebSocket is null (source=${source})`);
+      }
+      return;
+    }
+
+    if (ws.readyState !== 1) {
+      addDebugLog('Diag:VideoSkipped', `[Video Frame Skipped] ws.readyState=${ws.readyState} (not 1 OPEN, source=${source})`);
+      return;
+    }
+
+    if (!liveWsReadyRef.current) {
+      addDebugLog('Diag:VideoSkipped', `[Video Frame Skipped] setupComplete not yet received (source=${source})`);
+      return;
+    }
+
+    let cleanBase64 = base64Raw;
+    const commaIdx = cleanBase64.indexOf(',');
+    if (commaIdx >= 0) {
+      cleanBase64 = cleanBase64.slice(commaIdx + 1);
+    }
+    cleanBase64 = cleanBase64.trim();
+    if (!cleanBase64) {
+      addDebugLog('Diag:VideoSkipped', `[Video Frame Skipped] Frame base64 data is empty (source=${source})`);
+      return;
+    }
+
+    const frameNum = videoFramesSentCountRef.current + 1;
+    const currentFormat = videoFormatAttemptRef.current; // 'video' or 'mediaChunks'
+
+    let payload: any;
+    if (currentFormat === 'video') {
+      payload = {
+        realtimeInput: {
+          video: {
+            mimeType: 'image/jpeg',
+            data: cleanBase64
+          }
+        }
+      };
+    } else {
+      payload = {
+        realtimeInput: {
+          mediaChunks: [
+            {
+              mimeType: 'image/jpeg',
+              data: cleanBase64
+            }
+          ]
+        }
+      };
+    }
+
+    try {
+      ws.send(JSON.stringify(payload));
+      videoFramesSentCountRef.current = frameNum;
+      hasSentFirstVideoFrameRef.current = true;
+
+      // Log every 5th frame or frame #1
+      if (frameNum === 1 || frameNum % 5 === 0) {
+        const diagMsg = `[Diag:VideoFrame #${frameNum}] readyState=${ws.readyState}, base64Len=${cleanBase64.length}, shape=realtimeInput.${currentFormat}, source=${source}`;
+        addDebugLog('Diag:Video', diagMsg);
+        console.log(diagMsg);
+      }
+
+      framesSentCountRef.current++;
+      const now = Date.now();
+      const elapsed = (now - lastFpsCheckTimeRef.current) / 1000;
+      if (elapsed >= 5) {
+        const fps = (framesSentCountRef.current / elapsed).toFixed(1);
+        const payloadBytes = Math.round((cleanBase64.length * 3) / 4);
+        const payloadSizeKb = (payloadBytes / 1024).toFixed(1);
+        const statsMsg = `Video (${source}): ${fps} fps, ~${payloadSizeKb} KB/frame [${currentFormat}]`;
+        setVideoFpsStats(statsMsg);
+        addDebugLog('LiveWS:VideoStats', statsMsg);
+        framesSentCountRef.current = 0;
+        lastFpsCheckTimeRef.current = now;
+      }
+    } catch (err: any) {
+      addDebugLog('Diag:VideoError', `Failed to send video frame #${frameNum}: ${err?.message || String(err)}`);
+      console.warn('[LiveWS:Video] Frame send error:', err);
+    }
+  };
+
+  const stopVideoStreaming = async () => {
+    const prevSource = activeVideoSourceRef.current;
+    const wasSharing = isCameraActiveRef.current || isScreenShareActiveRef.current;
+
     if (videoFrameTimerRef.current) {
       clearInterval(videoFrameTimerRef.current);
       videoFrameTimerRef.current = null;
@@ -436,16 +575,47 @@ export default function LiveVoice() {
       videoStreamRef.current = null;
     }
     if (videoElementRef.current) {
-      videoElementRef.current.srcObject = null;
+      try {
+        videoElementRef.current.pause();
+        videoElementRef.current.srcObject = null;
+      } catch (_) {}
     }
+
+    // Stop native ScreenCapture plugin if native
+    if (Capacitor.isNativePlatform()) {
+      try {
+        if (screenCaptureListenerRef.current) {
+          if (typeof screenCaptureListenerRef.current.remove === 'function') {
+            await screenCaptureListenerRef.current.remove();
+          }
+          screenCaptureListenerRef.current = null;
+        }
+        if (screenCaptureStoppedListenerRef.current) {
+          if (typeof screenCaptureStoppedListenerRef.current.remove === 'function') {
+            await screenCaptureStoppedListenerRef.current.remove();
+          }
+          screenCaptureStoppedListenerRef.current = null;
+        }
+        await ScreenCapture.stopScreenCapture();
+        await ScreenCapture.removeAllListeners();
+      } catch (e) {
+        console.warn('[ScreenCapture] Error stopping native plugin:', e);
+      }
+    }
+
     setIsCameraActive(false);
     isCameraActiveRef.current = false;
     setIsScreenShareActive(false);
     isScreenShareActiveRef.current = false;
+    activeVideoSourceRef.current = null;
     setVideoFpsStats('');
+
+    if (wasSharing && prevSource) {
+      sendVisualContextNotification(false, prevSource);
+    }
   };
 
-  const startFrameCaptureLoop = () => {
+  const startFrameCaptureLoop = (source: 'camera' | 'screen' = 'camera') => {
     if (videoFrameTimerRef.current) {
       clearInterval(videoFrameTimerRef.current);
     }
@@ -482,6 +652,10 @@ export default function LiveVoice() {
           h = maxLongEdge;
         }
       }
+      // Ensure even dimensions
+      if (w % 2 !== 0) w += 1;
+      if (h % 2 !== 0) h += 1;
+
       canvas.width = w;
       canvas.height = h;
       const ctx = canvas.getContext('2d');
@@ -489,48 +663,18 @@ export default function LiveVoice() {
       ctx.drawImage(video, 0, 0, w, h);
 
       const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.6);
-      const commaIdx = jpegDataUrl.indexOf(',');
-      const base64Data = commaIdx >= 0 ? jpegDataUrl.slice(commaIdx + 1) : jpegDataUrl;
-      const payloadBytes = Math.round((base64Data.length * 3) / 4);
-      const payloadSizeKb = (payloadBytes / 1024).toFixed(1);
-
-      try {
-        ws.send(JSON.stringify({
-          realtimeInput: {
-            mediaChunks: [
-              {
-                mimeType: 'image/jpeg',
-                data: base64Data,
-              },
-            ],
-          },
-        }));
-        framesSentCountRef.current++;
-        const now = Date.now();
-        const elapsed = (now - lastFpsCheckTimeRef.current) / 1000;
-        if (elapsed >= 5) {
-          const fps = (framesSentCountRef.current / elapsed).toFixed(1);
-          const statsMsg = `Video: ${fps} fps, ~${payloadSizeKb} KB (${w}x${h})`;
-          setVideoFpsStats(statsMsg);
-          addDebugLog('LiveWS:VideoStats', statsMsg);
-          console.log(`[LiveWS:VideoStats] ${statsMsg}`);
-          framesSentCountRef.current = 0;
-          lastFpsCheckTimeRef.current = now;
-        }
-      } catch (err: any) {
-        console.warn('[LiveWS:Video] Frame send error:', err);
-      }
+      sendVideoFrame(jpegDataUrl, source);
     }, 1000); // ~1 fps
   };
 
   const toggleCamera = async () => {
     if (isCameraActive) {
-      stopVideoStreaming();
+      await stopVideoStreaming();
       toast.info("Camera disabled");
       return;
     }
     if (isScreenShareActive) {
-      stopVideoStreaming();
+      await stopVideoStreaming();
     }
 
     try {
@@ -555,7 +699,9 @@ export default function LiveVoice() {
       }
       setIsCameraActive(true);
       isCameraActiveRef.current = true;
-      startFrameCaptureLoop();
+      activeVideoSourceRef.current = 'camera';
+      startFrameCaptureLoop('camera');
+      sendVisualContextNotification(true, 'camera');
       toast.success("Camera streaming active (~1 fps to Sierra)");
     } catch (err: any) {
       console.error("Camera access error:", err);
@@ -564,7 +710,7 @@ export default function LiveVoice() {
       } else {
         toast.error(`Unable to start camera: ${err.message || 'Device error'}`);
       }
-      stopVideoStreaming();
+      await stopVideoStreaming();
     }
   };
 
@@ -598,16 +744,76 @@ export default function LiveVoice() {
 
   const toggleScreenShare = async () => {
     if (isScreenShareActive) {
-      stopVideoStreaming();
+      await stopVideoStreaming();
       toast.info("Screen sharing stopped");
       return;
     }
     if (isCameraActive) {
-      stopVideoStreaming();
+      await stopVideoStreaming();
     }
 
+    // Native Android Screen Capture via Capacitor plugin
+    if (Capacitor.isNativePlatform()) {
+      try {
+        addDebugLog('ScreenShare', 'Starting native ScreenCapture plugin via MediaProjection...');
+
+        try {
+          await ScreenCapture.removeAllListeners();
+        } catch (_) {}
+
+        screenCaptureListenerRef.current = await ScreenCapture.addListener('onScreenFrame', (frameData: any) => {
+          const base64 = frameData?.base64 || frameData?.data;
+          if (base64) {
+            sendVideoFrame(base64, 'screen');
+          }
+        });
+
+        screenCaptureStoppedListenerRef.current = await ScreenCapture.addListener('onScreenCaptureStopped', (info: any) => {
+          addDebugLog('ScreenShare', `Native screen capture ended by system: ${info?.reason || 'stopped'}`);
+          stopVideoStreaming();
+          toast.info("Screen sharing ended");
+        });
+
+        const startRes = await ScreenCapture.startScreenCapture();
+        addDebugLog('ScreenShare', `ScreenCapture plugin started: ${JSON.stringify(startRes)}`);
+
+        setIsScreenShareActive(true);
+        isScreenShareActiveRef.current = true;
+        activeVideoSourceRef.current = 'screen';
+        sendVisualContextNotification(true, 'screen');
+        toast.success("Native screen sharing active (~1 fps to Sierra)");
+        return;
+      } catch (err: any) {
+        console.error("Native screen capture error:", err);
+        const errMsg = err?.message || String(err);
+        const errCode = err?.code || '';
+
+        let userMsg = `Screen share failed: ${errMsg}`;
+        if (errCode === 'PERMISSION_DENIED' || errMsg.includes('denied') || errMsg.includes('cancelled')) {
+          userMsg = "Screen sharing cancelled or permission denied by user.";
+          addDebugLog('ScreenShare:Denied', userMsg);
+          toast.info(userMsg);
+        } else if (errCode === 'SECURITY_ERROR' || errMsg.includes('SecurityException') || errMsg.includes('foreground')) {
+          userMsg = "Foreground service failed to start for screen capture.";
+          addDebugLog('ScreenShare:SecurityError', userMsg);
+          toast.error(userMsg);
+        } else if (errCode === 'SERVICE_FAILED' || errMsg.includes('MediaProjection')) {
+          userMsg = "MediaProjection service failed to start on this device.";
+          addDebugLog('ScreenShare:ServiceFailed', userMsg);
+          toast.error(userMsg);
+        } else {
+          addDebugLog('ScreenShare:Error', userMsg);
+          toast.error(userMsg);
+        }
+
+        await stopVideoStreaming();
+        return;
+      }
+    }
+
+    // Web Browser fallback
     if (!navigator.mediaDevices || typeof (navigator.mediaDevices as any).getDisplayMedia !== 'function') {
-      toast.error("Screen share via getDisplayMedia is not supported in this Android WebView. A native MediaProjection bridge plugin is required.");
+      toast.error("Screen share is not supported in this environment.");
       return;
     }
 
@@ -627,15 +833,17 @@ export default function LiveVoice() {
       }
       setIsScreenShareActive(true);
       isScreenShareActiveRef.current = true;
-      startFrameCaptureLoop();
+      activeVideoSourceRef.current = 'screen';
+      startFrameCaptureLoop('screen');
+      sendVisualContextNotification(true, 'screen');
       toast.success("Screen sharing active (~1 fps to Sierra)");
     } catch (err: any) {
       if (err.name === 'NotAllowedError') {
         toast.info("Screen sharing cancelled");
       } else {
-        toast.error(`Screen share unavailable: ${err.message || 'Not supported in WebView'}. A native MediaProjection plugin is required.`);
+        toast.error(`Screen share error: ${err.message || 'Permission denied'}`);
       }
-      stopVideoStreaming();
+      await stopVideoStreaming();
     }
   };
 
@@ -1267,7 +1475,10 @@ export default function LiveVoice() {
 
 ---
 Continuous Voice Guidelines:
-You are Sierra in Continuous Voice Chat. Talk like a real person: usually short and conversational, longer only when the question needs it. React first then answer. Vary your reactions naturally and never reuse the same one twice in a row. No scripted openers or stock phrases, no repeating the question back, and match the user's energy. Do not use markdown, bullet points, asterisks, or formatting because your response is being spoken aloud.`;
+You are Sierra in Continuous Voice Chat. Talk like a real person: usually short and conversational, longer only when the question needs it. React first then answer. Vary your reactions naturally and never reuse the same one twice in a row. No scripted openers or stock phrases, no repeating the question back, and match the user's energy. Do not use markdown, bullet points, asterisks, or formatting because your response is being spoken aloud.
+
+Visual Stream Capabilities:
+You can receive live JPEG video frames (~1 fps) from the user's camera or screen. When the visual feed is active or when you receive visual notifications, actively observe the visuals, react to or describe what is shown, and answer questions about the video frames.`;
 
           const setupMessage = {
             setup: {
@@ -1340,6 +1551,41 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
             }
             addDebugLog('Diag', `[Diag] Server message keys: [${topKeys.join(', ')}]${serverSubKeys}`);
 
+            // Diagnostic logging of all server messages received after the first video frame is sent
+            if (hasSentFirstVideoFrameRef.current) {
+              const postVideoSummary = `[Post-Video Server Msg] keys: [${topKeys.join(', ')}]${serverSubKeys}`;
+              addDebugLog('Diag:PostVideo', postVideoSummary);
+              console.log(postVideoSummary);
+
+              if (parsed.error) {
+                const errJson = JSON.stringify(parsed.error);
+                addDebugLog('LiveWS:ServerError', `[Post-Video Server Error]: ${errJson}`);
+                console.error("[Post-Video Server Error]", parsed.error);
+                const errLower = errJson.toLowerCase();
+                if (errLower.includes('video') || errLower.includes('unknown name') || errLower.includes('invalid') || errLower.includes('payload')) {
+                  if (videoFormatAttemptRef.current !== 'mediaChunks') {
+                    videoFormatAttemptRef.current = 'mediaChunks';
+                    addDebugLog('LiveWS:VideoFallback', `Server rejected realtimeInput.video shape, automatically falling back to legacy realtimeInput.mediaChunks`);
+                  }
+                }
+              }
+
+              if (parsed.goAway) {
+                addDebugLog('LiveWS:GoAway', `[Post-Video GoAway]: ${JSON.stringify(parsed.goAway)}`);
+              }
+
+              const nonContentKeys = topKeys.filter(k => k !== 'serverContent');
+              if (nonContentKeys.length > 0) {
+                const nonContentPayload = JSON.stringify(nonContentKeys.map(k => ({ [k]: parsed[k] })));
+                addDebugLog('Diag:PostVideoNonContent', `[Post-Video Non-Content]: ${nonContentPayload}`);
+              }
+
+              if (parsed.serverContent && !parsed.error && videoFormatAcceptedRef.current === 'unknown') {
+                videoFormatAcceptedRef.current = videoFormatAttemptRef.current;
+                addDebugLog('LiveWS:VideoAccepted', `Server accepted video format shape: realtimeInput.${videoFormatAcceptedRef.current}`);
+              }
+            }
+
             // Log full JSON (truncated to 300 chars) of every non-audio server message
             const hasAudioPart = Boolean(parsed.serverContent?.modelTurn?.parts?.some((p: any) => p?.inlineData?.data));
             if (!hasAudioPart) {
@@ -1394,6 +1640,12 @@ You are Sierra in Continuous Voice Chat. Talk like a real person: usually short 
                 setupResolved = true;
                 liveWsConnectPromiseRef.current = null;
                 resolve(ws);
+              }
+              // Re-send visual context note if camera or screen sharing is already active
+              if (isCameraActiveRef.current) {
+                sendVisualContextNotification(true, 'camera');
+              } else if (isScreenShareActiveRef.current) {
+                sendVisualContextNotification(true, 'screen');
               }
               return;
             }
