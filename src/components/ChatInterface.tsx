@@ -50,6 +50,20 @@ import {
   ContentMode
 } from '../lib/gemini';
 import { useContentMode } from '../lib/contentModeStore';
+import { 
+  getActiveIdentity, 
+  setActiveIdentity, 
+  getActivePersonaId, 
+  setActivePersonaId, 
+  isChatSpeechEnabled, 
+  setChatSpeechEnabled,
+  UNIFIED_PERSONAS,
+  IDENTITIES,
+  type CompanionIdentity,
+  type PersonaId
+} from '../lib/persona';
+import { speakTextChatReply, stopSpeaking } from '../lib/ttsService';
+import { PersonaVoiceModal } from './PersonaVoiceModal';
 
 const PERSONAS = [
   {
@@ -395,10 +409,19 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   const [isClearing, setIsClearing] = useState(false);
   const [isMultiTurn, setIsMultiTurn] = useState(true);
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>(() => {
-    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
+    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || getActivePersonaId();
   });
+  const [companionIdentity, setCompanionIdentity] = useState<CompanionIdentity>(() => {
+    return getActiveIdentity();
+  });
+  const [isChatSpeechActive, setIsChatSpeechActive] = useState<boolean>(() => {
+    return isChatSpeechEnabled();
+  });
+  const [isPersonaVoiceModalOpen, setIsPersonaVoiceModalOpen] = useState(false);
+
   const handlePersonaChange = (id: string) => {
     setSelectedPersonaId(id);
+    setActivePersonaId(id);
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('sierra_selected_persona', id);
     }
@@ -953,6 +976,9 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     const messageText = input.trim();
     if ((!messageText && attachments.length === 0) || isLoading || messageText.length > MAX_MESSAGE_LENGTH) return;
 
+    // Stop any ongoing spoken audio immediately on send
+    stopSpeaking();
+
     const currentAttachments = [...attachments];
     const userMessage: ChatMessage = {
       id: Date.now().toString(),
@@ -997,7 +1023,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
 
       const persona = PERSONAS.find(p => p.id === selectedPersonaId) || PERSONAS[0];
       const customDirectives = typeof localStorage !== 'undefined' ? localStorage.getItem('sierra_custom_directives') || undefined : undefined;
-      const effectiveInstruction = buildSierraSystemInstruction(selectedPersonaId, contentMode, customDirectives);
+      const effectiveInstruction = buildSierraSystemInstruction(selectedPersonaId, contentMode, customDirectives, undefined, companionIdentity);
       let fullContent = "";
       setStreamingContent("");
       setStreamingMetadata(null);
@@ -1086,6 +1112,11 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       
       setStreamingContent("");
       setStreamingMetadata(null);
+
+      // Speak assistant reply if spoken replies toggle is on
+      if (isChatSpeechEnabled() && fullContent.trim()) {
+        speakTextChatReply(fullContent);
+      }
     } catch (error: any) {
       console.error("Chat error:", error);
       toast.error(error.message || "Failed to get AI response");
@@ -1350,21 +1381,40 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                 </button>
               </div>
 
-              <Select value={selectedPersonaId} onValueChange={setSelectedPersonaId}>
-                <SelectTrigger className="h-8 bg-zinc-900 border-zinc-800 text-xs w-[140px] rounded-lg">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
-                  {PERSONAS.map(p => (
-                    <SelectItem key={p.id} value={p.id}>
-                      <div className="flex items-center gap-2">
-                        <p.icon className="w-3.5 h-3.5" />
-                        <span>{p.name}</span>
-                      </div>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              {/* Persona & Voice Button */}
+              <button
+                type="button"
+                onClick={() => setIsPersonaVoiceModalOpen(true)}
+                className="h-8 px-2.5 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-xs text-zinc-200 flex items-center gap-1.5 transition"
+                title="Manage Companion Identity, Persona & Voice"
+              >
+                <span>{IDENTITIES[companionIdentity]?.avatar || '👩'}</span>
+                <span className="font-semibold text-indigo-300">{IDENTITIES[companionIdentity]?.name || 'Sierra'}</span>
+                <span className="text-zinc-500 text-[11px]">({UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || selectedPersonaId})</span>
+              </button>
+
+              {/* Spoken Replies (TTS) Speaker Toggle */}
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  const next = !isChatSpeechActive;
+                  setIsChatSpeechActive(next);
+                  setChatSpeechEnabled(next);
+                  if (!next) {
+                    stopSpeaking();
+                  }
+                  toast.success(next ? "Spoken replies enabled (TTS)" : "Spoken replies muted");
+                }}
+                className={cn(
+                  "gap-1.5 h-8 px-2.5",
+                  isChatSpeechActive ? "text-indigo-400 bg-indigo-500/10 border border-indigo-500/20" : "text-zinc-400 hover:text-zinc-200"
+                )}
+                title={isChatSpeechActive ? "Mute spoken replies" : "Enable spoken replies (TTS)"}
+              >
+                {isChatSpeechActive ? <Volume2 className="w-4 h-4 text-indigo-400" /> : <VolumeX className="w-4 h-4" />}
+                <span className="text-xs">{isChatSpeechActive ? "Voice On" : "Voice Off"}</span>
+              </Button>
               <div className="w-px h-4 bg-zinc-800 mx-1" />
               <Button 
                 variant="ghost" 
@@ -1507,21 +1557,38 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
               </button>
             </div>
 
-            <Select value={selectedPersonaId} onValueChange={handlePersonaChange}>
-              <SelectTrigger className="h-7 bg-zinc-900 border-zinc-800 text-[11px] w-[130px] rounded-lg shrink-0">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
-                {PERSONAS.map(p => (
-                  <SelectItem key={p.id} value={p.id}>
-                    <div className="flex items-center gap-2">
-                      <p.icon className="w-3 h-3" />
-                      <span>{p.name}</span>
-                    </div>
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            {/* Mobile Persona & Voice Trigger */}
+            <button
+              type="button"
+              onClick={() => setIsPersonaVoiceModalOpen(true)}
+              className="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-200 flex items-center gap-1 shrink-0"
+              title="Manage Companion Identity, Persona & Voice"
+            >
+              <span>{IDENTITIES[companionIdentity]?.avatar || '👩'}</span>
+              <span className="font-semibold text-indigo-300">{IDENTITIES[companionIdentity]?.name || 'Sierra'}</span>
+              <span className="text-zinc-500 text-[10px]">({UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || selectedPersonaId})</span>
+            </button>
+
+            {/* Mobile Spoken Replies Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                const next = !isChatSpeechActive;
+                setIsChatSpeechActive(next);
+                setChatSpeechEnabled(next);
+                if (!next) {
+                  stopSpeaking();
+                }
+                toast.success(next ? "Voice enabled" : "Voice muted");
+              }}
+              className={cn(
+                "p-1.5 rounded-lg border text-xs flex items-center gap-1 shrink-0",
+                isChatSpeechActive ? "text-indigo-400 bg-indigo-500/10 border-indigo-500/30" : "text-zinc-400 border-zinc-800"
+              )}
+              title={isChatSpeechActive ? "Mute voice" : "Enable voice"}
+            >
+              {isChatSpeechActive ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            </button>
 
             <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-900/50 border border-zinc-800 shrink-0">
               <Search className={cn("w-3 h-3", useSearch ? "text-blue-400" : "text-zinc-500")} />
@@ -2501,6 +2568,15 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <PersonaVoiceModal
+        isOpen={isPersonaVoiceModalOpen}
+        onClose={() => setIsPersonaVoiceModalOpen(false)}
+        onChanged={(newId, newPId) => {
+          setCompanionIdentity(newId);
+          setSelectedPersonaId(newPId);
+        }}
+      />
     </>
   );
 }

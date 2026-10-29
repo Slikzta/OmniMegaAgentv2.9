@@ -26,8 +26,20 @@ import {
   SUPPORTED_LIVE_LANGUAGES,
   type SierraPersonaConfig,
   type LiveVoiceName,
-  type LiveLanguageConfig
+  type LiveLanguageConfig,
+  getActiveIdentity,
+  setActiveIdentity,
+  getActivePersonaId,
+  setActivePersonaId,
+  getActiveVoiceForCurrentPersona,
+  getVoiceForPersona,
+  UNIFIED_PERSONAS,
+  IDENTITIES,
+  type CompanionIdentity,
+  type PersonaId,
+  OPEN_VOICE_POOL
 } from '../lib/persona';
+import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
@@ -86,7 +98,10 @@ export default function LiveVoice() {
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([]);
   const [userSpeechDetected, setUserSpeechDetected] = useState(false);
   const [selectedPersona, setSelectedPersona] = useState<string>(() => {
-    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
+    return getActivePersonaId();
+  });
+  const [companionIdentity, setCompanionIdentity] = useState<CompanionIdentity>(() => {
+    return getActiveIdentity();
   });
   const [selectedLanguage, setSelectedLanguage] = useState<string>(() => {
     return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
@@ -95,9 +110,11 @@ export default function LiveVoice() {
     return (typeof localStorage !== 'undefined' && (localStorage.getItem('sierra_bargein_sensitivity') as any)) || 'medium';
   });
   const [selectedVoice, setSelectedVoice] = useState<LiveVoiceName>(() => {
-    const savedP = typeof localStorage !== 'undefined' ? localStorage.getItem('sierra_selected_persona') : null;
-    const p = SIERRA_PERSONAS.find(x => x.id === savedP);
-    return (p?.voiceName as LiveVoiceName) || 'Aoede';
+    const rawVoice = getActiveVoiceForCurrentPersona();
+    if (SUPPORTED_LIVE_VOICES.includes(rawVoice as LiveVoiceName)) {
+      return rawVoice as LiveVoiceName;
+    }
+    return getActiveIdentity() === 'tyler' ? 'Charon' : 'Aoede';
   });
   const [isPersonaModalOpen, setIsPersonaModalOpen] = useState(false);
   const [isLanguageModalOpen, setIsLanguageModalOpen] = useState(false);
@@ -1464,18 +1481,29 @@ export default function LiveVoice() {
           liveWsConfigFingerprintRef.current = currentFingerprint;
 
           const activeMode = getContentMode();
-          const activePersonaId = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
+          const identity = getActiveIdentity();
+          const activePersonaId = getActivePersonaId();
           const activeLanguage = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
-          const personaObj = SIERRA_PERSONAS.find((p) => p.id === activePersonaId) || SIERRA_PERSONAS[0];
-          const activeVoice = personaObj.voiceName || selectedVoice || 'Aoede';
-          const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
+          
+          // Determine Live prebuilt voice name (Aoede, Charon, Fenrir, Kore, Puck)
+          const chosenVoice = getActiveVoiceForCurrentPersona();
+          let activeVoice: LiveVoiceName = 'Aoede';
+          if (SUPPORTED_LIVE_VOICES.includes(chosenVoice as LiveVoiceName)) {
+            activeVoice = chosenVoice as LiveVoiceName;
+          } else {
+            const personaConfig = UNIFIED_PERSONAS[activePersonaId] || UNIFIED_PERSONAS.classy;
+            activeVoice = identity === 'tyler' ? personaConfig.defaultVoiceMale : personaConfig.defaultVoiceFemale;
+          }
 
-          const baseInstruction = buildSierraSystemInstruction(activePersonaId, activeMode, customDirectives, activeLanguage);
+          const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
+          const identityName = identity === 'tyler' ? 'Tyler' : 'Sierra';
+
+          const baseInstruction = buildSierraSystemInstruction(activePersonaId, activeMode, customDirectives, activeLanguage, identity);
           const voiceSystemInstruction = `${baseInstruction}
 
 ---
 Continuous Voice Guidelines:
-You are Sierra in Continuous Voice Chat. Talk like a real person: usually short and conversational, longer only when the question needs it. React first then answer. Vary your reactions naturally and never reuse the same one twice in a row. No scripted openers or stock phrases, no repeating the question back, and match the user's energy. Do not use markdown, bullet points, asterisks, or formatting because your response is being spoken aloud.
+You are ${identityName} in Continuous Voice Chat. Talk like a real person: usually short and conversational, longer only when the question needs it. React first then answer. Vary your reactions naturally and never reuse the same one twice in a row. No scripted openers or stock phrases, no repeating the question back, and match the user's energy. Do not use markdown, bullet points, asterisks, or formatting because your response is being spoken aloud.
 
 Visual Stream Capabilities:
 You can receive live JPEG video frames (~1 fps) from the user's camera or screen. When the visual feed is active or when you receive visual notifications, actively observe the visuals, react to or describe what is shown, and answer questions about the video frames.`;
@@ -3449,7 +3477,8 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
     isSpeakingRef.current = false;
   };
 
-  const currentPersonaObj = SIERRA_PERSONAS.find(p => p.id === selectedPersona) || SIERRA_PERSONAS[0];
+  const currentPersonaObj = UNIFIED_PERSONAS[selectedPersona as PersonaId] || UNIFIED_PERSONAS.classy;
+  const currentIdentityObj = IDENTITIES[companionIdentity] || IDENTITIES.sierra;
   const currentLangObj = SUPPORTED_LIVE_LANGUAGES.find(l => l.code === selectedLanguage) || SUPPORTED_LIVE_LANGUAGES[0];
 
   return (
@@ -3530,7 +3559,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
           <div className="flex items-center gap-1.5">
             <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 border border-zinc-800 shadow-sm">
               <Sparkles className="w-3 h-3 text-purple-400" />
-              <span className="text-[9.5px] font-bold text-zinc-300 uppercase tracking-wider">Sierra Live</span>
+              <span className="text-[9.5px] font-bold text-zinc-300 uppercase tracking-wider">{currentIdentityObj.name} Live</span>
             </div>
             <span className={cn(
               "text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border",
@@ -3547,11 +3576,12 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
             <button
               type="button"
               onClick={() => setIsPersonaModalOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-purple-500/30 text-[10px] font-semibold text-purple-300 shadow-sm active:scale-95 transition-all"
-              title="Choose Voice Persona"
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-purple-500/30 text-[10px] font-semibold text-purple-300 shadow-sm active:scale-95 transition-all"
+              title="Choose Voice Persona & Voice"
             >
-              <span>{currentPersonaObj.avatar}</span>
-              <span className="max-w-[70px] truncate">{currentPersonaObj.name.replace('Sierra (', '').replace(')', '')}</span>
+              <span>{currentIdentityObj.avatar}</span>
+              <span className="font-bold text-indigo-300">{currentIdentityObj.name}</span>
+              <span className="text-zinc-400">({currentPersonaObj.name})</span>
             </button>
 
             {/* Language Selector Trigger */}
@@ -3626,7 +3656,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
             </div>
             <div className="flex items-center gap-1.5">
               <span className="text-[9px] font-mono text-zinc-400">
-                {customVoiceModel.trim() || voiceModel} • {currentPersonaObj.voiceName}
+                {customVoiceModel.trim() || voiceModel} • {selectedVoice}
               </span>
               <ChevronDown className={cn("w-3 h-3 text-zinc-500 transition-transform duration-200", isConfigExpanded ? "rotate-180" : "")} />
             </div>
@@ -3914,63 +3944,20 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
         </div>
       </div>
 
-      {/* PERSONA LIBRARY MODAL */}
-      {isPersonaModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3"
-        >
-          <div className="bg-zinc-950 border border-purple-500/40 rounded-2xl w-full max-w-md max-h-[85vh] flex flex-col p-4 shadow-2xl space-y-3 animate-in fade-in zoom-in-95">
-            <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-purple-400" />
-                <h3 className="text-sm font-bold text-zinc-100">Sierra Persona & Voice Library</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsPersonaModalOpen(false)}
-                className="p-1 text-zinc-400 hover:text-white rounded-lg"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
-              {SIERRA_PERSONAS.map((p) => {
-                const isSelected = selectedPersona === p.id;
-                return (
-                  <div
-                    key={p.id}
-                    onClick={() => handleSelectPersona(p.id)}
-                    className={cn(
-                      "p-3 rounded-xl border text-left cursor-pointer transition-all flex items-start gap-3",
-                      isSelected
-                        ? "bg-purple-950/40 border-purple-500 text-purple-100 ring-1 ring-purple-500"
-                        : "bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700"
-                    )}
-                  >
-                    <span className="text-2xl shrink-0 mt-0.5">{p.avatar}</span>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between">
-                        <h4 className="text-xs font-bold text-zinc-100">{p.name}</h4>
-                        <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-zinc-800 text-purple-300 font-mono">
-                          Voice: {p.voiceName}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-zinc-400 mt-1 leading-snug">{p.description}</p>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="pt-2 border-t border-zinc-800 text-[10px] text-zinc-500 text-center">
-              Selecting a persona updates Sierra&apos;s personality and prebuilt neural voice.
-            </div>
-          </div>
-        </div>
-      )}
+      {/* UNIFIED PERSONA & VOICE MODAL */}
+      <PersonaVoiceModal
+        isOpen={isPersonaModalOpen}
+        onClose={() => setIsPersonaModalOpen(false)}
+        onChanged={(newId, newPId, newVId) => {
+          setCompanionIdentity(newId);
+          setSelectedPersona(newPId);
+          if (SUPPORTED_LIVE_VOICES.includes(newVId as LiveVoiceName)) {
+            setSelectedVoice(newVId as LiveVoiceName);
+          }
+          toast.success(`Switched to ${IDENTITIES[newId].name} (${UNIFIED_PERSONAS[newPId]?.name})`);
+          restartLiveSessionIfActive();
+        }}
+      />
 
       {/* LANGUAGE SELECTOR MODAL */}
       {isLanguageModalOpen && (

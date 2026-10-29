@@ -36,7 +36,9 @@ import {
 import { toast } from 'sonner';
 import { cn } from '../lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
-import { CONTENT_MODES, ContentMode, SIERRA_CORE_PERSONA, SIERRA_PERSONAS } from '../lib/persona';
+import { CONTENT_MODES, ContentMode, SIERRA_CORE_PERSONA, SIERRA_PERSONAS, getTtsPitch, setTtsPitch, getTtsRate, setTtsRate, getActiveIdentity, getActivePersonaId, UNIFIED_PERSONAS, IDENTITIES } from '../lib/persona';
+import { speakTextChatReply, stopSpeaking } from '../lib/ttsService';
+import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { useContentMode } from '../lib/contentModeStore';
 import { 
   PROVIDER_CONTENT_CAPABILITIES, 
@@ -90,6 +92,11 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   const [formKey, setFormKey] = useState<string>('');
   const [formUrl, setFormUrl] = useState<string>('');
   const [showKey, setShowKey] = useState<boolean>(false);
+
+  // Text Chat Voice (TTS) controls state
+  const [ttsPitch, setTtsPitchState] = useState<number>(() => getTtsPitch());
+  const [ttsRate, setTtsRateState] = useState<number>(() => getTtsRate());
+  const [isVoiceModalOpen, setIsVoiceModalOpen] = useState(false);
 
   // Test status
   const [isTesting, setIsTesting] = useState(false);
@@ -903,10 +910,109 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
         ) : activeTab === 'voice' ? (
           /* Live Voice & Audio Architecture Tab */
           <div className="space-y-6">
+            {/* Unified Persona & Text Chat Voice (TTS) Settings */}
+            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
+              <div className="flex items-center justify-between">
+                <div>
+                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
+                    <Sparkles className="w-5 h-5 text-indigo-400" />
+                    Unified Persona &amp; Voice System
+                  </CardTitle>
+                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                    Companion identity (Sierra / Tyler), shared 5-persona lineup, and unified voice pool.
+                  </CardDescription>
+                </div>
+                <Button
+                  onClick={() => setIsVoiceModalOpen(true)}
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                >
+                  Manage Persona &amp; Voices
+                </Button>
+              </div>
+
+              {/* Pitch & Speed Sliders for Text Chat Voice (TTS) */}
+              <div className="mt-6 pt-5 border-t border-zinc-800 space-y-5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h4 className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
+                      <Volume2 className="w-4 h-4 text-indigo-400" />
+                      Text Chat Voice (TTS) Sliders
+                    </h4>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                      Adjust pitch and reading speed for spoken replies in the regular text chat interface. (Note: Gemini Live voices set their parameters directly at connection start).
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={async () => {
+                      const idName = getActiveIdentity() === 'tyler' ? 'Tyler' : 'Sierra';
+                      await speakTextChatReply(`Hello! This is ${idName} speaking with your current pitch of ${ttsPitch} and speed of ${ttsRate}.`);
+                    }}
+                    className="border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-200"
+                  >
+                    Test Voice
+                  </Button>
+                </div>
+
+                {/* Pitch Slider */}
+                <div className="space-y-2 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
+                  <div className="flex justify-between text-xs">
+                    <span className="font-medium text-zinc-300">Pitch (Text Chat Voice)</span>
+                    <span className="font-mono text-indigo-400">{ttsPitch.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.5"
+                    max="1.8"
+                    step="0.05"
+                    value={ttsPitch}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setTtsPitchState(val);
+                      setTtsPitch(val);
+                    }}
+                    className="w-full accent-indigo-500 cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[10px] text-zinc-500">
+                    <span>Lower (0.5x)</span>
+                    <span>Standard (1.0x)</span>
+                    <span>Higher (1.8x)</span>
+                  </div>
+                </div>
+
+                {/* Speed / Rate Slider */}
+                <div className="space-y-2 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
+                  <div className="flex justify-between text-xs">
+                    <span className="font-medium text-zinc-300">Speed / Rate (Text Chat Voice)</span>
+                    <span className="font-mono text-indigo-400">{ttsRate.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.6"
+                    max="1.8"
+                    step="0.05"
+                    value={ttsRate}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setTtsRateState(val);
+                      setTtsRate(val);
+                    }}
+                    className="w-full accent-indigo-500 cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[10px] text-zinc-500">
+                    <span>Slower (0.6x)</span>
+                    <span>Normal (1.0x)</span>
+                    <span>Faster (1.8x)</span>
+                  </div>
+                </div>
+              </div>
+            </Card>
+
             <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
               <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
                 <Volume2 className="w-5 h-5 text-purple-400" />
-                Live Voice & Audio Loop Architecture
+                Live Voice &amp; Audio Loop Architecture
               </CardTitle>
               <CardDescription className="text-xs text-zinc-400 mt-1">
                 Audio echo cancellation, zero-feedback ScriptProcessor pipeline, and low-latency continuous conversation.
@@ -916,7 +1022,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                 <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800">
                   <h3 className="font-semibold text-white mb-1 flex items-center gap-2">
                     <ShieldCheck className="w-4 h-4 text-green-400" />
-                    Echo-Cancellation & Feedback Loop Prevention
+                    Echo-Cancellation &amp; Feedback Loop Prevention
                   </h3>
                   <p className="text-zinc-400">
                     Microphone capture routes through browser Hardware Acoustic Echo Cancellation (`echoCancellation: true`), Noise Suppression, and an isolated Zero-Gain node so spoken audio never plays through the speakers into the room.
@@ -1010,6 +1116,11 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
           </div>
         )}
       </div>
+
+      <PersonaVoiceModal
+        isOpen={isVoiceModalOpen}
+        onClose={() => setIsVoiceModalOpen(false)}
+      />
     </div>
   );
 }

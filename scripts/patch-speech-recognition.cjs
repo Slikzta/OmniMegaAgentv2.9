@@ -66,3 +66,15 @@ if (fs.existsSync(pluginJavaPath)) {
   // Always update backup with the patched version
   fs.copyFileSync(pluginJavaPath, backupPath);
 }
+
+// 3. Ensure build.gradle uses proguard-android-optimize.txt
+const pluginGradlePath = path.resolve(__dirname, '../node_modules/@capacitor-community/speech-recognition/android/build.gradle');
+if (fs.existsSync(pluginGradlePath)) {
+  let gradleContent = fs.readFileSync(pluginGradlePath, 'utf8');
+  if (gradleContent.includes("proguard-android.txt")) {
+    gradleContent = gradleContent.replace(/proguard-android\.txt/g, 'proguard-android-optimize.txt');
+    fs.writeFileSync(pluginGradlePath, gradleContent, 'utf8');
+    console.log('[patch-speech-recognition] Successfully patched speech-recognition build.gradle');
+  }
+}
+
