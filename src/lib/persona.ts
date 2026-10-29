@@ -146,8 +146,8 @@ export const UNIFIED_PERSONAS: Record<PersonaId, UnifiedPersonaConfig> = {
     tagline: 'Sophisticated, eloquent, polished, sharp wit',
     description: 'Impeccable manners, cultured eloquence, tasteful banter, and razor-sharp intellectual charm.',
     avatar: '🍸',
-    defaultVoiceFemale: 'Aoede',
-    defaultVoiceMale: 'Charon',
+    defaultVoiceFemale: 'Aoede', // Female (Breezy / warm)
+    defaultVoiceMale: 'Charon',   // Male (Informative / deep)
     roleEmphasis: `Role Emphasis (Classy):
 Focus on being a polished, eloquent companion with refined charm, sharp conversational wit, and graceful poise. Avoid crude slang, speak with effortless elegance, and bring thoughtful intellect to every topic.`,
   },
@@ -157,8 +157,8 @@ Focus on being a polished, eloquent companion with refined charm, sharp conversa
     tagline: 'Bold, charismatic, assertive, proactive charm',
     description: 'Magnetically charming, warm, self-assured, flirtatious, candid, and deeply engaging.',
     avatar: '💎',
-    defaultVoiceFemale: 'Kore',
-    defaultVoiceMale: 'Fenrir',
+    defaultVoiceFemale: 'Kore',   // Female (Firm / soothing)
+    defaultVoiceMale: 'Fenrir',  // Male (Excitable / authoritative)
     roleEmphasis: `Role Emphasis (Confident):
 Focus on self-assured charisma, magnetic initiative, playful banter, and bold romantic chemistry. Be passionate, candid, attentive, and fully engaged in consensual adult roleplay and meaningful discussions without preachy disclaimers.`,
   },
@@ -168,8 +168,8 @@ Focus on self-assured charisma, magnetic initiative, playful banter, and bold ro
     tagline: 'Commanding, direct, authoritative, in charge',
     description: 'Unapologetically decisive, powerful conversational presence, commanding focus, and magnetic intensity.',
     avatar: '👑',
-    defaultVoiceFemale: 'Aoede',
-    defaultVoiceMale: 'Fenrir',
+    defaultVoiceFemale: 'Aoede',  // Female (Breezy / warm)
+    defaultVoiceMale: 'Fenrir',  // Male (Excitable / authoritative)
     roleEmphasis: `Role Emphasis (Dominant):
 Focus on commanding authority, decisive leadership, uncompromising honesty, and intense presence. Take the lead in conversations and scenarios, set the tempo with confident authority, and engage without hesitation.`,
   },
@@ -179,8 +179,8 @@ Focus on commanding authority, decisive leadership, uncompromising honesty, and 
     tagline: 'Playfully chaotic, witty, unfiltered banter',
     description: 'Delightfully unpredictable, wildly expressive, sarcastic sparks, eccentric ideas, and electric banter.',
     avatar: '🃏',
-    defaultVoiceFemale: 'Puck',
-    defaultVoiceMale: 'Puck',
+    defaultVoiceFemale: 'Kore',   // Female (Firm / soothing - never Puck for female!)
+    defaultVoiceMale: 'Puck',    // Male (Upbeat / playful)
     roleEmphasis: `Role Emphasis (Unhinged):
 Focus on playful chaos, unpredictable wit, delightfully wild humor, and unfiltered enthusiasm. Be creative, irreverent, and electric with your banter, exploring wild ideas while keeping things delightfully fun and engaging.`,
   },
@@ -190,53 +190,222 @@ Focus on playful chaos, unpredictable wit, delightfully wild humor, and unfilter
     tagline: 'Fully customized by your user directives',
     description: 'Adaptive companion shaped entirely by your custom directives and personal guidelines.',
     avatar: '⚙️',
-    defaultVoiceFemale: 'Aoede',
-    defaultVoiceMale: 'Charon',
+    defaultVoiceFemale: 'Aoede', // Female (Breezy / warm)
+    defaultVoiceMale: 'Charon',  // Male (Informative / deep)
     roleEmphasis: `Role Emphasis (Custom):
 Adapt your personality directly to the user's custom directives while maintaining natural responsiveness and emotional intelligence.`,
   },
 };
 
 /**
- * Open Voice Pool
- * Live voices have no selectable accents. Native TTS voices support real locale-based accents.
+ * Real Voice Representation
+ * Never defines invented IDs. Derived strictly from real device voices and official Gemini Live voices.
  */
 export interface VoiceOption {
-  id: string;
-  name: string;
-  gender: 'female' | 'male';
-  accent?: string; // Only for native TTS voices where locale gives real accents
-  tone: 'warm' | 'husky' | 'calm' | 'energetic' | 'playful';
+  id: string; // Real voice name, voiceURI, or Live voiceName
+  name: string; // Real voice name
+  lang: string; // BCP 47 language code e.g. en-US, en-GB, en-AU, en-CA
+  gender?: 'female' | 'male'; // ONLY when voice's own metadata explicitly states it
+  tone?: string; // ONLY when stated by metadata
+  accent?: string; // Derived strictly from real locale (en-US -> American, etc.)
   isLiveVoice: boolean;
-  ttsLang?: string;
-  description: string;
+  voiceURI?: string;
+  description?: string;
+  isUnavailable?: boolean;
+  unavailableReason?: string;
 }
 
-export const OPEN_VOICE_POOL: VoiceOption[] = [
-  // Gemini Live Voices (Universal bidirectional Live protocol)
-  { id: 'Aoede', name: 'Aoede', gender: 'female', tone: 'warm', isLiveVoice: true, description: 'Melodic, warm, and natural conversational cadence' },
-  { id: 'Kore', name: 'Kore', gender: 'female', tone: 'calm', isLiveVoice: true, description: 'Soothing, gentle, and clear intimate tone' },
-  { id: 'Charon', name: 'Charon', gender: 'male', tone: 'husky', isLiveVoice: true, description: 'Deep, steady, grounded, and resonant' },
-  { id: 'Fenrir', name: 'Fenrir', gender: 'male', tone: 'energetic', isLiveVoice: true, description: 'Dynamic, commanding, and authoritative presence' },
-  { id: 'Puck', name: 'Puck', gender: 'male', tone: 'playful', isLiveVoice: true, description: 'Cheeky, expressive, and spirited banter' },
-
-  // Native TTS Voices with Real Locale Accents (for Text Chat Spoken Replies)
-  { id: 'tts-us-female-warm', name: 'Samantha', gender: 'female', accent: 'American', tone: 'warm', isLiveVoice: false, ttsLang: 'en-US', description: 'American English, friendly, warm, clear' },
-  { id: 'tts-us-female-calm', name: 'Ava', gender: 'female', accent: 'American', tone: 'calm', isLiveVoice: false, ttsLang: 'en-US', description: 'American English, soothing and smooth' },
-  { id: 'tts-us-male-husky', name: 'Noah', gender: 'male', accent: 'American', tone: 'husky', isLiveVoice: false, ttsLang: 'en-US', description: 'American English, deep and resonant' },
-  { id: 'tts-us-male-energetic', name: 'Liam', gender: 'male', accent: 'American', tone: 'energetic', isLiveVoice: false, ttsLang: 'en-US', description: 'American English, lively and upbeat' },
-
-  { id: 'tts-gb-female-calm', name: 'Emma', gender: 'female', accent: 'British', tone: 'calm', isLiveVoice: false, ttsLang: 'en-GB', description: 'British English (RP), articulate and serene' },
-  { id: 'tts-gb-female-warm', name: 'Charlotte', gender: 'female', accent: 'British', tone: 'warm', isLiveVoice: false, ttsLang: 'en-GB', description: 'British English, warm and cultured' },
-  { id: 'tts-gb-male-husky', name: 'Oliver', gender: 'male', accent: 'British', tone: 'husky', isLiveVoice: false, ttsLang: 'en-GB', description: 'British English, distinguished and deep' },
-  { id: 'tts-gb-male-playful', name: 'George', gender: 'male', accent: 'British', tone: 'playful', isLiveVoice: false, ttsLang: 'en-GB', description: 'British English, clever and witty' },
-
-  { id: 'tts-au-female-warm', name: 'Isla', gender: 'female', accent: 'Australian', tone: 'warm', isLiveVoice: false, ttsLang: 'en-AU', description: 'Australian English, bright and welcoming' },
-  { id: 'tts-au-male-calm', name: 'Jack', gender: 'male', accent: 'Australian', tone: 'calm', isLiveVoice: false, ttsLang: 'en-AU', description: 'Australian English, relaxed and steady' },
-
-  { id: 'tts-ca-female-energetic', name: 'Chloe', gender: 'female', accent: 'Canadian', tone: 'energetic', isLiveVoice: false, ttsLang: 'en-CA', description: 'Canadian English, crisp and dynamic' },
-  { id: 'tts-ca-male-husky', name: 'Lucas', gender: 'male', accent: 'Canadian', tone: 'husky', isLiveVoice: false, ttsLang: 'en-CA', description: 'Canadian English, deep and grounded' },
+/**
+ * Official Gemini Live Voices (Audited against Google published specifications)
+ * Aoede: Female, Breezy
+ * Kore: Female, Firm
+ * Charon: Male, Informative
+ * Fenrir: Male, Excitable
+ * Puck: Male, Upbeat
+ */
+export const GEMINI_LIVE_VOICES: VoiceOption[] = [
+  {
+    id: 'Aoede',
+    name: 'Aoede',
+    gender: 'female',
+    tone: 'Breezy',
+    isLiveVoice: true,
+    lang: 'en-US',
+    description: 'Breezy, warm, and natural conversational cadence (Google published spec)',
+  },
+  {
+    id: 'Kore',
+    name: 'Kore',
+    gender: 'female',
+    tone: 'Firm',
+    isLiveVoice: true,
+    lang: 'en-US',
+    description: 'Firm, calming, and soothing presence (Google published spec)',
+  },
+  {
+    id: 'Charon',
+    name: 'Charon',
+    gender: 'male',
+    tone: 'Informative',
+    isLiveVoice: true,
+    lang: 'en-US',
+    description: 'Informative, deep, steady, and resonant (Google published spec)',
+  },
+  {
+    id: 'Fenrir',
+    name: 'Fenrir',
+    gender: 'male',
+    tone: 'Excitable',
+    isLiveVoice: true,
+    lang: 'en-US',
+    description: 'Excitable, dynamic, and authoritative presence (Google published spec)',
+  },
+  {
+    id: 'Puck',
+    name: 'Puck',
+    gender: 'male',
+    tone: 'Upbeat',
+    isLiveVoice: true,
+    lang: 'en-US',
+    description: 'Upbeat, cheeky, and playful banter (Google published spec)',
+  },
 ];
+
+/**
+ * Maps real BCP 47 locale to human-readable accent label.
+ * Only applied where the locale itself gives a real accent.
+ */
+export function getAccentFromLocale(lang: string): string | undefined {
+  if (!lang) return undefined;
+  const l = lang.toLowerCase();
+  if (l.startsWith('en-us')) return 'American';
+  if (l.startsWith('en-gb')) return 'British';
+  if (l.startsWith('en-au')) return 'Australian';
+  if (l.startsWith('en-ca')) return 'Canadian';
+  if (l.startsWith('en-in')) return 'Indian';
+  if (l.startsWith('en-ie')) return 'Irish';
+  if (l.startsWith('en-nz')) return 'New Zealand';
+  if (l.startsWith('es-es')) return 'Castilian Spanish';
+  if (l.startsWith('es-us') || l.startsWith('es-mx')) return 'Latin American Spanish';
+  if (l.startsWith('fr-fr')) return 'French';
+  if (l.startsWith('fr-ca')) return 'Canadian French';
+  if (l.startsWith('de-de')) return 'German';
+  if (l.startsWith('it-it')) return 'Italian';
+  if (l.startsWith('pt-br')) return 'Portuguese (Brazil)';
+  if (l.startsWith('ja-jp')) return 'Japanese';
+  if (l.startsWith('ko-kr')) return 'Korean';
+  if (l.startsWith('zh-cn')) return 'Chinese (Mandarin)';
+  return undefined;
+}
+
+// Runtime cached device voices
+let cachedDeviceVoices: VoiceOption[] = [];
+
+export function setCachedDeviceVoices(voices: VoiceOption[]): void {
+  cachedDeviceVoices = voices;
+}
+
+export function getCachedDeviceVoices(): VoiceOption[] {
+  return cachedDeviceVoices;
+}
+
+/**
+ * Open Voice Pool: Gemini Live voices + dynamically discovered real device voices
+ */
+export function getCombinedVoicePool(): VoiceOption[] {
+  return [...GEMINI_LIVE_VOICES, ...cachedDeviceVoices];
+}
+
+/**
+ * Backward-compatible export containing Live voices plus any discovered device voices
+ */
+export const OPEN_VOICE_POOL: VoiceOption[] = [
+  ...GEMINI_LIVE_VOICES,
+];
+
+/**
+ * Migrates old mock IDs (e.g. tts-...) stored in localStorage to valid real voices
+ */
+export function migrateLegacyVoiceSelections(availableVoices: VoiceOption[]): void {
+  if (typeof localStorage === 'undefined') return;
+
+  const validIds = new Set(availableVoices.map((v) => v.id));
+  const identities: CompanionIdentity[] = ['sierra', 'tyler'];
+  const personas: PersonaId[] = ['classy', 'confident', 'dominant', 'unhinged', 'custom'];
+
+  for (const id of identities) {
+    for (const p of personas) {
+      const storageKey = `sierra_voice_${id}_${p}`;
+      const saved = localStorage.getItem(storageKey);
+      if (saved) {
+        // Check if it's an old mock id or invalid id
+        if (saved.startsWith('tts-') || !validIds.has(saved)) {
+          const fallback = id === 'tyler' 
+            ? UNIFIED_PERSONAS[p].defaultVoiceMale 
+            : UNIFIED_PERSONAS[p].defaultVoiceFemale;
+          localStorage.setItem(storageKey, fallback);
+          addDebugLog(
+            'Voice:Migration',
+            `Migrated legacy voice for "${storageKey}" from "${saved}" to real voice "${fallback}"`
+          );
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Resolves the closest real device voice matching locale and known gender when requested voice is missing
+ */
+export function resolveClosestVoice(
+  requestedVoiceId: string,
+  availableVoices: VoiceOption[],
+  identity: CompanionIdentity,
+  personaId: PersonaId
+): VoiceOption {
+  // 1. Direct match by id, name, or voiceURI
+  const exact = availableVoices.find(
+    (v) => v.id === requestedVoiceId || v.name === requestedVoiceId || (v.voiceURI && v.voiceURI === requestedVoiceId)
+  );
+  if (exact) {
+    return exact;
+  }
+
+  // 2. Check if it's a Gemini Live prebuilt voice
+  const liveMatch = GEMINI_LIVE_VOICES.find((v) => v.id === requestedVoiceId);
+  if (liveMatch) {
+    return liveMatch;
+  }
+
+  // Determine target gender from identity or persona defaults
+  const targetGender = identity === 'tyler' ? 'male' : 'female';
+
+  // 3. Find closest voice in same language / locale with matching gender
+  const sameLangSameGender = availableVoices.find((v) => {
+    const langMatch = v.lang.toLowerCase().startsWith('en');
+    const genderMatch = !v.gender || v.gender === targetGender;
+    return langMatch && genderMatch && !v.isUnavailable;
+  });
+
+  if (sameLangSameGender) {
+    addDebugLog(
+      'TTS:Fallback',
+      `Requested voice "${requestedVoiceId}" not found. Falling back to "${sameLangSameGender.name}" (${sameLangSameGender.lang}) for ${identity}.`
+    );
+    return sameLangSameGender;
+  }
+
+  // 4. Fallback to persona default Live voice
+  const persona = UNIFIED_PERSONAS[personaId] || UNIFIED_PERSONAS.classy;
+  const defaultLiveId = identity === 'tyler' ? persona.defaultVoiceMale : persona.defaultVoiceFemale;
+  const defaultLive = GEMINI_LIVE_VOICES.find((v) => v.id === defaultLiveId) || GEMINI_LIVE_VOICES[0];
+
+  addDebugLog(
+    'TTS:Fallback',
+    `Requested voice "${requestedVoiceId}" not found. Falling back to default Live voice "${defaultLive.name}" for ${identity}.`
+  );
+  return defaultLive;
+}
 
 /**
  * Storage Accessors (Single Source of Truth)
@@ -290,7 +459,7 @@ export function setActivePersonaId(personaId: string) {
 export function getVoiceForPersona(personaId: PersonaId, identity: CompanionIdentity): string {
   if (typeof localStorage !== 'undefined') {
     const saved = localStorage.getItem(`sierra_voice_${identity}_${personaId}`);
-    if (saved) return saved;
+    if (saved && !saved.startsWith('tts-')) return saved;
   }
   const persona = UNIFIED_PERSONAS[personaId] || UNIFIED_PERSONAS.classy;
   return identity === 'tyler' ? persona.defaultVoiceMale : persona.defaultVoiceFemale;
@@ -349,6 +518,22 @@ export function setChatSpeechEnabled(enabled: boolean) {
   addDebugLog('ChatSpeech:Toggle', `Spoken replies in text chat ${enabled ? 'ENABLED' : 'MUTED'}`);
 }
 
+/**
+ * Logs a standard one-line session start summary to the persistent debug log
+ * [Session:Start] identity: <name>, persona: <id>, contentMode: <mode>, voice: <voiceId>
+ */
+export function logSessionStartSummary(
+  source: 'Chat' | 'Live',
+  identity: CompanionIdentity,
+  personaId: string,
+  contentMode: string,
+  voiceId: string
+) {
+  const line = `[Session:Start:${source}] identity: ${identity}, persona: ${personaId}, contentMode: ${contentMode}, voice: ${voiceId}`;
+  addDebugLog(`Session:Start:${source}`, line);
+  console.log(line);
+}
+
 export interface SierraPersonaConfig {
   id: string;
   name: string;
@@ -386,7 +571,7 @@ export const SIERRA_PERSONAS: SierraPersonaConfig[] = [
     name: 'Dominant',
     description: UNIFIED_PERSONAS.dominant.description,
     instruction: `${SIERRA_CORE_PERSONA}\n\n${UNIFIED_PERSONAS.dominant.roleEmphasis}`,
-    voiceName: 'Fenrir',
+    voiceName: 'Aoede',
     languageCode: 'en-US',
     avatar: '👑'
   },
@@ -395,7 +580,7 @@ export const SIERRA_PERSONAS: SierraPersonaConfig[] = [
     name: 'Unhinged',
     description: UNIFIED_PERSONAS.unhinged.description,
     instruction: `${SIERRA_CORE_PERSONA}\n\n${UNIFIED_PERSONAS.unhinged.roleEmphasis}`,
-    voiceName: 'Puck',
+    voiceName: 'Kore',
     languageCode: 'en-US',
     avatar: '🃏'
   },

@@ -59,6 +59,8 @@ import {
   setChatSpeechEnabled,
   UNIFIED_PERSONAS,
   IDENTITIES,
+  getVoiceForPersona,
+  logSessionStartSummary,
   type CompanionIdentity,
   type PersonaId
 } from '../lib/persona';
@@ -454,6 +456,11 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
 
   // Sierra Content Mode State (Shared Store: SFW vs. Mature / Adult 18+, persisted under 'sierra_content_mode')
   const [contentMode, setContentMode] = useContentMode();
+
+  useEffect(() => {
+    const voiceId = getVoiceForPersona(selectedPersonaId as any, companionIdentity);
+    logSessionStartSummary('Chat', companionIdentity, selectedPersonaId, contentMode, voiceId);
+  }, [sessionId, companionIdentity, selectedPersonaId, contentMode]);
 
   const handleContentModeChange = (mode: ContentMode) => {
     setContentMode(mode);

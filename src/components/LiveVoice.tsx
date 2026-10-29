@@ -35,6 +35,7 @@ import {
   getVoiceForPersona,
   UNIFIED_PERSONAS,
   IDENTITIES,
+  logSessionStartSummary,
   type CompanionIdentity,
   type PersonaId,
   OPEN_VOICE_POOL
@@ -1497,6 +1498,9 @@ export default function LiveVoice() {
 
           const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
           const identityName = identity === 'tyler' ? 'Tyler' : 'Sierra';
+
+          logSessionStartSummary('Live', identity, activePersonaId, activeMode, activeVoice);
+          addDebugLog('LiveWS:VoiceConfig', `Setup voiceName sent to Gemini Live: "${activeVoice}" (Identity: ${identity}, Persona: ${activePersonaId})`);
 
           const baseInstruction = buildSierraSystemInstruction(activePersonaId, activeMode, customDirectives, activeLanguage, identity);
           const voiceSystemInstruction = `${baseInstruction}

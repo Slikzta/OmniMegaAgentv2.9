@@ -1146,3 +1146,72 @@ test("Per-Provider Settings Persistence & Key Preservation", async () => {
   assert.strictEqual(fullConfig.providers.custom.hasKey, true);
 });
 
+test("Persona and Identity System Instruction Distinctiveness & Voice Audit", async () => {
+  const {
+    buildSierraSystemInstruction,
+    UNIFIED_PERSONAS,
+    GEMINI_LIVE_VOICES,
+    getVoiceForPersona,
+  } = await import("../src/lib/persona.ts");
+
+  // 1. Verify all 5 personas produce distinct instructions
+  const personaIds = ["classy", "confident", "dominant", "unhinged", "custom"] as const;
+  const instructions = new Map<string, string>();
+
+  for (const pId of personaIds) {
+    const instruction = buildSierraSystemInstruction(pId, "sfw", undefined, undefined, "sierra");
+    assert.ok(instruction.length > 50, `Instruction for persona ${pId} must be non-empty`);
+    instructions.set(pId, instruction);
+  }
+
+  // All 5 instructions must be mutually distinct
+  for (let i = 0; i < personaIds.length; i++) {
+    for (let j = i + 1; j < personaIds.length; j++) {
+      assert.notStrictEqual(
+        instructions.get(personaIds[i]),
+        instructions.get(personaIds[j]),
+        `Personas ${personaIds[i]} and ${personaIds[j]} must produce distinct system instructions`
+      );
+    }
+  }
+
+  // 2. Verify identity switching produces distinct instructions (Sierra vs Tyler)
+  const sierraInstruction = buildSierraSystemInstruction("classy", "sfw", undefined, undefined, "sierra");
+  const tylerInstruction = buildSierraSystemInstruction("classy", "sfw", undefined, undefined, "tyler");
+  assert.ok(sierraInstruction.includes("You are Sierra"), "Sierra identity instruction must name Sierra");
+  assert.ok(tylerInstruction.includes("You are Tyler"), "Tyler identity instruction must name Tyler");
+  assert.notStrictEqual(sierraInstruction, tylerInstruction, "Sierra and Tyler instructions must be distinct");
+
+  // 3. Verify Sierra defaults to female voices and Tyler defaults to male voices
+  for (const pId of personaIds) {
+    const sierraVoice = getVoiceForPersona(pId, "sierra");
+    const tylerVoice = getVoiceForPersona(pId, "tyler");
+    
+    // Female voices: Aoede or Kore
+    assert.ok(
+      sierraVoice === "Aoede" || sierraVoice === "Kore",
+      `Sierra for ${pId} must default to female voice, got ${sierraVoice}`
+    );
+    // Male voices: Charon, Fenrir, or Puck
+    assert.ok(
+      tylerVoice === "Charon" || tylerVoice === "Fenrir" || tylerVoice === "Puck",
+      `Tyler for ${pId} must default to male voice, got ${tylerVoice}`
+    );
+  }
+
+  // 4. Audit Google's published Gemini Live voices: Kore must be Firm
+  const kore = GEMINI_LIVE_VOICES.find(v => v.id === "Kore");
+  assert.ok(kore, "Kore voice must be defined");
+  assert.strictEqual(kore?.gender, "female");
+  assert.strictEqual(kore?.tone, "Firm", "Kore tone must be Firm per Google published specification");
+
+  const aoede = GEMINI_LIVE_VOICES.find(v => v.id === "Aoede");
+  assert.strictEqual(aoede?.gender, "female");
+  assert.strictEqual(aoede?.tone, "Breezy");
+
+  const charon = GEMINI_LIVE_VOICES.find(v => v.id === "Charon");
+  assert.strictEqual(charon?.gender, "male");
+  assert.strictEqual(charon?.tone, "Informative");
+});
+
+
