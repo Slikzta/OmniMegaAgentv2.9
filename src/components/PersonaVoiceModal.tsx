@@ -13,6 +13,10 @@ import {
   setActivePersonaId,
   getVoiceForPersona,
   setVoiceForPersona,
+  SierraVoiceProvider,
+  getSelectedVoiceProvider,
+  setSelectedVoiceProvider,
+  OPENROUTER_TTS_MODEL,
 } from '../lib/persona';
 import {
   fetchAvailableDeviceVoices,
@@ -43,6 +47,9 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
   const [probingVoiceId, setProbingVoiceId] = useState<string | null>(null);
   const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+
+  // Voice Provider: Native TTS vs OpenRouter Voice (for text-chat replies)
+  const [voiceProvider, setVoiceProviderState] = useState<SierraVoiceProvider>(getSelectedVoiceProvider());
 
   // Filters
   const [genderFilter, setGenderFilter] = useState<'all' | 'female' | 'male'>('all');
@@ -273,6 +280,55 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                   </div>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Text-Chat Voice Provider Selection */}
+          <div className="space-y-2 pt-2 border-t border-zinc-800">
+            <div className="flex items-center justify-between">
+              <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                Text Chat Voice Provider
+              </label>
+              <span className="text-[10px] text-zinc-500">Applies to text-chat replies</span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setVoiceProviderState('native');
+                  setSelectedVoiceProvider('native');
+                }}
+                className={`p-2.5 rounded-xl border text-left transition flex flex-col justify-between ${
+                  voiceProvider === 'native'
+                    ? 'bg-indigo-950/40 border-indigo-500 text-white shadow-sm'
+                    : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-400'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-100">Native TTS</span>
+                  {voiceProvider === 'native' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+                </div>
+                <p className="text-[10px] text-zinc-400 mt-1">Device &amp; System Voices</p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setVoiceProviderState('openrouter');
+                  setSelectedVoiceProvider('openrouter');
+                }}
+                className={`p-2.5 rounded-xl border text-left transition flex flex-col justify-between ${
+                  voiceProvider === 'openrouter'
+                    ? 'bg-purple-950/40 border-purple-500 text-white shadow-sm'
+                    : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-400'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-100">OpenRouter Voice</span>
+                  {voiceProvider === 'openrouter' && <Check className="w-3.5 h-3.5 text-purple-400" />}
+                </div>
+                <p className="text-[10px] text-zinc-400 mt-1 font-mono truncate">{OPENROUTER_TTS_MODEL.split('/')[1] || 'HeyGen'}</p>
+              </button>
             </div>
           </div>
 

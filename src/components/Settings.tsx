@@ -31,12 +31,29 @@ import {
   Flame,
   Heart,
   Lock,
-  MessageCircle
+  MessageCircle,
+  Key
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '../lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
-import { CONTENT_MODES, ContentMode, SIERRA_CORE_PERSONA, SIERRA_PERSONAS, getTtsPitch, setTtsPitch, getTtsRate, setTtsRate, getActiveIdentity, getActivePersonaId, UNIFIED_PERSONAS, IDENTITIES } from '../lib/persona';
+import { 
+  CONTENT_MODES, 
+  ContentMode, 
+  SIERRA_CORE_PERSONA, 
+  SIERRA_PERSONAS, 
+  getTtsPitch, 
+  setTtsPitch, 
+  getTtsRate, 
+  setTtsRate, 
+  getActiveIdentity, 
+  getActivePersonaId, 
+  UNIFIED_PERSONAS, 
+  IDENTITIES,
+  getOpenRouterApiKey,
+  setOpenRouterApiKey,
+  OPENROUTER_TTS_MODEL
+} from '../lib/persona';
 import { speakTextChatReply, stopSpeaking } from '../lib/ttsService';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { useContentMode } from '../lib/contentModeStore';
@@ -92,6 +109,15 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   const [formKey, setFormKey] = useState<string>('');
   const [formUrl, setFormUrl] = useState<string>('');
   const [showKey, setShowKey] = useState<boolean>(false);
+
+  // OpenRouter TTS Voice API Key (masked, stored locally on the device)
+  const [openRouterKey, setOpenRouterKey] = useState<string>(() => getOpenRouterApiKey());
+  const [showOpenRouterKey, setShowOpenRouterKey] = useState<boolean>(false);
+
+  const handleSaveOpenRouterKey = () => {
+    setOpenRouterApiKey(openRouterKey);
+    toast.success("OpenRouter TTS API key saved securely on device!");
+  };
 
   // Text Chat Voice (TTS) controls state
   const [ttsPitch, setTtsPitchState] = useState<number>(() => getTtsPitch());
@@ -1004,6 +1030,55 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                     <span>Slower (0.6x)</span>
                     <span>Normal (1.0x)</span>
                     <span>Faster (1.8x)</span>
+                  </div>
+                </div>
+
+                {/* OpenRouter Text-to-Speech API Key Field */}
+                <div className="space-y-3 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+                        <Key className="w-3.5 h-3.5 text-purple-400" />
+                        OpenRouter API Key (Text-to-Speech Voice)
+                      </span>
+                      <p className="text-[10px] text-zinc-400 mt-0.5">
+                        Used for high-fidelity HeyGen voice synthesis ({OPENROUTER_TTS_MODEL}). Stored locally on this device.
+                      </p>
+                    </div>
+                    {openRouterKey ? (
+                      <span className="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full flex items-center gap-1 font-medium">
+                        <Check className="w-3 h-3" /> Key Saved
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-zinc-500">
+                        Optional (falls back to native TTS)
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex gap-2">
+                    <div className="relative flex-1">
+                      <Input
+                        type={showOpenRouterKey ? 'text' : 'password'}
+                        value={openRouterKey}
+                        onChange={(e) => setOpenRouterKey(e.target.value)}
+                        placeholder="sk-or-v1-... (leave blank to use build-time secret if available)"
+                        className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 pr-10 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowOpenRouterKey(!showOpenRouterKey)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300"
+                      >
+                        {showOpenRouterKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <Button
+                      size="sm"
+                      onClick={handleSaveOpenRouterKey}
+                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs h-10 px-4 rounded-xl"
+                    >
+                      Save Key
+                    </Button>
                   </div>
                 </div>
               </div>

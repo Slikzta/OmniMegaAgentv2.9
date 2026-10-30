@@ -478,6 +478,51 @@ export function getActiveVoiceForCurrentPersona(): string {
   return getVoiceForPersona(persona, id);
 }
 
+/**
+ * Text Chat Voice Providers: Native on-device TTS or OpenRouter TTS
+ */
+export type SierraVoiceProvider = 'native' | 'openrouter';
+
+export const OPENROUTER_TTS_ENDPOINT = 'https://openrouter.ai/api/v1/audio/speech';
+// Keep model id in one constant so it can easily be changed to paid heygen/heygen-voice-1-turbo
+export const OPENROUTER_TTS_MODEL = 'heygen/heygen-voice-1-turbo:free';
+export const OPENROUTER_TTS_DEFAULT_VOICE = 'nadine';
+
+export function getSelectedVoiceProvider(): SierraVoiceProvider {
+  if (typeof localStorage === 'undefined') return 'native';
+  const saved = localStorage.getItem('sierra_voice_provider');
+  return saved === 'openrouter' ? 'openrouter' : 'native';
+}
+
+export function setSelectedVoiceProvider(provider: SierraVoiceProvider) {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem('sierra_voice_provider', provider);
+  }
+  addDebugLog('TTS:VoiceProvider', `Text chat voice provider set to: ${provider.toUpperCase()}`);
+}
+
+export function getOpenRouterApiKey(): string {
+  if (typeof localStorage !== 'undefined') {
+    const saved = localStorage.getItem('sierra_openrouter_api_key');
+    if (saved && saved.trim()) return saved.trim();
+  }
+  // Fall back to build-time environment variable from GitHub secret if present
+  try {
+    const envKey = (import.meta as any).env?.OPENROUTER_API_KEY || (import.meta as any).env?.VITE_OPENROUTER_API_KEY;
+    if (envKey && typeof envKey === 'string' && envKey.trim()) {
+      return envKey.trim();
+    }
+  } catch {}
+  return '';
+}
+
+export function setOpenRouterApiKey(key: string) {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem('sierra_openrouter_api_key', key.trim());
+  }
+  addDebugLog('TTS:OpenRouter', `OpenRouter API key updated in local storage`);
+}
+
 // Text Chat TTS Settings (Pitch & Speed)
 export function getTtsPitch(): number {
   if (typeof localStorage === 'undefined') return 1.0;

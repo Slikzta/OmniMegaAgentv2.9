@@ -1214,4 +1214,59 @@ test("Persona and Identity System Instruction Distinctiveness & Voice Audit", as
   assert.strictEqual(charon?.tone, "Informative");
 });
 
+test("OpenRouter Text-to-Speech Voice Provider Contract and Fallback Pipeline", async () => {
+  const {
+    OPENROUTER_TTS_ENDPOINT,
+    OPENROUTER_TTS_MODEL,
+    OPENROUTER_TTS_DEFAULT_VOICE,
+    getSelectedVoiceProvider,
+    setSelectedVoiceProvider,
+    getOpenRouterApiKey,
+    setOpenRouterApiKey,
+  } = await import("../src/lib/persona.ts");
+
+  const {
+    splitTextIntoSentenceChunks,
+    cleanTextForSpeech,
+  } = await import("../src/lib/ttsService.ts");
+
+  // 1. Constants verification
+  assert.strictEqual(OPENROUTER_TTS_ENDPOINT, "https://openrouter.ai/api/v1/audio/speech");
+  assert.strictEqual(OPENROUTER_TTS_MODEL, "heygen/heygen-voice-1-turbo:free");
+  assert.strictEqual(OPENROUTER_TTS_DEFAULT_VOICE, "nadine");
+
+  // 2. Voice provider selection persistence
+  setSelectedVoiceProvider("openrouter");
+  assert.strictEqual(getSelectedVoiceProvider(), "openrouter");
+  setSelectedVoiceProvider("native");
+  assert.strictEqual(getSelectedVoiceProvider(), "native");
+
+  // 3. OpenRouter API key local storage management (without logging key)
+  setOpenRouterApiKey("sk-or-v1-testkey12345");
+  assert.strictEqual(getOpenRouterApiKey(), "sk-or-v1-testkey12345");
+  setOpenRouterApiKey("");
+
+  // 4. Sentence boundary splitting under 5,000 character limit
+  const shortText = "Hello! How are you doing today? I am Sierra.";
+  const shortChunks = splitTextIntoSentenceChunks(shortText, 500);
+  assert.strictEqual(shortChunks.length, 1);
+  assert.strictEqual(shortChunks[0], shortText);
+
+  // Large multi-sentence text
+  const sentence = "This is a detailed and emotionally intelligent sentence spoken by Sierra. ";
+  const longText = sentence.repeat(100); // ~7,400 chars
+  const chunks = splitTextIntoSentenceChunks(longText, 2000);
+  assert.ok(chunks.length >= 4, `Expected at least 4 chunks, got ${chunks.length}`);
+  for (const c of chunks) {
+    assert.ok(c.length <= 2000, `Chunk exceeds max limit: ${c.length}`);
+    assert.ok(c.endsWith(".") || c.endsWith("?") || c.endsWith("!"), "Chunk should break on sentence boundary");
+  }
+
+  // 5. Clean text for speech sanitization
+  const rawWithCode = "Check this code:\n```ts\nconst x = 1;\n```\nAnd this `variable`!";
+  const cleaned = cleanTextForSpeech(rawWithCode);
+  assert.ok(!cleaned.includes("const x = 1"), "Code block body should be stripped");
+  assert.ok(cleaned.includes("variable"), "Inline code text should be preserved");
+});
+
 
