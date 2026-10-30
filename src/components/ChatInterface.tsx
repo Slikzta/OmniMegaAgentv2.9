@@ -64,8 +64,22 @@ import {
   type CompanionIdentity,
   type PersonaId
 } from '../lib/persona';
-import { speakTextChatReply, stopSpeaking } from '../lib/ttsService';
+import { speakTextChatReply, stopSpeaking, subscribeSpeakingStatus } from '../lib/ttsService';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
+import {
+  getStoredChatSessions,
+  saveStoredChatSessions,
+  getActiveSessionId,
+  setActiveSessionId as setStoreActiveSessionId,
+  getStoredMessages,
+  saveStoredMessages,
+  createStoredSession,
+  renameStoredSession,
+  deleteStoredSession,
+  clearStoredMessages,
+  subscribeChatStore,
+} from '../lib/chatStore';
+import { Square } from 'lucide-react';
 
 const PERSONAS = [
   {
@@ -392,8 +406,28 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     isRenaming, setIsRenaming
   } = useUI();
 
+  // Session Management State (Persisted in chatStore)
+  const [sessionId, setSessionId] = useState<string>(() => getActiveSessionId());
+  const [sessionTitle, setSessionTitle] = useState<string>("Neural Chat");
+  const [newTitle, setNewTitle] = useState("");
+  const [isClearing, setIsClearing] = useState(false);
+  const [isMultiTurn, setIsMultiTurn] = useState(true);
+
+  // Load initial messages from persistent local storage
+  const [messages, setMessages] = useState<ChatMessage[]>(() => {
+    const initId = getActiveSessionId();
+    return getStoredMessages(initId);
+  });
+
+  // Track real-time audio playback status for Stop button
+  const [isCurrentlySpeaking, setIsCurrentlySpeaking] = useState<boolean>(false);
+  useEffect(() => {
+    return subscribeSpeakingStatus((speaking) => {
+      setIsCurrentlySpeaking(speaking);
+    });
+  }, []);
+
   const [input, setInput] = useState('');
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const messageListContainerRef = useRef<HTMLDivElement>(null);
@@ -404,12 +438,12 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   const [interimTranscript, setInterimTranscript] = useState('');
   const recognitionRef = useRef<any>(null);
 
-  // Session Management State
-  const [sessionId, setSessionId] = useState("global-session");
-  const [sessionTitle, setSessionTitle] = useState("Neural Chat");
-  const [newTitle, setNewTitle] = useState("");
-  const [isClearing, setIsClearing] = useState(false);
-  const [isMultiTurn, setIsMultiTurn] = useState(true);
+  // Stop speech when component unmounts (tab switch)
+  useEffect(() => {
+    return () => {
+      stopSpeaking('Tab changed / Chat unmounted');
+    };
+  }, []);
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>(() => {
     return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || getActivePersonaId();
   });
@@ -804,6 +838,35 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   useEffect(() => {
     if (!user || !db || !sessionId) return;
 
+  // Sync with chatStore for local offline and tab persistence
+  useEffect(() => {
+    // If not authenticated with Firestore, load from local chatStore
+    if (!user || !db) {
+      const localMsgs = getStoredMessages(sessionId);
+      setMessages(localMsgs);
+      const localSessions = getStoredChatSessions();
+      setSessions(localSessions.map((s) => ({ id: s.id, title: s.title, timestamp: s.timestamp })));
+      const activeMeta = localSessions.find((s) => s.id === sessionId);
+      if (activeMeta) {
+        setSessionTitle(activeMeta.title);
+      }
+    }
+  }, [sessionId, user, db]);
+
+  // Subscribe to chatStore changes
+  useEffect(() => {
+    return subscribeChatStore(() => {
+      if (!user || !db) {
+        const localSessions = getStoredChatSessions();
+        setSessions(localSessions.map((s) => ({ id: s.id, title: s.title, timestamp: s.timestamp })));
+      }
+    });
+  }, [user, db]);
+
+  // Fetch Firestore session title if user logged in
+  useEffect(() => {
+    if (!user || !db || !sessionId) return;
+
     const sessionDocRef = doc(db, `users/${user.uid}/sessions/${sessionId}`);
     const unsubscribe = onSnapshot(sessionDocRef, async (docSnap) => {
       if (docSnap.exists()) {
@@ -840,6 +903,8 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const msgs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as ChatMessage));
       setMessages(msgs);
+      // Persist to local store as cache
+      saveStoredMessages(sessionId, msgs);
     }, (error) => {
       handleFirestoreError(error, OperationType.LIST, `users/${user.uid}/sessions/${sessionId}/messages`);
     });
@@ -861,8 +926,9 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
 
   const handleCreateSession = async () => {
     if (!user || !db) {
-      const localId = `session-${Date.now()}`;
-      setSessionId(localId);
+      const newMeta = createStoredSession("New Chat");
+      setSessionId(newMeta.id);
+      setStoreActiveSessionId(newMeta.id);
       setSessionTitle("New Chat");
       setMessages([]);
       toast.success("New chat created");
@@ -874,6 +940,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
         timestamp: serverTimestamp()
       });
       setSessionId(newSession.id);
+      setStoreActiveSessionId(newSession.id);
       toast.success("New chat created");
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `users/${user.uid}/sessions`);
@@ -883,10 +950,12 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   const handleDeleteSession = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!user || !db) {
-      setSessions(prev => prev.filter(s => s.id !== id));
+      const nextId = deleteStoredSession(id);
       if (id === sessionId) {
-        setSessionId("global-session");
-        setMessages([]);
+        setSessionId(nextId);
+        setStoreActiveSessionId(nextId);
+        const msgs = getStoredMessages(nextId);
+        setMessages(msgs);
       }
       toast.success("Session deleted");
       return;
@@ -906,6 +975,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     if (!newTitle.trim()) return;
     setSessionTitle(newTitle.trim());
     setIsRenaming(false);
+    renameStoredSession(sessionId, newTitle.trim());
     if (!user || !db) {
       toast.success("Session renamed");
       return;
@@ -924,6 +994,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     if (isClearing) return;
     setIsClearing(true);
     setMessages([]);
+    clearStoredMessages(sessionId);
     if (!user || !db) {
       setIsClearDialogOpen(false);
       setIsClearing(false);
@@ -984,7 +1055,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     if ((!messageText && attachments.length === 0) || isLoading || messageText.length > MAX_MESSAGE_LENGTH) return;
 
     // Stop any ongoing spoken audio immediately on send
-    stopSpeaking();
+    stopSpeaking('User sent new message');
 
     const currentAttachments = [...attachments];
     const userMessage: ChatMessage = {
@@ -995,7 +1066,11 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       attachments: currentAttachments.map(a => a.preview)
     };
 
-    setMessages(prev => [...prev, userMessage]);
+    setMessages(prev => {
+      const next = [...prev, userMessage];
+      saveStoredMessages(sessionId, next);
+      return next;
+    });
     isNearBottomRef.current = true;
     scrollToBottom('smooth');
     setIsLoading(true);
@@ -1089,7 +1164,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
         );
       });
 
-      // Update state and Firestore with completed AI response
+      // Update state immediately with completed AI response
       const completedAiMessage: ChatMessage = {
         id: aiMessageRef?.id || `ai-${Date.now()}`,
         role: 'model',
@@ -1100,11 +1175,18 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       };
 
       setMessages(prev => {
-        if (prev.some(m => m.id === completedAiMessage.id)) {
-          return prev.map(m => m.id === completedAiMessage.id ? completedAiMessage : m);
-        }
-        return [...prev, completedAiMessage];
+        const next = prev.some(m => m.id === completedAiMessage.id)
+          ? prev.map(m => m.id === completedAiMessage.id ? completedAiMessage : m)
+          : [...prev, completedAiMessage];
+        // Persist to local chatStore on every change
+        saveStoredMessages(sessionId, next);
+        return next;
       });
+
+      // Clear streaming state immediately so the final rendered bubble shows without delay
+      setStreamingContent("");
+      setStreamingMetadata(null);
+      setIsLoading(false);
 
       if (user && db && aiMessageRef) {
         try {
@@ -1116,13 +1198,16 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
           console.warn("Could not update message in Firestore:", error);
         }
       }
-      
-      setStreamingContent("");
-      setStreamingMetadata(null);
 
-      // Speak assistant reply if spoken replies toggle is on
+      // Fire-and-forget speech synthesis (NEVER blocks UI or message rendering)
       if (isChatSpeechEnabled() && fullContent.trim()) {
-        speakTextChatReply(fullContent);
+        try {
+          speakTextChatReply(fullContent).catch((ttsErr) => {
+            console.warn("Non-fatal text chat speech error:", ttsErr);
+          });
+        } catch (ttsErr) {
+          console.warn("Could not initiate spoken reply:", ttsErr);
+        }
       }
     } catch (error: any) {
       console.error("Chat error:", error);
@@ -2267,6 +2352,18 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                   </span>
                 )}
                 <div className="flex items-center gap-1">
+                  {isCurrentlySpeaking && (
+                    <Button
+                      onClick={() => stopSpeaking('User pressed Stop button')}
+                      variant="destructive"
+                      size="sm"
+                      className="h-8 px-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs gap-1.5 shadow-lg shadow-rose-600/30 animate-pulse"
+                      title="Stop speaking"
+                    >
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                      <span>Stop</span>
+                    </Button>
+                  )}
                   <Button 
                     onClick={openImageModal}
                     variant="ghost"

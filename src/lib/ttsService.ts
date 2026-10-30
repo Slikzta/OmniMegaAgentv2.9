@@ -407,16 +407,127 @@ export function createWavFromPcm(
 }
 
 /**
- * Synthesizes and plays audio via OpenRouter Text-to-Speech API.
- * POST https://openrouter.ai/api/v1/audio/speech
- * Body: { model: "heygen/heygen-voice-1-turbo:free", input, voice: "nadine", response_format: "pcm" }
- * Wraps raw 44.1 kHz mono PCM in a standard WAV header and plays through Audio().
+ * Helper to fetch a single audio chunk from OpenRouter as a WAV Blob.
+ */
+async function fetchOpenRouterChunkWav(
+  chunkText: string,
+  apiKey: string,
+  voice: string,
+  signal: AbortSignal
+): Promise<{ ok: boolean; wavBlob?: Blob; error?: string; latencyMs: number; bytes: number }> {
+  const startTime = Date.now();
+  try {
+    const res = await fetch(OPENROUTER_TTS_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'X-Title': 'Sierra',
+      },
+      body: JSON.stringify({
+        model: OPENROUTER_TTS_MODEL,
+        input: chunkText,
+        voice,
+        response_format: 'pcm',
+      }),
+      signal,
+    });
+
+    const latencyMs = Date.now() - startTime;
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return {
+        ok: false,
+        error: `HTTP ${res.status}: ${errText.slice(0, 100)}`,
+        latencyMs,
+        bytes: 0,
+      };
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    const arrayBuffer = await res.arrayBuffer();
+    const rawBytes = arrayBuffer.byteLength;
+
+    if (rawBytes === 0 || (contentType.includes('application/json') && !contentType.includes('audio') && !contentType.includes('octet-stream'))) {
+      return {
+        ok: false,
+        error: `Non-audio response (${contentType})`,
+        latencyMs,
+        bytes: rawBytes,
+      };
+    }
+
+    const pcmUint8 = new Uint8Array(arrayBuffer);
+    const wavBlob = createWavFromPcm(pcmUint8, 44100, 1, 16);
+    return {
+      ok: true,
+      wavBlob,
+      latencyMs,
+      bytes: rawBytes,
+    };
+  } catch (err: any) {
+    const latencyMs = Date.now() - startTime;
+    const isTimeout = err?.name === 'AbortError';
+    return {
+      ok: false,
+      error: isTimeout ? 'Request aborted/timeout' : (err?.message || 'Network error'),
+      latencyMs,
+      bytes: 0,
+    };
+  }
+}
+
+/**
+ * Plays an individual audio Blob through HTMLAudioElement.
+ */
+async function playAudioBlob(wavBlob: Blob): Promise<void> {
+  if (!isSpeakingActive) return;
+  const audioUrl = URL.createObjectURL(wavBlob);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const audio = new Audio(audioUrl);
+      currentAudioElement = audio;
+
+      audio.onended = () => {
+        URL.revokeObjectURL(audioUrl);
+        currentAudioElement = null;
+        resolve();
+      };
+
+      audio.onerror = () => {
+        URL.revokeObjectURL(audioUrl);
+        currentAudioElement = null;
+        reject(new Error('Audio element playback failed'));
+      };
+
+      audio.play().catch((playErr) => {
+        URL.revokeObjectURL(audioUrl);
+        currentAudioElement = null;
+        reject(playErr);
+      });
+    });
+  } catch (e) {
+    URL.revokeObjectURL(audioUrl);
+    currentAudioElement = null;
+    throw e;
+  }
+}
+
+/**
+ * Synthesizes and plays audio via OpenRouter Text-to-Speech API with chunked pipelined playback.
+ * 1. Splits reply into 200-300 char sentence chunks.
+ * 2. Fetches chunk 0 immediately and begins playback as soon as it arrives.
+ * 3. Prefetches chunk N+1 in the background while chunk N is playing.
+ * 4. Falls back to native TTS per-chunk if a chunk request fails so remaining speech is never killed.
+ * 5. Logs reply-received to first-audio latency, per-chunk latency, playback start/end, and errors.
  */
 export async function playOpenRouterTts(options: {
   text: string;
   voice?: string;
   source: 'chat' | 'test';
+  replyReceivedTime?: number;
 }): Promise<{ ok: boolean; error?: string }> {
+  const replyReceived = options.replyReceivedTime || Date.now();
   const apiKey = getOpenRouterApiKey();
   if (!apiKey) {
     addDebugLog('TTS:OpenRouter', `status: failed, bytes: 0, latency: 0ms, error: "OpenRouter API key missing"`);
@@ -426,111 +537,115 @@ export async function playOpenRouterTts(options: {
   const clean = cleanTextForSpeech(options.text);
   if (!clean) return { ok: true };
 
-  const chunks = splitTextIntoSentenceChunks(clean, 4500);
+  // 200-300 character conversational chunks (split at . ! ? \n)
+  const chunks = splitTextIntoSentenceChunks(clean, 250);
+  if (chunks.length === 0) return { ok: true };
+
   const voice = options.voice || OPENROUTER_TTS_DEFAULT_VOICE;
 
-  await stopSpeaking();
-  isSpeakingActive = true;
+  await stopSpeaking('New playback started');
+  setSpeakingActiveState(true);
 
-  for (let i = 0; i < chunks.length; i++) {
-    if (!isSpeakingActive) break; // User stopped speech
+  const controller = new AbortController();
+  activeAbortController = controller;
 
-    const chunk = chunks[i];
-    const startTime = Date.now();
+  let firstAudioStarted = false;
 
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 20000);
+  try {
+    // Pipeline: start prefetching chunk 0
+    let nextChunkPromise = fetchOpenRouterChunkWav(chunks[0], apiKey, voice, controller.signal);
 
-      const res = await fetch(OPENROUTER_TTS_ENDPOINT, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          'X-Title': 'Sierra',
-        },
-        body: JSON.stringify({
-          model: OPENROUTER_TTS_MODEL,
-          input: chunk,
-          voice,
-          response_format: 'pcm',
-        }),
-        signal: controller.signal,
-      });
-
-      clearTimeout(timeoutId);
-      const latencyMs = Date.now() - startTime;
-
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        addDebugLog(
-          'TTS:OpenRouter',
-          `status: error (${res.status}), bytes: 0, latency: ${latencyMs}ms, error: "${errText.slice(0, 120)}"`
-        );
-        return { ok: false, error: `OpenRouter TTS HTTP ${res.status}` };
+    for (let i = 0; i < chunks.length; i++) {
+      if (!isSpeakingActive || controller.signal.aborted) {
+        break;
       }
 
-      const contentType = res.headers.get('content-type') || '';
-      const arrayBuffer = await res.arrayBuffer();
-      const rawBytes = arrayBuffer.byteLength;
+      // Wait for current chunk's fetch to finish
+      const currentResult = await nextChunkPromise;
 
-      // Treat empty or JSON error responses as failure
-      if (rawBytes === 0 || (contentType.includes('application/json') && !contentType.includes('audio') && !contentType.includes('octet-stream'))) {
-        addDebugLog(
-          'TTS:OpenRouter',
-          `status: error, bytes: ${rawBytes}, latency: ${latencyMs}ms, error: "Received non-audio response (${contentType})"`
-        );
-        return { ok: false, error: 'Non-audio response from OpenRouter TTS' };
+      // Start prefetching next chunk immediately while current chunk plays
+      if (i + 1 < chunks.length && isSpeakingActive && !controller.signal.aborted) {
+        nextChunkPromise = fetchOpenRouterChunkWav(chunks[i + 1], apiKey, voice, controller.signal);
       }
 
-      addDebugLog(
-        'TTS:OpenRouter',
-        `status: ok, bytes: ${rawBytes}, latency: ${latencyMs}ms, chunk: ${i + 1}/${chunks.length}`
-      );
+      if (!isSpeakingActive || controller.signal.aborted) {
+        break;
+      }
 
-      // Wrap raw 44.1 kHz 16-bit mono PCM into standard WAV Blob
-      const pcmUint8 = new Uint8Array(arrayBuffer);
-      const wavBlob = createWavFromPcm(pcmUint8, 44100, 1, 16);
+      if (currentResult.ok && currentResult.wavBlob) {
+        const timeToFirstAudio = !firstAudioStarted ? Date.now() - replyReceived : undefined;
+        if (!firstAudioStarted) {
+          firstAudioStarted = true;
+          addDebugLog(
+            'TTS:OpenRouter',
+            `[Timing] reply-received to first-audio-start: ${timeToFirstAudio}ms | totalChunks: ${chunks.length}`
+          );
+        }
 
-      // Play audio blob
-      if (!isSpeakingActive) break;
+        addDebugLog(
+          'TTS:OpenRouter',
+          `status: chunk_ok, chunk: ${i + 1}/${chunks.length}, reqLatency: ${currentResult.latencyMs}ms, bytes: ${currentResult.bytes}, playback: START`
+        );
 
-      const audioUrl = URL.createObjectURL(wavBlob);
-      await new Promise<void>((resolve, reject) => {
-        const audio = new Audio(audioUrl);
-        currentAudioElement = audio;
+        try {
+          await playAudioBlob(currentResult.wavBlob);
+          addDebugLog(
+            'TTS:OpenRouter',
+            `status: chunk_done, chunk: ${i + 1}/${chunks.length}, playback: END`
+          );
+        } catch (playErr: any) {
+          addDebugLog(
+            'TTS:OpenRouter',
+            `status: playback_error, chunk: ${i + 1}/${chunks.length}, error: "${playErr?.message || playErr}", falling back to native TTS for chunk`
+          );
+          // Per-chunk native fallback on playback error
+          await executeSpeechCore({
+            text: chunks[i],
+            voiceId: getVoiceForPersona(getActivePersonaId(), getActiveIdentity()),
+            identity: getActiveIdentity(),
+            personaId: getActivePersonaId(),
+            pitch: getTtsPitch(),
+            rate: getTtsRate(),
+            source: options.source,
+          });
+        }
+      } else {
+        // Chunk request failed: log error and fall back to native TTS for this chunk only
+        addDebugLog(
+          'TTS:OpenRouter',
+          `status: chunk_error, chunk: ${i + 1}/${chunks.length}, reqLatency: ${currentResult.latencyMs}ms, error: "${currentResult.error}", falling back to native TTS for chunk`
+        );
 
-        audio.onended = () => {
-          URL.revokeObjectURL(audioUrl);
-          currentAudioElement = null;
-          resolve();
-        };
+        if (!firstAudioStarted) {
+          firstAudioStarted = true;
+          addDebugLog(
+            'TTS:OpenRouter',
+            `[Timing] reply-received to first-audio-start (fallback): ${Date.now() - replyReceived}ms`
+          );
+        }
 
-        audio.onerror = (e) => {
-          URL.revokeObjectURL(audioUrl);
-          currentAudioElement = null;
-          reject(new Error('Audio playback failed'));
-        };
-
-        audio.play().catch((playErr) => {
-          URL.revokeObjectURL(audioUrl);
-          currentAudioElement = null;
-          reject(playErr);
+        await executeSpeechCore({
+          text: chunks[i],
+          voiceId: getVoiceForPersona(getActivePersonaId(), getActiveIdentity()),
+          identity: getActiveIdentity(),
+          personaId: getActivePersonaId(),
+          pitch: getTtsPitch(),
+          rate: getTtsRate(),
+          source: options.source,
         });
-      });
-    } catch (err: any) {
-      const latencyMs = Date.now() - startTime;
-      const isTimeout = err?.name === 'AbortError';
-      const errMsg = isTimeout ? 'Request timed out after 20s' : (err?.message || 'Network error');
-      addDebugLog(
-        'TTS:OpenRouter',
-        `status: error, bytes: 0, latency: ${latencyMs}ms, error: "${errMsg}"`
-      );
-      return { ok: false, error: errMsg };
+      }
     }
+  } catch (err: any) {
+    if (err?.name !== 'AbortError') {
+      addDebugLog('TTS:OpenRouter', `status: fatal_error, error: "${err?.message || err}"`);
+    }
+  } finally {
+    if (activeAbortController === controller) {
+      activeAbortController = null;
+    }
+    setSpeakingActiveState(false);
   }
 
-  isSpeakingActive = false;
   return { ok: true };
 }
 
@@ -680,7 +795,12 @@ export async function speakTextChatReply(text: string): Promise<void> {
 
   // Route to OpenRouter Voice if chosen
   if (provider === 'openrouter') {
-    const res = await playOpenRouterTts({ text, voice: OPENROUTER_TTS_DEFAULT_VOICE, source: 'chat' });
+    const res = await playOpenRouterTts({
+      text,
+      voice: OPENROUTER_TTS_DEFAULT_VOICE,
+      source: 'chat',
+      replyReceivedTime: Date.now(),
+    });
     if (res.ok) {
       return;
     }
