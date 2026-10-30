@@ -1228,6 +1228,7 @@ test("OpenRouter Text-to-Speech Voice Provider Contract and Fallback Pipeline", 
   const {
     splitTextIntoSentenceChunks,
     cleanTextForSpeech,
+    createWavFromPcm,
   } = await import("../src/lib/ttsService.ts");
 
   // 1. Constants verification
@@ -1267,6 +1268,72 @@ test("OpenRouter Text-to-Speech Voice Provider Contract and Fallback Pipeline", 
   const cleaned = cleanTextForSpeech(rawWithCode);
   assert.ok(!cleaned.includes("const x = 1"), "Code block body should be stripped");
   assert.ok(cleaned.includes("variable"), "Inline code text should be preserved");
+
+  // 6. WAV header builder verification (44.1 kHz, mono, 16-bit little-endian PCM)
+  const testPcmBytes = new Uint8Array(100);
+  for (let i = 0; i < testPcmBytes.length; i++) {
+    testPcmBytes[i] = i % 256;
+  }
+  const wavBlob = createWavFromPcm(testPcmBytes, 44100, 1, 16);
+  assert.strictEqual(wavBlob.type, "audio/wav");
+  assert.strictEqual(wavBlob.size, 44 + 100, "WAV size should be 44-byte header + 100 bytes PCM");
+
+  // Verify binary header fields via ArrayBuffer & DataView
+  const arrayBuffer = await wavBlob.arrayBuffer();
+  const headerView = new DataView(arrayBuffer);
+
+  // "RIFF" chunk
+  const riffMarker = String.fromCharCode(
+    headerView.getUint8(0),
+    headerView.getUint8(1),
+    headerView.getUint8(2),
+    headerView.getUint8(3)
+  );
+  assert.strictEqual(riffMarker, "RIFF");
+  assert.strictEqual(headerView.getUint32(4, true), 36 + 100, "ChunkSize must be 36 + data size");
+
+  // "WAVE" format
+  const waveMarker = String.fromCharCode(
+    headerView.getUint8(8),
+    headerView.getUint8(9),
+    headerView.getUint8(10),
+    headerView.getUint8(11)
+  );
+  assert.strictEqual(waveMarker, "WAVE");
+
+  // "fmt " chunk
+  const fmtMarker = String.fromCharCode(
+    headerView.getUint8(12),
+    headerView.getUint8(13),
+    headerView.getUint8(14),
+    headerView.getUint8(15)
+  );
+  assert.strictEqual(fmtMarker, "fmt ");
+  assert.strictEqual(headerView.getUint32(16, true), 16, "Subchunk1Size must be 16 for PCM");
+  assert.strictEqual(headerView.getUint16(20, true), 1, "AudioFormat must be 1 (PCM)");
+  assert.strictEqual(headerView.getUint16(22, true), 1, "NumChannels must be 1 (mono)");
+  assert.strictEqual(headerView.getUint32(24, true), 44100, "SampleRate must be 44100 Hz");
+  assert.strictEqual(headerView.getUint32(28, true), (44100 * 1 * 16) / 8, "ByteRate must match 44100 * 2");
+  assert.strictEqual(headerView.getUint16(32, true), 2, "BlockAlign must be 2 bytes (16-bit mono)");
+  assert.strictEqual(headerView.getUint16(34, true), 16, "BitsPerSample must be 16");
+
+  // "data" chunk
+  const dataMarker = String.fromCharCode(
+    headerView.getUint8(36),
+    headerView.getUint8(37),
+    headerView.getUint8(38),
+    headerView.getUint8(39)
+  );
+  assert.strictEqual(dataMarker, "data");
+  assert.strictEqual(headerView.getUint32(40, true), 100, "Subchunk2Size must equal data size");
+
+  // 7. Odd byte trimming test
+  const oddPcmBytes = new Uint8Array(101); // 101 bytes (odd)
+  const oddWavBlob = createWavFromPcm(oddPcmBytes, 44100, 1, 16);
+  assert.strictEqual(oddWavBlob.size, 44 + 100, "Odd byte count must trim 1 byte to 100 bytes");
+  const oddBuffer = await oddWavBlob.arrayBuffer();
+  const oddView = new DataView(oddBuffer);
+  assert.strictEqual(oddView.getUint32(40, true), 100, "data chunk size must be trimmed to even byte boundary");
 });
 
 

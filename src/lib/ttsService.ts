@@ -342,9 +342,75 @@ export function splitTextIntoSentenceChunks(text: string, maxChars: number = 450
 }
 
 /**
+ * Wraps raw 16-bit little-endian PCM audio bytes in a standard 44-byte RIFF/WAV header.
+ * Defaults to 44.1 kHz mono 16-bit PCM (HeyGen Voice standard).
+ * Trims any trailing odd byte to guarantee valid 16-bit sample boundaries.
+ */
+export function createWavFromPcm(
+  pcmBytes: Uint8Array,
+  sampleRate: number = 44100,
+  numChannels: number = 1,
+  bitsPerSample: number = 16
+): Blob {
+  // If chunk has an odd byte count, trim the last byte
+  const validPcmLength = pcmBytes.length % 2 === 0 ? pcmBytes.length : pcmBytes.length - 1;
+  const pcmData = validPcmLength === pcmBytes.length ? pcmBytes : pcmBytes.subarray(0, validPcmLength);
+
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const wavHeader = new ArrayBuffer(44);
+  const view = new DataView(wavHeader);
+
+  // RIFF Chunk Descriptor
+  // "RIFF"
+  view.setUint8(0, 0x52);
+  view.setUint8(1, 0x49);
+  view.setUint8(2, 0x46);
+  view.setUint8(3, 0x46);
+  // ChunkSize: 36 + SubChunk2Size
+  view.setUint32(4, 36 + validPcmLength, true);
+  // "WAVE"
+  view.setUint8(8, 0x57);
+  view.setUint8(9, 0x41);
+  view.setUint8(10, 0x56);
+  view.setUint8(11, 0x45);
+
+  // "fmt " sub-chunk
+  view.setUint8(12, 0x66);
+  view.setUint8(13, 0x6d);
+  view.setUint8(14, 0x74);
+  view.setUint8(15, 0x20);
+  // Subchunk1Size: 16 for PCM
+  view.setUint32(16, 16, true);
+  // AudioFormat: 1 for PCM (uncompressed)
+  view.setUint16(20, 1, true);
+  // NumChannels: 1 (mono)
+  view.setUint16(22, numChannels, true);
+  // SampleRate: 44100
+  view.setUint32(24, sampleRate, true);
+  // ByteRate
+  view.setUint32(28, byteRate, true);
+  // BlockAlign
+  view.setUint16(32, blockAlign, true);
+  // BitsPerSample: 16
+  view.setUint16(34, bitsPerSample, true);
+
+  // "data" sub-chunk
+  view.setUint8(36, 0x64);
+  view.setUint8(37, 0x61);
+  view.setUint8(38, 0x74);
+  view.setUint8(39, 0x61);
+  // Subchunk2Size: number of bytes in data
+  view.setUint32(40, validPcmLength, true);
+
+  return new Blob([wavHeader, pcmData], { type: 'audio/wav' });
+}
+
+/**
  * Synthesizes and plays audio via OpenRouter Text-to-Speech API.
  * POST https://openrouter.ai/api/v1/audio/speech
- * Body: { model: "heygen/heygen-voice-1-turbo:free", input, voice: "nadine", response_format: "mp3" }
+ * Body: { model: "heygen/heygen-voice-1-turbo:free", input, voice: "nadine", response_format: "pcm" }
+ * Wraps raw 44.1 kHz mono PCM in a standard WAV header and plays through Audio().
  */
 export async function playOpenRouterTts(options: {
   text: string;
@@ -387,7 +453,7 @@ export async function playOpenRouterTts(options: {
           model: OPENROUTER_TTS_MODEL,
           input: chunk,
           voice,
-          response_format: 'mp3',
+          response_format: 'pcm',
         }),
         signal: controller.signal,
       });
@@ -405,27 +471,31 @@ export async function playOpenRouterTts(options: {
       }
 
       const contentType = res.headers.get('content-type') || '';
-      // Audio responses must have audio mime-type or non-empty binary buffer
-      const audioBlob = await res.blob();
-      const bytes = audioBlob.size;
+      const arrayBuffer = await res.arrayBuffer();
+      const rawBytes = arrayBuffer.byteLength;
 
-      if (bytes === 0 || (contentType.includes('application/json') && !contentType.includes('audio'))) {
+      // Treat empty or JSON error responses as failure
+      if (rawBytes === 0 || (contentType.includes('application/json') && !contentType.includes('audio') && !contentType.includes('octet-stream'))) {
         addDebugLog(
           'TTS:OpenRouter',
-          `status: error, bytes: ${bytes}, latency: ${latencyMs}ms, error: "Received non-audio response (${contentType})"`
+          `status: error, bytes: ${rawBytes}, latency: ${latencyMs}ms, error: "Received non-audio response (${contentType})"`
         );
         return { ok: false, error: 'Non-audio response from OpenRouter TTS' };
       }
 
       addDebugLog(
         'TTS:OpenRouter',
-        `status: ok, bytes: ${bytes}, latency: ${latencyMs}ms, chunk: ${i + 1}/${chunks.length}`
+        `status: ok, bytes: ${rawBytes}, latency: ${latencyMs}ms, chunk: ${i + 1}/${chunks.length}`
       );
+
+      // Wrap raw 44.1 kHz 16-bit mono PCM into standard WAV Blob
+      const pcmUint8 = new Uint8Array(arrayBuffer);
+      const wavBlob = createWavFromPcm(pcmUint8, 44100, 1, 16);
 
       // Play audio blob
       if (!isSpeakingActive) break;
 
-      const audioUrl = URL.createObjectURL(audioBlob);
+      const audioUrl = URL.createObjectURL(wavBlob);
       await new Promise<void>((resolve, reject) => {
         const audio = new Audio(audioUrl);
         currentAudioElement = audio;
