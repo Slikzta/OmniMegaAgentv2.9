@@ -27,8 +27,10 @@ import {
   OPENROUTER_TTS_MODEL,
   ContentMode,
   CONTENT_MODES,
+  deriveLanguageCodeFromAccent,
 } from '../lib/persona';
 import { useContentMode } from '../lib/contentModeStore';
+import { addDebugLog } from '../lib/debugLogStore';
 import {
   fetchAvailableDeviceVoices,
   probeVoice,
@@ -178,6 +180,12 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
 
     setVoiceNotice(null);
     const activeVoice = mode === 'chat-voice' ? cCfg.voiceId : lCfg.voiceId;
+    const selectedGender = IDENTITIES[newIdentity]?.gender || (newIdentity === 'tyler' ? 'male' : 'female');
+    const resolvedMeta = GEMINI_LIVE_VOICES.find((v) => v.id === activeVoice);
+    addDebugLog(
+      'Selector:Tap',
+      `[Selector:Tap] Identity tapped -> ${newIdentity} (selectedGender=${selectedGender}, resolvedVoice=${activeVoice}, voiceGender=${resolvedMeta?.gender || 'unknown'})`
+    );
     onChanged?.(newIdentity, selectedPersonaId, activeVoice);
   };
 
@@ -188,9 +196,19 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     const lCfg = getLiveVoiceConfig(personaId, selectedIdentity);
     const cCfg = getChatVoiceConfig(personaId, selectedIdentity);
     setLiveVoiceId(lCfg.voiceId);
+    setLiveAccent(lCfg.accent || 'Default');
+    setLiveTone(lCfg.tone || 'Default');
     setChatVoiceId(cCfg.voiceId);
+    setChatAccent(cCfg.accent || 'Default');
+    setChatTone(cCfg.tone || 'Default');
 
     const activeVoice = mode === 'chat-voice' ? cCfg.voiceId : lCfg.voiceId;
+    const selectedGender = IDENTITIES[selectedIdentity]?.gender || (selectedIdentity === 'tyler' ? 'male' : 'female');
+    const resolvedMeta = GEMINI_LIVE_VOICES.find((v) => v.id === activeVoice);
+    addDebugLog(
+      'Selector:Tap',
+      `[Selector:Tap] Persona tapped -> ${personaId} (identity=${selectedIdentity}, selectedGender=${selectedGender}, resolvedVoice=${activeVoice}, voiceGender=${resolvedMeta?.gender || 'unknown'})`
+    );
     onChanged?.(selectedIdentity, personaId, activeVoice);
   };
 
@@ -206,6 +224,11 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     const nextVoiceId = voice.id as LiveVoiceName;
     setLiveVoiceId(nextVoiceId);
     const updated = setLiveVoiceConfig({ voiceId: nextVoiceId }, selectedPersonaId, selectedIdentity);
+    const selectedGender = IDENTITIES[selectedIdentity]?.gender || (selectedIdentity === 'tyler' ? 'male' : 'female');
+    addDebugLog(
+      'Selector:Tap',
+      `[Selector:Tap] Live voice tapped -> ${updated.voiceId} (selectedGender=${selectedGender}, filterGender=${genderFilter}, resolvedVoiceGender=${voice.gender || 'unknown'})`
+    );
     onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
     onLiveVoiceConfigChanged?.(updated);
   };
@@ -214,6 +237,13 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     setLiveAccent(accent);
     const updated = setLiveVoiceConfig({ accent }, selectedPersonaId, selectedIdentity);
     setLiveVoiceId(updated.voiceId);
+    const derivedLocale = deriveLanguageCodeFromAccent(accent);
+    const selectedGender = IDENTITIES[selectedIdentity]?.gender || (selectedIdentity === 'tyler' ? 'male' : 'female');
+    const resolvedMeta = GEMINI_LIVE_VOICES.find((v) => v.id === updated.voiceId);
+    addDebugLog(
+      'Selector:Tap',
+      `[Selector:Tap] Live accent tapped -> ${accent} (derivedLocale=${derivedLocale}, selectedGender=${selectedGender}, resolvedVoice=${updated.voiceId}, voiceGender=${resolvedMeta?.gender || 'unknown'})`
+    );
     onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
     onLiveVoiceConfigChanged?.(updated);
   };
@@ -222,6 +252,12 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     setLiveTone(tone);
     const updated = setLiveVoiceConfig({ tone }, selectedPersonaId, selectedIdentity);
     setLiveVoiceId(updated.voiceId);
+    const selectedGender = IDENTITIES[selectedIdentity]?.gender || (selectedIdentity === 'tyler' ? 'male' : 'female');
+    const resolvedMeta = GEMINI_LIVE_VOICES.find((v) => v.id === updated.voiceId);
+    addDebugLog(
+      'Selector:Tap',
+      `[Selector:Tap] Live tone tapped -> ${tone} (selectedGender=${selectedGender}, resolvedVoice=${updated.voiceId}, voiceGender=${resolvedMeta?.gender || 'unknown'})`
+    );
     onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
     onLiveVoiceConfigChanged?.(updated);
   };
@@ -231,6 +267,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     setChatProvider(provider);
     setSelectedVoiceProvider(provider);
     const updated = setChatVoiceConfig({ provider }, selectedPersonaId, selectedIdentity);
+    addDebugLog('Selector:Tap', `[Selector:Tap] Chat voice provider tapped -> ${provider}`);
     onChatVoiceConfigChanged?.(updated);
   };
 
@@ -271,6 +308,12 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     setChatAccent(accent);
     const updated = setChatVoiceConfig({ accent }, selectedPersonaId, selectedIdentity);
     setChatVoiceId(updated.voiceId);
+    const selectedGender = IDENTITIES[selectedIdentity]?.gender || (selectedIdentity === 'tyler' ? 'male' : 'female');
+    const resolvedMeta = GEMINI_LIVE_VOICES.find((v) => v.id === updated.voiceId);
+    addDebugLog(
+      'Selector:Tap',
+      `[Selector:Tap] Chat accent tapped -> ${accent} (selectedGender=${selectedGender}, resolvedVoice=${updated.voiceId}, voiceGender=${resolvedMeta?.gender || 'unknown'})`
+    );
     onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
     onChatVoiceConfigChanged?.(updated);
   };
@@ -279,6 +322,12 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     setChatTone(tone);
     const updated = setChatVoiceConfig({ tone }, selectedPersonaId, selectedIdentity);
     setChatVoiceId(updated.voiceId);
+    const selectedGender = IDENTITIES[selectedIdentity]?.gender || (selectedIdentity === 'tyler' ? 'male' : 'female');
+    const resolvedMeta = GEMINI_LIVE_VOICES.find((v) => v.id === updated.voiceId);
+    addDebugLog(
+      'Selector:Tap',
+      `[Selector:Tap] Chat tone tapped -> ${tone} (selectedGender=${selectedGender}, resolvedVoice=${updated.voiceId}, voiceGender=${resolvedMeta?.gender || 'unknown'})`
+    );
     onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
     onChatVoiceConfigChanged?.(updated);
   };
@@ -287,11 +336,16 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     async (voice: VoiceOption) => {
       setChatVoiceId(voice.id);
       const updated = setChatVoiceConfig({ voiceId: voice.id }, selectedPersonaId, selectedIdentity);
+      const selectedGender = IDENTITIES[selectedIdentity]?.gender || (selectedIdentity === 'tyler' ? 'male' : 'female');
+      addDebugLog(
+        'Selector:Tap',
+        `[Selector:Tap] Chat voice tapped -> ${voice.id} (selectedGender=${selectedGender}, filterGender=${genderFilter}, resolvedVoiceGender=${voice.gender || 'unknown'})`
+      );
       onChanged?.(selectedIdentity, selectedPersonaId, voice.id);
       onChatVoiceConfigChanged?.(updated);
       setVoiceNotice(null);
     },
-    [selectedPersonaId, selectedIdentity, onChanged, onChatVoiceConfigChanged]
+    [selectedPersonaId, selectedIdentity, genderFilter, onChanged, onChatVoiceConfigChanged]
   );
 
   const handleTestVoice = async (voice: VoiceOption) => {
@@ -534,10 +588,12 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                   <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                     Accent
                   </label>
-                  <span className="text-[10px] text-indigo-300 font-medium">{liveAccent}</span>
+                  <span className="text-[10px] text-indigo-300 font-medium">
+                    {liveAccent} ({deriveLanguageCodeFromAccent(liveAccent)})
+                  </span>
                 </div>
                 <p className="text-[10px] text-zinc-500">
-                  Sets regional pronunciation and selects a matching base voice unless you pick one below.
+                  Sets regional pronunciation, speechConfig locale ({deriveLanguageCodeFromAccent(liveAccent)}), and selects a matching base voice unless you pick one below.
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {VOICE_ACCENT_OPTIONS.map((acc) => (
@@ -545,7 +601,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                       key={acc}
                       type="button"
                       onClick={() => handleLiveAccentSelect(acc)}
-                      className={`px-2.5 py-1 rounded-full text-[11px] transition ${
+                      className={`px-2.5 py-1 rounded-full text-[11px] transition cursor-pointer touch-manipulation ${
                         liveAccent === acc
                           ? 'bg-indigo-600 text-white font-semibold shadow-sm'
                           : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
@@ -574,7 +630,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                       key={tone}
                       type="button"
                       onClick={() => handleLiveToneSelect(tone)}
-                      className={`px-2.5 py-1 rounded-full text-[11px] transition ${
+                      className={`px-2.5 py-1 rounded-full text-[11px] transition cursor-pointer touch-manipulation ${
                         liveTone === tone
                           ? 'bg-purple-600 text-white font-semibold shadow-sm'
                           : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
@@ -600,7 +656,13 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                       <button
                         key={g}
                         type="button"
-                        onClick={() => setGenderFilter(g)}
+                        onClick={() => {
+                          addDebugLog(
+                            'Selector:Tap',
+                            `[Selector:Tap] Live gender filter tapped -> ${g} (currentVoice=${liveVoiceId})`
+                          );
+                          setGenderFilter(g);
+                        }}
                         className={`px-2 py-0.5 rounded-full text-[10px] transition capitalize ${
                           genderFilter === g
                             ? 'bg-zinc-200 text-zinc-950 font-semibold'
@@ -777,54 +839,51 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                 </div>
               </div>
 
-              {/* Accent & Tone Chips for Chat Voice */}
+              {/* Accent & Tone Chips for Chat Voice (Always selectable for system prompt & TTS) */}
               <div className="space-y-2 pt-2 border-t border-zinc-800">
-                {chatProvider === 'openrouter' ? (
+                {chatProvider === 'openrouter' && (
                   <p className="text-[10px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 px-2.5 py-2 rounded-lg">
-                    OpenRouter Voice (HeyGen) does not support accent or tone customization; only voice and speed apply.
+                    Note: OpenRouter Voice (HeyGen) cloud audio uses the selected voice and speed; Accent &amp; Tone below still shape Sierra&apos;s chat style and native TTS fallback.
                   </p>
-                ) : (
-                  <>
-                    <p className="text-[10px] text-zinc-500">
-                      Select regional accent locale and vocal tone; automatically chooses a matching base voice if none was manually picked.
-                    </p>
-                    <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                      <span className="text-zinc-500 mr-1">Accent:</span>
-                      {VOICE_ACCENT_OPTIONS.map((acc) => (
-                        <button
-                          key={acc}
-                          type="button"
-                          onClick={() => handleChatAccentSelect(acc)}
-                          className={`px-2 py-0.5 rounded-full text-[10px] transition ${
-                            chatAccent === acc
-                              ? 'bg-indigo-600 text-white font-semibold'
-                              : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
-                          }`}
-                        >
-                          {acc}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                      <span className="text-zinc-500 mr-1">Tone:</span>
-                      {VOICE_TONE_OPTIONS.map((tone) => (
-                        <button
-                          key={tone}
-                          type="button"
-                          onClick={() => handleChatToneSelect(tone)}
-                          className={`px-2 py-0.5 rounded-full text-[10px] transition ${
-                            chatTone === tone
-                              ? 'bg-purple-600 text-white font-semibold'
-                              : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
-                          }`}
-                        >
-                          {tone}
-                        </button>
-                      ))}
-                    </div>
-                  </>
                 )}
+                <p className="text-[10px] text-zinc-500">
+                  Select regional accent locale ({deriveLanguageCodeFromAccent(chatAccent)}) and vocal tone; automatically chooses a matching base voice if none was manually picked.
+                </p>
+                <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  <span className="text-zinc-500 mr-1">Accent:</span>
+                  {VOICE_ACCENT_OPTIONS.map((acc) => (
+                    <button
+                      key={acc}
+                      type="button"
+                      onClick={() => handleChatAccentSelect(acc)}
+                      className={`px-2 py-0.5 rounded-full text-[10px] transition cursor-pointer touch-manipulation ${
+                        chatAccent === acc
+                          ? 'bg-indigo-600 text-white font-semibold'
+                          : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {acc}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  <span className="text-zinc-500 mr-1">Tone:</span>
+                  {VOICE_TONE_OPTIONS.map((tone) => (
+                    <button
+                      key={tone}
+                      type="button"
+                      onClick={() => handleChatToneSelect(tone)}
+                      className={`px-2 py-0.5 rounded-full text-[10px] transition cursor-pointer touch-manipulation ${
+                        chatTone === tone
+                          ? 'bg-purple-600 text-white font-semibold'
+                          : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {tone}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* Voice Catalog for Native / Fallback */}
@@ -844,7 +903,13 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                       <button
                         key={g}
                         type="button"
-                        onClick={() => setGenderFilter(g)}
+                        onClick={() => {
+                          addDebugLog(
+                            'Selector:Tap',
+                            `[Selector:Tap] Chat gender filter tapped -> ${g} (currentVoice=${chatVoiceId})`
+                          );
+                          setGenderFilter(g);
+                        }}
                         className={`px-2 py-0.5 rounded-full text-[10px] transition capitalize ${
                           genderFilter === g
                             ? 'bg-zinc-200 text-zinc-950 font-semibold'

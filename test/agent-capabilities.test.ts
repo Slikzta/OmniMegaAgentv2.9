@@ -2161,6 +2161,159 @@ test("Parts 0-4: Background Live Voice, Wake Word Engines, Default Android Assis
   setAssistantModeEnabled(false);
 });
 
+test("Accent/Language Resolution, Voice Style Directive Placement, Non-Latin Transcript & Memory Filter, and Session Logging", async () => {
+  const {
+    deriveLanguageCodeFromAccent,
+    containsNonLatinScript,
+    isMostlyLatinScript,
+    buildSierraSystemInstruction,
+    resolveAndBuildLiveSetupPayload,
+    setLiveVoiceConfig,
+    saveConversationSummary,
+    getConversationSummaries,
+    summarizeAndSaveConversation,
+    clearConversationSummaries,
+    STORAGE_KEY_CONVERSATION_SUMMARIES,
+  } = await import("../src/lib/persona");
+  const { getDebugLogs, clearDebugLogs } = await import("../src/lib/debugLogStore");
+
+  // 1. Accent -> languageCode derivation
+  assert.strictEqual(deriveLanguageCodeFromAccent("Australian"), "en-AU");
+  assert.strictEqual(deriveLanguageCodeFromAccent("British"), "en-GB");
+  assert.strictEqual(deriveLanguageCodeFromAccent("Indian"), "en-IN");
+  assert.strictEqual(deriveLanguageCodeFromAccent("American"), "en-US");
+  assert.strictEqual(deriveLanguageCodeFromAccent("Default"), "en-US");
+  assert.strictEqual(deriveLanguageCodeFromAccent("Southern US"), "en-US");
+  assert.strictEqual(deriveLanguageCodeFromAccent("Irish"), "en-US");
+  assert.strictEqual(deriveLanguageCodeFromAccent("Australian", "es-ES"), "es-ES");
+
+  // 2. Voice Style Directive moved right after identity paragraph & strengthened; Language Lock matches accent & locale
+  setLiveVoiceConfig(
+    { voiceId: "Aoede", accent: "Australian", tone: "Playful" },
+    "classy",
+    "sierra"
+  );
+  const sysPrompt = buildSierraSystemInstruction("classy", "sfw", undefined, "en-US", "sierra");
+
+  // Voice Style Directive must appear right after Sierra's opening identity paragraph (within first 300 chars)
+  const first300 = sysPrompt.slice(0, 300);
+  assert.ok(
+    first300.includes("Voice Style Directive:"),
+    `Voice Style Directive must start within the first 300 chars of systemInstruction, got: ${first300}`
+  );
+  assert.ok(
+    sysPrompt.includes("Your Australian accent applies to every sentence"),
+    "Voice Style Directive must enforce that the accent applies to every sentence"
+  );
+  assert.ok(
+    sysPrompt.includes("Never announce, describe, or claim an accent—just speak that way naturally."),
+    "Voice Style Directive must forbid announcing, describing, or claiming an accent"
+  );
+  assert.ok(
+    sysPrompt.includes("You MUST respond exclusively in English with a Australian accent (en-AU)."),
+    "Language Lock must use derived locale en-AU and say 'English with a Australian accent'"
+  );
+  assert.ok(
+    !sysPrompt.includes("English (US) (en-US)"),
+    "Language Lock must not contradict the Australian accent with hardcoded en-US"
+  );
+
+  // 3. Setup payload uses derived languageCode and logs speechConfig, first 300 chars of systemInstruction, and gender trace
+  clearDebugLogs();
+  const payloadRes = resolveAndBuildLiveSetupPayload({
+    model: "gemini-3.8-live",
+    identity: "sierra",
+    personaId: "classy",
+    contentMode: "sfw",
+    languageCode: "en-US",
+  });
+  assert.strictEqual(payloadRes.sentVoiceName, "Aoede");
+  assert.strictEqual(payloadRes.resolvedLanguageCode, "en-AU");
+  assert.strictEqual(
+    payloadRes.setupMessage.setup.generationConfig.speechConfig.languageCode,
+    "en-AU"
+  );
+  assert.strictEqual(payloadRes.selectedGender, "female");
+  assert.strictEqual(payloadRes.resolvedVoiceGender, "female");
+
+  const logs = getDebugLogs();
+  assert.ok(
+    logs.some(
+      (l) =>
+        l.stage === "LiveVoice:SpeechConfig" &&
+        l.detail.includes('"voiceName":"Aoede"') &&
+        l.detail.includes('"languageCode":"en-AU"') &&
+        l.detail.includes("systemInstruction[0..300]=")
+    ),
+    "Session start must log final speechConfig (voiceName, languageCode) and first 300 chars of systemInstruction"
+  );
+  assert.ok(
+    logs.some(
+      (l) =>
+        l.stage === "LiveVoice:GenderTrace" &&
+        l.detail.includes('selectedGender="female"') &&
+        l.detail.includes('resolvedVoice="Aoede"')
+    ),
+    "Session start must log selected gender and resolved voice"
+  );
+
+  // 4. Client-side non-Latin script filter for user transcripts
+  assert.strictEqual(isMostlyLatinScript("Hey Sierra, how are you doing today?"), true);
+  assert.strictEqual(isMostlyLatinScript("नमस्ते सिएरा आप कैसी हैं"), false);
+  assert.strictEqual(isMostlyLatinScript("مرحبا سييرا"), false);
+  assert.strictEqual(containsNonLatinScript("User: नमस्ते | Reply: Hi there"), true);
+  assert.strictEqual(containsNonLatinScript("User: Hello Sierra | Reply: Hey there!"), false);
+
+  // 5. Memory summaries filter out non-Latin script on save and on load
+  clearConversationSummaries();
+  if (typeof localStorage !== "undefined") {
+    // Seed localStorage directly with one contaminated Hindi summary and one clean English summary
+    localStorage.setItem(
+      STORAGE_KEY_CONVERSATION_SUMMARIES,
+      JSON.stringify([
+        {
+          id: "contaminated-hindi-1",
+          source: "live",
+          summary: "User: क्या हाल है सिएरा | Reply: Hey!",
+          updatedAt: Date.now() - 10000,
+        },
+        {
+          id: "clean-english-1",
+          source: "live",
+          summary: "User: Tell me about Melbourne | Reply: Melbourne has amazing coffee and laneways.",
+          updatedAt: Date.now() - 5000,
+        },
+      ])
+    );
+  }
+
+  const loadedSummaries = getConversationSummaries();
+  assert.strictEqual(loadedSummaries.length, 1, "getConversationSummaries must ignore existing summaries containing non-Latin script");
+  assert.strictEqual(loadedSummaries[0].id, "clean-english-1");
+
+  // Attempting to save a summary with non-Latin script must be rejected
+  saveConversationSummary({
+    id: "contaminated-hindi-2",
+    source: "live",
+    summary: "User: नमस्ते | Reply: Hi",
+  });
+  assert.strictEqual(getConversationSummaries().length, 1);
+
+  // summarizeAndSaveConversation ignores non-Latin turns
+  const rejectedSummary = summarizeAndSaveConversation(
+    "contaminated-turn-session",
+    [
+      { role: "user", content: "नमस्ते सिएरा" },
+      { role: "model", content: "Hey there, how can I help?" },
+    ],
+    undefined,
+    "live"
+  );
+  assert.strictEqual(rejectedSummary, null);
+  clearConversationSummaries();
+});
+
+
 
 
 

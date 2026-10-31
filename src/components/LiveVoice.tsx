@@ -46,7 +46,9 @@ import {
   summarizeAndSaveConversation,
   isBackgroundLiveEnabled,
   isWakeWordEnabled,
-  shouldSavePeriodicSummary
+  shouldSavePeriodicSummary,
+  deriveLanguageCodeFromAccent,
+  isMostlyLatinScript
 } from '../lib/persona';
 import {
   SierraBackgroundVoice,
@@ -1627,7 +1629,8 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     const liveCfg = getLiveVoiceConfig(activePersona, identity);
     const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
     const lang = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
-    return `${targetModel}:${activeMode}:${identity}:${activePersona}:${liveCfg.voiceId}:${liveCfg.accent}:${liveCfg.tone}:${lang}:${customDirectives}:${endpoint}`;
+    const derivedLocale = deriveLanguageCodeFromAccent(liveCfg.accent, lang);
+    return `${targetModel}:${activeMode}:${identity}:${activePersona}:${liveCfg.voiceId}:${liveCfg.accent}:${liveCfg.tone}:${derivedLocale}:${customDirectives}:${endpoint}`;
   };
 
   const ensureLiveWebSocket = async (model: string): Promise<any> => {
@@ -1706,8 +1709,12 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
           // Resolve Live voice strictly from saved Live voice config for current identity + persona
           const {
+            setupMessage: resolvedSetup,
             savedConfigVoice,
             sentVoiceName: activeVoice,
+            resolvedLanguageCode,
+            selectedGender,
+            resolvedVoiceGender,
             liveConfig: liveCfg,
           } = resolveAndBuildLiveSetupPayload({
             model: formattedModel,
@@ -1718,40 +1725,22 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
             customDirectives,
           });
           setSelectedVoice(activeVoice);
-
-          const identityName = identity === 'tyler' ? 'Tyler' : 'Sierra';
+          setSelectedLanguage(resolvedLanguageCode);
 
           logSessionStartSummary('Live', identity, activePersonaId, activeMode, activeVoice);
           addDebugLog(
             'LiveWS:VoiceConfig',
-            `[LiveVoiceConfig] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${activeVoice}" | identity=${identity}, persona=${activePersonaId}, accent="${liveCfg.accent || 'default'}", tone="${liveCfg.tone || 'natural'}"`
+            `[LiveVoiceConfig] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${activeVoice}" | selectedGender="${selectedGender}" | resolvedVoiceGender="${resolvedVoiceGender}" | identity=${identity}, persona=${activePersonaId}, accent="${liveCfg.accent || 'default'}", tone="${liveCfg.tone || 'natural'}", languageCode="${resolvedLanguageCode}"`
           );
 
-          const voiceStyleDirective = buildVoiceStyleDirective(liveCfg.accent, liveCfg.tone, activeLanguage);
+          const voiceStyleDirective = buildVoiceStyleDirective(liveCfg.accent, liveCfg.tone, resolvedLanguageCode);
           addDebugLog('VoiceStyle', `[VoiceStyle] ${voiceStyleDirective.replace(/\n+/g, ' ')}`);
           console.log(`[VoiceStyle] ${voiceStyleDirective.replace(/\n+/g, ' ')}`);
 
-          const baseInstruction = buildSierraSystemInstruction(
-            activePersonaId,
-            activeMode,
-            customDirectives,
-            activeLanguage,
-            identity,
-            liveCfg.accent,
-            liveCfg.tone
-          );
-          const voiceSystemInstruction = `${baseInstruction}
-
----
-Continuous Voice Guidelines:
-You are ${identityName} in Continuous Voice Chat. Talk like a real person: usually short and conversational, longer only when the question needs it. React first then answer. Vary your reactions naturally and never reuse the same one twice in a row. No scripted openers or stock phrases, no repeating the question back, and match the user's energy. Do not use markdown, bullet points, asterisks, or formatting because your response is being spoken aloud.
-
-Visual Stream Capabilities:
-You can receive live JPEG video frames (~1 fps) from the user's camera or screen. When the visual feed is active or when you receive visual notifications, actively observe the visuals, react to or describe what is shown, and answer questions about the video frames.`;
-
+          const systemInstructionText = resolvedSetup.setup.systemInstruction.parts[0]?.text || '';
           const setupMessage = {
             setup: {
-              model: formattedModel,
+              ...resolvedSetup.setup,
               generationConfig: {
                 responseModalities: ["AUDIO"],
                 speechConfig: {
@@ -1760,27 +1749,20 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
                       voiceName: activeVoice,
                     },
                   },
-                  languageCode: activeLanguage,
+                  languageCode: resolvedLanguageCode,
                 },
               },
               inputAudioTranscription: {},
               outputAudioTranscription: {},
-              realtimeInputConfig: {
-                automaticActivityDetection: {
-                  disabled: false,
-                  startOfSpeechSensitivity: "START_SENSITIVITY_LOW",
-                  endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-                  prefixPaddingMs: 500,
-                  silenceDurationMs: 800,
-                },
-              },
-              systemInstruction: {
-                parts: [{
-                  text: voiceSystemInstruction
-                }],
-              },
             },
           };
+          addDebugLog(
+            'LiveWS:SpeechConfig',
+            `[LiveWS:SpeechConfig] speechConfig=${JSON.stringify({
+              voiceName: activeVoice,
+              languageCode: resolvedLanguageCode,
+            })} | systemInstruction[0..300]=${JSON.stringify(systemInstructionText.slice(0, 300))}`
+          );
           addDebugLog('Diag', `[Diag] LiveWS setup payload: ${JSON.stringify(setupMessage)}`);
           try {
             ws.send(JSON.stringify(setupMessage));
@@ -1832,9 +1814,15 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
 
             const parsed = JSON.parse(dataStr);
 
-            // [Diag] Quiet empty server messages ({}) - count and log summary every 50
+            // [Diag] Quiet empty server messages ({} or { serverContent: {} }) - count and log summary every 50
             const topKeys = Object.keys(parsed);
-            if (topKeys.length === 0) {
+            const isEmptyServerContentOnly =
+              topKeys.length === 1 &&
+              topKeys[0] === 'serverContent' &&
+              parsed.serverContent &&
+              typeof parsed.serverContent === 'object' &&
+              Object.keys(parsed.serverContent).length === 0;
+            if (topKeys.length === 0 || isEmptyServerContentOnly) {
               emptyServerMsgCountRef.current += 1;
               if (emptyServerMsgCountRef.current % 50 === 0) {
                 addDebugLog('Diag', `[Diag] Empty server messages ({}) count: ${emptyServerMsgCountRef.current}`);
@@ -1986,31 +1974,39 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
                 (parsed.serverContent.userTurn?.parts ? parsed.serverContent.userTurn.parts.map((p: any) => p.text || '').join('') : '');
 
               if (userTranscriptText) {
-                // Real latency: mic-end to first transcript
-                if (!firstTranscriptLoggedRef.current && userSpeechEndTimeRef.current > 0) {
-                  const elapsedLatency = Date.now() - userSpeechEndTimeRef.current;
-                  addDebugLog('Diag', `[Diag] Real latency mic-end to first transcript: ${elapsedLatency}ms`);
-                  firstTranscriptLoggedRef.current = true;
-                }
-                // Transition state to "thinking"
-                setIsThinking(true);
-                isThinkingRef.current = true;
-                setUserSpeechDetected(false);
+                // Client-side filter: drop user transcript chunks that are mostly non-Latin script
+                if (!isMostlyLatinScript(userTranscriptText)) {
+                  addDebugLog(
+                    'LiveWS:UserTranscriptionDropped',
+                    `Dropped mostly non-Latin user transcript chunk: "${userTranscriptText}"`
+                  );
+                } else {
+                  // Real latency: mic-end to first transcript
+                  if (!firstTranscriptLoggedRef.current && userSpeechEndTimeRef.current > 0) {
+                    const elapsedLatency = Date.now() - userSpeechEndTimeRef.current;
+                    addDebugLog('Diag', `[Diag] Real latency mic-end to first transcript: ${elapsedLatency}ms`);
+                    firstTranscriptLoggedRef.current = true;
+                  }
+                  // Transition state to "thinking"
+                  setIsThinking(true);
+                  isThinkingRef.current = true;
+                  setUserSpeechDetected(false);
 
-                // Merge & deduplicate per user turn across short pauses
-                userTranscriptBufferRef.current = mergeAndDeduplicateTranscript(
-                  userTranscriptBufferRef.current,
-                  userTranscriptText
-                );
-                liveWsUserTextAccumulatedRef.current = userTranscriptBufferRef.current;
-                addDebugLog('LiveWS:UserTranscription', `User transcribed chunk: "${userTranscriptText}" (merged: "${userTranscriptBufferRef.current}")`);
+                  // Merge & deduplicate per user turn across short pauses
+                  userTranscriptBufferRef.current = mergeAndDeduplicateTranscript(
+                    userTranscriptBufferRef.current,
+                    userTranscriptText
+                  );
+                  liveWsUserTextAccumulatedRef.current = userTranscriptBufferRef.current;
+                  addDebugLog('LiveWS:UserTranscription', `User transcribed chunk: "${userTranscriptText}" (merged: "${userTranscriptBufferRef.current}")`);
 
-                // Reset 1.5s pause merge timer while user chunks are still arriving before model turn
-                if (userPauseMergeTimerRef.current) {
-                  clearTimeout(userPauseMergeTimerRef.current);
-                  userPauseMergeTimerRef.current = setTimeout(() => {
-                    finalizePendingUserBubble('pause_timeout');
-                  }, 1500);
+                  // Reset 1.5s pause merge timer while user chunks are still arriving before model turn
+                  if (userPauseMergeTimerRef.current) {
+                    clearTimeout(userPauseMergeTimerRef.current);
+                    userPauseMergeTimerRef.current = setTimeout(() => {
+                      finalizePendingUserBubble('pause_timeout');
+                    }, 1500);
+                  }
                 }
               }
 
@@ -4409,6 +4405,8 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
           setSelectedVoice(updatedLiveCfg.voiceId);
           setLiveAccent(updatedLiveCfg.accent);
           setLiveTone(updatedLiveCfg.tone);
+          const nextLocale = deriveLanguageCodeFromAccent(updatedLiveCfg.accent, selectedLanguage);
+          setSelectedLanguage(nextLocale);
           toast.success(`Switched to ${IDENTITIES[newId].name} (${UNIFIED_PERSONAS[newPId]?.name})`);
           restartLiveSessionIfActive();
         }}
@@ -4428,10 +4426,12 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
           }
           setLiveAccent(updatedLiveCfg.accent);
           setLiveTone(updatedLiveCfg.tone);
+          const nextLocale = deriveLanguageCodeFromAccent(updatedLiveCfg.accent, selectedLanguage);
+          setSelectedLanguage(nextLocale);
           if (isActiveRef.current) {
-            toast.info(`Restarting Live session with ${updatedLiveCfg.voiceId} (${updatedLiveCfg.accent || 'Default accent'} • ${updatedLiveCfg.tone || 'Natural tone'})`);
+            toast.info(`Restarting Live session with ${updatedLiveCfg.voiceId} (${updatedLiveCfg.accent || 'Default accent'} • ${nextLocale} • ${updatedLiveCfg.tone || 'Natural tone'})`);
           } else {
-            toast.success(`Live voice updated: ${updatedLiveCfg.voiceId} (${updatedLiveCfg.accent || 'Default accent'} • ${updatedLiveCfg.tone || 'Natural tone'})`);
+            toast.success(`Live voice updated: ${updatedLiveCfg.voiceId} (${updatedLiveCfg.accent || 'Default accent'} • ${nextLocale} • ${updatedLiveCfg.tone || 'Natural tone'}) — applies when session starts`);
           }
           restartLiveSessionIfActive();
         }}

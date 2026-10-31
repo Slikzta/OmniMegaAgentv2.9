@@ -80,6 +80,7 @@ import {
 } from '../lib/persona';
 import { speakTextChatReply, stopSpeaking, subscribeSpeakingStatus } from '../lib/ttsService';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
+import { addDebugLog } from '../lib/debugLogStore';
 import {
   getStoredChatSessions,
   saveStoredChatSessions,
@@ -472,12 +473,21 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   const [chatVoiceId, setChatVoiceId] = useState<string>(() => {
     return getChatVoiceConfig().voiceId;
   });
+  const [chatAccent, setChatAccent] = useState<string>(() => {
+    return getChatVoiceConfig().accent || 'Default';
+  });
+  const [chatTone, setChatTone] = useState<string>(() => {
+    return getChatVoiceConfig().tone || 'Default';
+  });
   const [isPersonaModalOpen, setIsPersonaModalOpen] = useState(false);
   const [isChatVoiceModalOpen, setIsChatVoiceModalOpen] = useState(false);
 
   useEffect(() => {
     migrateVoiceConfigs();
-    setChatVoiceId(getChatVoiceConfig().voiceId);
+    const cfg = getChatVoiceConfig();
+    setChatVoiceId(cfg.voiceId);
+    setChatAccent(cfg.accent || 'Default');
+    setChatTone(cfg.tone || 'Default');
   }, []);
 
   const handlePersonaChange = (id: string) => {
@@ -550,6 +560,8 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   useEffect(() => {
     const cfg = getChatVoiceConfig(selectedPersonaId as any, companionIdentity);
     setChatVoiceId(cfg.voiceId);
+    setChatAccent(cfg.accent || 'Default');
+    setChatTone(cfg.tone || 'Default');
     logSessionStartSummary('Chat', companionIdentity, selectedPersonaId, contentMode, cfg.voiceId);
   }, [sessionId, companionIdentity, selectedPersonaId, contentMode]);
 
@@ -1556,11 +1568,11 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
             </div>
           </div>
 
-          {/* Row 2: Model Picker + Horizontally Scrollable Action Chips (No overlap at 360px) */}
-          <div className="flex items-center gap-2 overflow-x-auto flex-nowrap pb-1 pt-0.5 no-scrollbar w-full text-xs">
+          {/* Row 2: Model Picker + Wrapped Action Chips (All reachable and tappable at 360px) */}
+          <div className="flex flex-wrap items-center gap-1.5 pb-1 pt-0.5 w-full text-xs relative z-30 pointer-events-auto">
             {/* Model Picker */}
             <Select value={selectedModelId} onValueChange={handleModelChange}>
-              <SelectTrigger className="h-7 bg-zinc-900 border-zinc-700/80 text-[10px] font-bold text-zinc-200 tracking-wider w-fit max-w-[200px] px-2.5 rounded-lg shrink-0 shadow-sm hover:border-zinc-500 transition-colors">
+              <SelectTrigger className="h-7 bg-zinc-900 border-zinc-700/80 text-[10px] font-bold text-zinc-200 tracking-wider w-fit max-w-[165px] px-2 rounded-lg shrink-0 shadow-sm hover:border-zinc-500 transition-colors">
                 <div className="flex items-center gap-1.5 truncate">
                   <span className={cn(
                     "w-1.5 h-1.5 rounded-full shrink-0",
@@ -1593,9 +1605,12 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
             <div className="flex items-center p-0.5 rounded-lg bg-zinc-900 border border-zinc-800 shrink-0">
               <button
                 type="button"
-                onClick={() => handleContentModeChange('sfw')}
+                onClick={() => {
+                  addDebugLog('ChatSelector:Tap', '[ChatSelector:Tap] Content mode button tapped -> sfw');
+                  handleContentModeChange('sfw');
+                }}
                 className={cn(
-                  "px-2 py-0.5 text-[10px] font-semibold rounded transition-all flex items-center gap-1",
+                  "px-2 py-0.5 text-[10px] font-semibold rounded transition-all flex items-center gap-1 cursor-pointer touch-manipulation",
                   contentMode === 'sfw'
                     ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
                     : "text-zinc-400 hover:text-zinc-200"
@@ -1607,9 +1622,12 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
               </button>
               <button
                 type="button"
-                onClick={() => handleContentModeChange('mature')}
+                onClick={() => {
+                  addDebugLog('ChatSelector:Tap', '[ChatSelector:Tap] Content mode button tapped -> mature');
+                  handleContentModeChange('mature');
+                }}
                 className={cn(
-                  "px-2 py-0.5 text-[10px] font-semibold rounded transition-all flex items-center gap-1",
+                  "px-2 py-0.5 text-[10px] font-semibold rounded transition-all flex items-center gap-1 cursor-pointer touch-manipulation",
                   contentMode === 'mature'
                     ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
                     : "text-zinc-400 hover:text-zinc-200"
@@ -1624,31 +1642,54 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
             {/* Persona Chip */}
             <button
               type="button"
-              onClick={() => setIsPersonaModalOpen(true)}
-              className="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-[11px] text-zinc-200 flex items-center gap-1 shrink-0"
+              data-testid="chat-control-persona"
+              onClick={(e) => {
+                e.stopPropagation();
+                setIsTopMenuOpen(false);
+                const msg = `[ChatSelector:Tap] Persona selector tapped (identity=${companionIdentity}, persona=${selectedPersonaId})`;
+                addDebugLog('ChatSelector:Tap', msg);
+                console.log(msg);
+                setIsPersonaModalOpen(true);
+              }}
+              className="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 active:scale-95 text-[11px] text-zinc-200 flex items-center gap-1 shrink-0 cursor-pointer pointer-events-auto touch-manipulation relative z-30"
               title="Manage Companion Identity & Persona"
             >
               <span>{IDENTITIES[companionIdentity]?.avatar || '👩'}</span>
               <span className="font-semibold text-indigo-300">{IDENTITIES[companionIdentity]?.name || 'Sierra'}</span>
-              <span className="text-zinc-500 text-[10px]">({UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || selectedPersonaId})</span>
+              <span className="text-zinc-400 text-[10px]">({UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || selectedPersonaId})</span>
             </button>
 
-            {/* Chat Voice Chip */}
+            {/* Chat Voice / Accent / Tone Chip */}
             <button
               type="button"
-              onClick={() => setIsChatVoiceModalOpen(true)}
-              className="h-7 px-2 rounded-lg bg-zinc-900 border border-indigo-500/30 hover:border-indigo-500/60 text-[11px] text-indigo-300 flex items-center gap-1 shrink-0"
+              data-testid="chat-control-voice"
+              onClick={(e) => {
+                e.stopPropagation();
+                setIsTopMenuOpen(false);
+                const msg = `[ChatSelector:Tap] Voice/Accent/Tone selector tapped (voice=${chatVoiceId}, accent=${chatAccent}, tone=${chatTone})`;
+                addDebugLog('ChatSelector:Tap', msg);
+                console.log(msg);
+                setIsChatVoiceModalOpen(true);
+              }}
+              className="h-7 px-2 rounded-lg bg-zinc-900 border border-indigo-500/30 hover:border-indigo-500/60 active:scale-95 text-[11px] text-indigo-300 flex items-center gap-1 shrink-0 cursor-pointer pointer-events-auto touch-manipulation relative z-30"
               title="Configure Text Chat Voice, Accent & Tone"
             >
               <Volume2 className="w-3 h-3 text-indigo-400" />
-              <span>Voice: {OPEN_VOICE_POOL.find(v => v.id === chatVoiceId)?.name || chatVoiceId}</span>
+              <span>
+                Voice: {OPEN_VOICE_POOL.find(v => v.id === chatVoiceId)?.name || chatVoiceId}
+                {chatAccent && chatAccent !== 'Default' ? ` • ${chatAccent}` : ''}
+                {chatTone && chatTone !== 'Default' ? ` • ${chatTone}` : ''}
+              </span>
             </button>
 
             {/* TTS Chip */}
             <button
               type="button"
-              onClick={() => {
+              data-testid="chat-control-tts"
+              onClick={(e) => {
+                e.stopPropagation();
                 const next = !isChatSpeechActive;
+                addDebugLog('ChatSelector:Tap', `[ChatSelector:Tap] TTS toggle tapped -> ${next ? 'ON' : 'MUTED'}`);
                 setIsChatSpeechActive(next);
                 setChatSpeechEnabled(next);
                 if (!next) {
@@ -2699,6 +2740,8 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
           setSelectedPersonaId(newPId);
           const updatedChatCfg = getChatVoiceConfig(newPId, newId);
           setChatVoiceId(updatedChatCfg.voiceId);
+          setChatAccent(updatedChatCfg.accent || 'Default');
+          setChatTone(updatedChatCfg.tone || 'Default');
         }}
       />
 
@@ -2708,9 +2751,19 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
         onClose={() => setIsChatVoiceModalOpen(false)}
         mode="chat-voice"
         onChanged={(newId, newPId, newVId) => {
+          setCompanionIdentity(newId);
+          setSelectedPersonaId(newPId);
           const updatedChatCfg = getChatVoiceConfig(newPId, newId);
           setChatVoiceId(newVId || updatedChatCfg.voiceId);
+          setChatAccent(updatedChatCfg.accent || 'Default');
+          setChatTone(updatedChatCfg.tone || 'Default');
           setIsChatSpeechActive(isChatSpeechEnabled());
+        }}
+        onChatVoiceConfigChanged={(updatedCfg) => {
+          setChatVoiceId(updatedCfg.voiceId);
+          setChatAccent(updatedCfg.accent || 'Default');
+          setChatTone(updatedCfg.tone || 'Default');
+          setIsChatSpeechActive(updatedCfg.enabled);
         }}
       />
     </>

@@ -947,6 +947,45 @@ export function getActiveVoiceForCurrentPersona(): string {
  * for the current identity and persona, logging the saved config value and the
  * voiceName actually sent side by side at session start.
  */
+/**
+ * Derives the BCP-47 speechConfig.languageCode from the saved accent.
+ * Australian -> en-AU, British -> en-GB, Indian -> en-IN, American/default/other -> en-US.
+ * Preserves explicit non-English language selections (e.g. es-ES, fr-FR) if passed.
+ */
+export function deriveLanguageCodeFromAccent(accent?: string, fallbackLanguage?: string): string {
+  if (fallbackLanguage && fallbackLanguage.trim() && !fallbackLanguage.trim().toLowerCase().startsWith('en')) {
+    return fallbackLanguage.trim();
+  }
+  const norm = (accent || '').trim().toLowerCase();
+  if (norm === 'australian' || norm.includes('australian') || norm === 'en-au') return 'en-AU';
+  if (norm === 'british' || norm.includes('british') || norm === 'en-gb') return 'en-GB';
+  if (norm === 'indian' || norm.includes('indian') || norm === 'en-in') return 'en-IN';
+  return 'en-US';
+}
+
+/**
+ * Returns true if the text contains any non-Latin alphabetic script characters
+ * (e.g., Devanagari/Hindi, Arabic, Cyrillic, CJK, etc.).
+ */
+export function containsNonLatinScript(text: string): boolean {
+  if (!text) return false;
+  const letters = text.match(/\p{L}/gu);
+  if (!letters || letters.length === 0) return false;
+  return letters.some((ch) => !/\p{Script=Latin}/u.test(ch));
+}
+
+/**
+ * Returns true if the text is mostly Latin script (at least 75% of alphabetic characters are Latin).
+ * Used to filter out mis-transcribed non-Latin user audio chunks when English/Latin is expected.
+ */
+export function isMostlyLatinScript(text: string): boolean {
+  if (!text) return true;
+  const letters = text.match(/\p{L}/gu);
+  if (!letters || letters.length === 0) return true;
+  const latinCount = letters.filter((ch) => /\p{Script=Latin}/u.test(ch)).length;
+  return latinCount / letters.length >= 0.75;
+}
+
 export function resolveAndBuildLiveSetupPayload(options?: {
   model?: string;
   identity?: CompanionIdentity;
@@ -980,6 +1019,9 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   };
   savedConfigVoice: string;
   sentVoiceName: LiveVoiceName;
+  resolvedLanguageCode: string;
+  selectedGender: 'female' | 'male';
+  resolvedVoiceGender: 'female' | 'male';
   liveConfig: LiveVoiceConfig;
 } {
   const identity = options?.identity || getActiveIdentity();
@@ -990,7 +1032,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
       ? 'mature'
       : 'sfw';
   const activeMode = options?.contentMode || storedContentMode;
-  const activeLanguage =
+  const rawLanguage =
     options?.languageCode ||
     (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) ||
     'en-US';
@@ -1020,11 +1062,21 @@ export function resolveAndBuildLiveSetupPayload(options?: {
     ? liveCfg.voiceId
     : getDefaultLiveVoiceForPersona(safePersona, identity);
 
+  const resolvedLanguageCode = deriveLanguageCodeFromAccent(liveCfg.accent, rawLanguage);
+  const selectedGender: 'female' | 'male' = IDENTITIES[identity]?.gender || (identity === 'tyler' ? 'male' : 'female');
+  const voiceMeta = GEMINI_LIVE_VOICES.find((v) => v.id === sentVoiceName);
+  const resolvedVoiceGender: 'female' | 'male' = voiceMeta?.gender || selectedGender;
+
   // Log saved config value and voiceName actually sent, side by side, at session start
-  const sideBySideLog = `[LiveVoice:SessionStart] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${sentVoiceName}" (key=${liveKey}, identity=${identity}, persona=${safePersona}, accent="${liveCfg.accent || 'Default'}", tone="${liveCfg.tone || 'Default'}")`;
+  const sideBySideLog = `[LiveVoice:SessionStart] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${sentVoiceName}" (key=${liveKey}, identity=${identity}, persona=${safePersona}, accent="${liveCfg.accent || 'Default'}", tone="${liveCfg.tone || 'Default'}", languageCode="${resolvedLanguageCode}")`;
   addDebugLog('LiveVoice:SessionStart', sideBySideLog);
   addDebugLog('LiveWS:VoiceConfig', sideBySideLog);
   console.log(sideBySideLog);
+
+  // Log selected gender and resolved voice so wrong-gender picks are traceable
+  const genderLog = `[LiveVoice:GenderTrace] selectedGender="${selectedGender}" (identity=${identity}) | resolvedVoice="${sentVoiceName}" (voiceGender="${resolvedVoiceGender}", match=${selectedGender === resolvedVoiceGender})`;
+  addDebugLog('LiveVoice:GenderTrace', genderLog);
+  console.log(genderLog);
 
   const identityName = identity === 'tyler' ? 'Tyler' : 'Sierra';
   const baseInstruction =
@@ -1033,7 +1085,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
       safePersona,
       activeMode,
       customDirectives,
-      activeLanguage,
+      resolvedLanguageCode,
       identity,
       liveCfg.accent,
       liveCfg.tone
@@ -1047,6 +1099,14 @@ You are ${identityName} in Continuous Voice Chat. Talk like a real person: usual
 Visual Stream Capabilities:
 You can receive live JPEG video frames (~1 fps) from the user's camera or screen. When the visual feed is active or when you receive visual notifications, actively observe the visuals, react to or describe what is shown, and answer questions about the video frames.`;
 
+  // Log final speechConfig (voiceName, languageCode) and first 300 chars of systemInstruction at session start
+  const speechConfigSummary = `[LiveVoice:SpeechConfig] speechConfig=${JSON.stringify({
+    voiceName: sentVoiceName,
+    languageCode: resolvedLanguageCode,
+  })} | systemInstruction[0..300]=${JSON.stringify(voiceSystemInstruction.slice(0, 300))}`;
+  addDebugLog('LiveVoice:SpeechConfig', speechConfigSummary);
+  console.log(speechConfigSummary);
+
   const setupMessage = {
     setup: {
       model: formattedModel,
@@ -1058,7 +1118,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
               voiceName: sentVoiceName,
             },
           },
-          languageCode: activeLanguage,
+          languageCode: resolvedLanguageCode,
         },
       },
       inputAudioTranscription: {},
@@ -1086,6 +1146,9 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
     setupMessage,
     savedConfigVoice,
     sentVoiceName,
+    resolvedLanguageCode,
+    selectedGender,
+    resolvedVoiceGender,
     liveConfig: liveCfg,
   };
 }
@@ -1220,20 +1283,30 @@ export function buildVoiceStyleDirective(
     ? accentMap[cleanAccent.toLowerCase()] || `Speak with a natural ${cleanAccent} accent and vocal inflection.`
     : 'Speak with a natural, authentic conversational cadence.';
 
+  const everySentenceRule = cleanAccent
+    ? `Your ${cleanAccent} accent applies to every sentence from the very first word to the last.`
+    : 'Your vocal style applies consistently to every sentence.';
+
+  const neverAnnounceRule =
+    'Never announce, describe, or claim an accent—just speak that way naturally.';
+
   const toneLine = cleanTone
     ? toneMap[cleanTone.toLowerCase()] || `Use a ${cleanTone.toLowerCase()}, expressive vocal tone.`
     : 'Use an expressive, emotionally attuned vocal tone.';
 
-  const isEnglish = !languageCode || languageCode.toLowerCase().startsWith('en');
-  const langObj = SUPPORTED_LIVE_LANGUAGES.find((l) => l.code.toLowerCase() === (languageCode || 'en-US').toLowerCase());
+  const effectiveLocale = deriveLanguageCodeFromAccent(cleanAccent, languageCode);
+  const isEnglish = !effectiveLocale || effectiveLocale.toLowerCase().startsWith('en');
+  const langObj = SUPPORTED_LIVE_LANGUAGES.find((l) => l.code.toLowerCase() === (effectiveLocale || 'en-US').toLowerCase());
   const languageGuard = isEnglish
-    ? 'Stay in English.'
-    : `Stay in ${langObj ? langObj.name : languageCode}.`;
+    ? cleanAccent
+      ? `Stay in English. Speak in English with a ${cleanAccent} accent (${effectiveLocale}).`
+      : 'Stay in English.'
+    : `Stay in ${langObj ? langObj.name : effectiveLocale}.`;
 
   const antiMonotone =
     'Never sound flat or monotone. Vary your pitch and pace, and show genuine emotion in your voice.';
 
-  return `Voice Style Directive:\n- ${accentLine}\n- ${toneLine}\n- ${antiMonotone}\n- ${languageGuard}`;
+  return `Voice Style Directive:\n- ${accentLine}\n- ${everySentenceRule}\n- ${neverAnnounceRule}\n- ${toneLine}\n- ${antiMonotone}\n- ${languageGuard}`;
 }
 
 /**
@@ -1396,6 +1469,7 @@ export interface ConversationSummary {
 
 /**
  * Retrieves short per-conversation summaries stored on-device in localStorage (capped at 30).
+ * Ignores any stored summaries that contain non-Latin script characters.
  */
 export function getConversationSummaries(): ConversationSummary[] {
   if (typeof localStorage === 'undefined') return [];
@@ -1405,7 +1479,13 @@ export function getConversationSummaries(): ConversationSummary[] {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     const valid = parsed.filter(
-      (item: any) => item && typeof item.id === 'string' && typeof item.summary === 'string' && item.summary.trim().length > 0
+      (item: any) =>
+        item &&
+        typeof item.id === 'string' &&
+        typeof item.summary === 'string' &&
+        item.summary.trim().length > 0 &&
+        !containsNonLatinScript(item.summary) &&
+        (!item.title || !containsNonLatinScript(String(item.title)))
     );
     return valid.slice(-MAX_CONVERSATION_SUMMARIES);
   } catch {
@@ -1416,6 +1496,7 @@ export function getConversationSummaries(): ConversationSummary[] {
 /**
  * Stores or updates a short per-conversation summary in localStorage,
  * enforcing MAX_CONVERSATION_SUMMARIES (30 entries max, oldest dropped).
+ * Rejects summaries containing non-Latin script.
  */
 export function saveConversationSummary(entry: {
   id: string;
@@ -1427,6 +1508,11 @@ export function saveConversationSummary(entry: {
   if (typeof localStorage === 'undefined') return [];
   const trimmedSummary = entry.summary.replace(/\s+/g, ' ').trim().slice(0, 300);
   if (!entry.id || !trimmedSummary) return getConversationSummaries();
+
+  if (containsNonLatinScript(trimmedSummary) || (entry.title && containsNonLatinScript(entry.title))) {
+    addDebugLog('Memory', `[Memory] Skipped saving summary containing non-Latin script for id=${entry.id}`);
+    return getConversationSummaries();
+  }
 
   const existing = getConversationSummaries().filter((item) => item.id !== entry.id);
   const nextEntry: ConversationSummary = {
@@ -1456,6 +1542,7 @@ export function saveConversationSummary(entry: {
 /**
  * Generates and stores a concise summary from a conversation's messages.
  * Requires at least one user turn AND at least one Sierra/model turn.
+ * Filters out turns containing non-Latin script.
  */
 export function summarizeAndSaveConversation(
   id: string,
@@ -1464,7 +1551,13 @@ export function summarizeAndSaveConversation(
   source: 'chat' | 'live' = 'chat'
 ): ConversationSummary | null {
   if (!id || !Array.isArray(messages) || messages.length === 0) return null;
-  const nonEmpty = messages.filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0);
+  const nonEmpty = messages.filter(
+    (m) =>
+      m &&
+      typeof m.content === 'string' &&
+      m.content.trim().length > 0 &&
+      !containsNonLatinScript(m.content)
+  );
   if (nonEmpty.length === 0) return null;
 
   const userTurns = nonEmpty
@@ -1487,15 +1580,16 @@ export function summarizeAndSaveConversation(
   ];
 
   const summaryText = parts.join(' | ').slice(0, 260);
-  if (!summaryText) return null;
+  if (!summaryText || containsNonLatinScript(summaryText)) return null;
 
+  const safeTitle = title && !containsNonLatinScript(title) ? title : undefined;
   const updatedList = saveConversationSummary({
     id,
     source,
-    title,
+    title: safeTitle,
     summary: summaryText,
   });
-  return updatedList[updatedList.length - 1] || null;
+  return updatedList.find((item) => item.id === id) || null;
 }
 
 export const STORAGE_KEY_BACKGROUND_LIVE = 'sierra_background_live_enabled';
@@ -1684,6 +1778,8 @@ export function buildSierraSystemInstruction(
   const liveCfg = getLiveVoiceConfig(safePersona, activeIdentity);
   const effectiveAccent = accentOverride !== undefined ? accentOverride : liveCfg.accent;
   const effectiveTone = toneOverride !== undefined ? toneOverride : liveCfg.tone;
+  const resolvedLocale = deriveLanguageCodeFromAccent(effectiveAccent, languageCode);
+  const voiceStyleDirective = buildVoiceStyleDirective(effectiveAccent, effectiveTone, resolvedLocale);
 
   // Support unified persona keys and legacy IDs
   let instruction = '';
@@ -1699,18 +1795,23 @@ export function buildSierraSystemInstruction(
     }
   }
 
+  // Place Voice Style Directive immediately after Sierra's/Tyler's opening identity paragraph
+  const firstParagraphBreak = instruction.indexOf('\n\n');
+  const instructionWithVoiceStyle =
+    firstParagraphBreak !== -1
+      ? `${instruction.slice(0, firstParagraphBreak)}\n\n${voiceStyleDirective}${instruction.slice(firstParagraphBreak)}`
+      : `${instruction}\n\n${voiceStyleDirective}`;
+
   const modeConfig = CONTENT_MODES[contentMode] || CONTENT_MODES.sfw;
-  const voiceStyleDirective = buildVoiceStyleDirective(effectiveAccent, effectiveTone, languageCode || 'en-US');
   const honestyDirective = buildCapabilityHonestyDirective(capabilitiesOverride);
 
   const sections: string[] = [
-    instruction,
+    instructionWithVoiceStyle,
     `\n---\n${modeConfig.directives}`,
-    `\n---\n${voiceStyleDirective}`,
     `\n---\n${honestyDirective}`,
   ];
 
-  // Re-read summaries fresh from localStorage at each session start
+  // Re-read summaries fresh from localStorage at each session start (already filtered of non-Latin script)
   const recentSummaries = getConversationSummaries();
   const injectedSummaries = recentSummaries.slice(-15);
   if (injectedSummaries.length > 0) {
@@ -1735,9 +1836,22 @@ export function buildSierraSystemInstruction(
     );
   }
 
-  if (languageCode && languageCode.trim()) {
-    const langObj = SUPPORTED_LIVE_LANGUAGES.find(l => l.code.toLowerCase() === languageCode.toLowerCase());
-    const langLabel = langObj ? `${langObj.name} (${langObj.code})` : languageCode;
+  // Language Lock: use derived locale and explicitly state "English with a [accent] accent" so it never contradicts Voice Style Directive
+  const cleanAccent =
+    effectiveAccent &&
+    effectiveAccent.trim() &&
+    !['all', 'default'].includes(effectiveAccent.trim().toLowerCase())
+      ? effectiveAccent.trim()
+      : 'American';
+
+  if (!languageCode || resolvedLocale.toLowerCase().startsWith('en')) {
+    const englishAccentPhrase = `English with a ${cleanAccent} accent (${resolvedLocale})`;
+    sections.push(
+      `\n---\nLanguage Lock Directives:\n- You MUST respond exclusively in ${englishAccentPhrase}.\n- Maintain your ${cleanAccent} accent in every sentence (${resolvedLocale}) as required by the Voice Style Directive.\n- Never announce, describe, or claim an accent—just speak that way.\n- Do NOT auto-detect other languages or switch away from ${englishAccentPhrase} unless the user explicitly tells you to change your language.`
+    );
+  } else {
+    const langObj = SUPPORTED_LIVE_LANGUAGES.find((l) => l.code.toLowerCase() === resolvedLocale.toLowerCase());
+    const langLabel = langObj ? `${langObj.name} (${langObj.code})` : resolvedLocale;
     sections.push(
       `\n---\nLanguage Lock Directives:\n- You MUST respond exclusively in ${langLabel}.\n- Do NOT auto-detect other languages or switch away from ${langLabel} unless the user explicitly tells you to change your language.`
     );
