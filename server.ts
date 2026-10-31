@@ -390,6 +390,7 @@ async function startServer() {
       topK = 40,
       useSearch = false,
       useMaps = false,
+      responseSpeed = "medium",
     } = req.body;
 
     const activeProviderId = provider || store.activeProvider || "gemini";
@@ -397,6 +398,8 @@ async function startServer() {
     const effectiveModel = model || providerConfig.selectedModel;
     const effectiveKey = providerConfig.apiKey || (activeProviderId === "gemini" ? process.env.GEMINI_API_KEY : "");
     const effectiveBaseUrl = providerConfig.baseUrl;
+
+    console.log(`[Chat:Request] provider=${activeProviderId}, model=${effectiveModel}, responseSpeed=${responseSpeed}, useSearch=${Boolean(useSearch)}, useMaps=${Boolean(useMaps)}`);
 
     // Set SSE headers
     res.setHeader("Content-Type", "text/event-stream");
@@ -450,6 +453,13 @@ async function startServer() {
           console.warn(`[API:Chat] Model "${effectiveModel}" is a Gemini Live model and cannot be called via REST generateContentStream. Falling back to "${modelToUse}".`);
         }
 
+        const modelLower = (modelToUse || "").toLowerCase();
+        const supportsThinking =
+          !isGeminiLiveModel(modelToUse) &&
+          (modelLower.includes("gemini-2.5") || modelLower.includes("gemini-3") || modelLower.includes("flash") || modelLower.includes("pro"));
+        const thinkingBudget =
+          responseSpeed === "low" ? 0 : responseSpeed === "high" ? 8192 : 1024;
+
         const responseStream = await ai.models.generateContentStream({
           model: modelToUse,
           contents,
@@ -459,6 +469,7 @@ async function startServer() {
             temperature,
             topP,
             topK,
+            ...(supportsThinking ? { thinkingConfig: { thinkingBudget } } : {}),
             safetySettings: [
               { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
               { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
@@ -512,16 +523,27 @@ async function startServer() {
           }
         }
 
+        const modelIdToSend = effectiveModel || (activeProviderId === "openai" ? "gpt-4o" : "llama-3.3-70b-versatile");
+        const isReasoningModel =
+          modelIdToSend.startsWith("o1") ||
+          modelIdToSend.startsWith("o3") ||
+          modelIdToSend.includes("deepseek-r1") ||
+          modelIdToSend.includes("reason");
+        const openaiBody: Record<string, any> = {
+          model: modelIdToSend,
+          messages: formattedMsgs,
+          temperature,
+          top_p: topP,
+          stream: true,
+        };
+        if (isReasoningModel && (responseSpeed === "low" || responseSpeed === "medium" || responseSpeed === "high")) {
+          openaiBody.reasoning_effort = responseSpeed;
+        }
+
         const resp = await fetch(url, {
           method: "POST",
           headers,
-          body: JSON.stringify({
-            model: effectiveModel || (activeProviderId === "openai" ? "gpt-4o" : "llama-3.3-70b-versatile"),
-            messages: formattedMsgs,
-            temperature,
-            top_p: topP,
-            stream: true,
-          }),
+          body: JSON.stringify(openaiBody),
         });
 
         if (!resp.ok) {

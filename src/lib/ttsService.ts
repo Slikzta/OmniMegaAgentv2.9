@@ -12,6 +12,8 @@ import {
   getTtsRate,
   isChatSpeechEnabled,
   GEMINI_LIVE_VOICES,
+  SUPPORTED_LIVE_VOICES,
+  SierraVoiceProvider,
   VoiceOption,
   getAccentFromLocale,
   setCachedDeviceVoices,
@@ -523,14 +525,152 @@ async function fetchOpenRouterChunkWav(
 }
 
 /**
- * Plays an individual audio Blob through HTMLAudioElement.
+ * Maps an accent chip label to a regional BCP-47 locale tag for Native TTS.
  */
-async function playAudioBlob(wavBlob: Blob): Promise<void> {
+export function mapAccentToLocale(accent?: string, fallbackLang = 'en-US'): string {
+  const norm = (accent || '').trim().toLowerCase();
+  if (!norm || norm === 'default') return fallbackLang;
+  if (norm.includes('british') || norm.includes('scottish')) return 'en-GB';
+  if (norm.includes('australian')) return 'en-AU';
+  if (norm.includes('canadian')) return 'en-CA';
+  if (norm.includes('irish')) return 'en-IE';
+  if (norm.includes('indian')) return 'en-IN';
+  if (norm.includes('new zealand')) return 'en-NZ';
+  if (norm.includes('american') || norm.includes('southern')) return 'en-US';
+  return fallbackLang;
+}
+
+/**
+ * Computes effective rate, pitch, target locale, and distinct device voice match
+ * so every selected voice, speed, pitch, accent, and tone in Chat Voice produces a distinct output.
+ */
+export function computeNativeVoiceParameters(options: {
+  voiceId: string;
+  identity: CompanionIdentity;
+  personaId: PersonaId;
+  pitch: number;
+  rate: number;
+  accent?: string;
+  tone?: string;
+  pool?: VoiceOption[];
+}): {
+  resolved: VoiceOption;
+  targetLang: string;
+  effectivePitch: number;
+  effectiveRate: number;
+  presetVariantIndex: number;
+} {
+  const {
+    voiceId,
+    identity,
+    personaId,
+    pitch,
+    rate,
+    accent = 'Default',
+    tone = 'Default',
+    pool = [],
+  } = options;
+
+  const allAvailable = [...GEMINI_LIVE_VOICES, ...pool];
+  let resolved = resolveClosestVoice(voiceId, allAvailable, identity, personaId);
+
+  // Signature pitch/rate shaping for the 5 preset voice archetypes when synthesized on Native TTS
+  let pitchMultiplier = 1.0;
+  let rateMultiplier = 1.0;
+  let presetVariantIndex = 0;
+
+  if (voiceId === 'Aoede') {
+    pitchMultiplier = 1.08;
+    rateMultiplier = 1.03;
+    presetVariantIndex = 0;
+  } else if (voiceId === 'Kore') {
+    pitchMultiplier = 0.94;
+    rateMultiplier = 0.97;
+    presetVariantIndex = 1;
+  } else if (voiceId === 'Charon') {
+    pitchMultiplier = 0.85;
+    rateMultiplier = 0.95;
+    presetVariantIndex = 0;
+  } else if (voiceId === 'Fenrir') {
+    pitchMultiplier = 0.92;
+    rateMultiplier = 1.08;
+    presetVariantIndex = 1;
+  } else if (voiceId === 'Puck') {
+    pitchMultiplier = 1.05;
+    rateMultiplier = 1.06;
+    presetVariantIndex = 2;
+  }
+
+  // Apply optional tone modulation if a non-default tone is passed
+  const normTone = (tone || '').trim().toLowerCase();
+  if (normTone && normTone !== 'default') {
+    if (normTone.includes('upbeat') || normTone.includes('playful')) {
+      rateMultiplier *= 1.06;
+      pitchMultiplier *= 1.05;
+    } else if (normTone.includes('excitable')) {
+      rateMultiplier *= 1.1;
+      pitchMultiplier *= 1.08;
+    } else if (normTone.includes('calm') || normTone.includes('informative')) {
+      rateMultiplier *= 0.94;
+      pitchMultiplier *= 0.96;
+    } else if (normTone.includes('firm')) {
+      rateMultiplier *= 0.98;
+      pitchMultiplier *= 0.93;
+    } else if (normTone.includes('sultry')) {
+      rateMultiplier *= 0.91;
+      pitchMultiplier *= 0.9;
+    } else if (normTone.includes('breezy') || normTone.includes('warm')) {
+      rateMultiplier *= 1.02;
+      pitchMultiplier *= 1.03;
+    }
+  }
+
+  const baseLang = resolved.lang || 'en-US';
+  const targetLang = baseLang.toLowerCase().startsWith('en')
+    ? mapAccentToLocale(accent, baseLang)
+    : baseLang;
+
+  // If the user picked one of the 5 preset names or an accent, try to match a real device voice from pool
+  if (pool.length > 0 && !resolved.voiceURI) {
+    const desiredGender = resolved.gender || (identity === 'tyler' ? 'male' : 'female');
+    const localeCandidates = pool.filter(
+      (v) => v.lang.toLowerCase() === targetLang.toLowerCase() && v.gender === desiredGender
+    );
+    const broadLocaleCandidates =
+      localeCandidates.length > 0
+        ? localeCandidates
+        : pool.filter((v) => v.lang.toLowerCase() === targetLang.toLowerCase());
+    if (broadLocaleCandidates.length > 0) {
+      resolved = broadLocaleCandidates[presetVariantIndex % broadLocaleCandidates.length];
+    }
+  }
+
+  const effectivePitch = Number(Math.max(0.5, Math.min(2.0, pitch * pitchMultiplier)).toFixed(2));
+  const effectiveRate = Number(Math.max(0.5, Math.min(2.0, rate * rateMultiplier)).toFixed(2));
+
+  return {
+    resolved,
+    targetLang,
+    effectivePitch,
+    effectiveRate,
+    presetVariantIndex,
+  };
+}
+
+/**
+ * Plays an individual audio Blob through HTMLAudioElement with configurable playbackRate.
+ */
+async function playAudioBlob(wavBlob: Blob, playbackSpeed = 1.0): Promise<void> {
   if (!isSpeakingActive) return;
   const audioUrl = URL.createObjectURL(wavBlob);
   try {
     await new Promise<void>((resolve, reject) => {
       const audio = new Audio(audioUrl);
+      const safeRate = Math.max(0.5, Math.min(2.0, playbackSpeed || 1.0));
+      try {
+        audio.playbackRate = safeRate;
+        audio.defaultPlaybackRate = safeRate;
+      } catch {}
       currentAudioElement = audio;
 
       audio.onended = () => {
@@ -587,7 +727,12 @@ export async function playOpenRouterTts(options: {
   const chunks = splitTextIntoSentenceChunks(clean, 250);
   if (chunks.length === 0) return { ok: true };
 
-  const voice = options.voice || OPENROUTER_TTS_DEFAULT_VOICE;
+  const rawRequestedVoice = (options.voice || '').trim();
+  // HeyGen on OpenRouter uses 'nadine' by default; if user explicitly selected an OpenRouter/HeyGen voice ID, pass it
+  const voice =
+    rawRequestedVoice && !SUPPORTED_LIVE_VOICES.includes(rawRequestedVoice as any) && !rawRequestedVoice.startsWith('tts-')
+      ? rawRequestedVoice
+      : OPENROUTER_TTS_DEFAULT_VOICE;
   const speed = options.speed ?? getTtsRate();
 
   await stopSpeaking('New playback started');
@@ -600,7 +745,7 @@ export async function playOpenRouterTts(options: {
 
   addDebugLog(
     'TTS:OpenRouter',
-    `[Config] model=${OPENROUTER_TTS_MODEL}, voice=${voice}, speed=${speed} (note: accent/tone chips are not supported by HeyGen TTS endpoint)`
+    `[Config] model=${OPENROUTER_TTS_MODEL}, voice=${voice} (selected=${rawRequestedVoice || voice}), speed=${speed} (note: accent/tone chips are not supported by HeyGen TTS endpoint)`
   );
 
   try {
@@ -640,7 +785,7 @@ export async function playOpenRouterTts(options: {
         );
 
         try {
-          await playAudioBlob(currentResult.wavBlob);
+          await playAudioBlob(currentResult.wavBlob, speed);
           addDebugLog(
             'TTS:OpenRouter',
             `status: chunk_done, chunk: ${i + 1}/${chunks.length}, playback: END`
@@ -659,6 +804,8 @@ export async function playOpenRouterTts(options: {
             personaId: getActivePersonaId(),
             pitch: chatCfg.pitch,
             rate: chatCfg.speed,
+            accent: chatCfg.accent,
+            tone: chatCfg.tone,
             source: options.source,
             preserveQueue: true,
           });
@@ -686,6 +833,8 @@ export async function playOpenRouterTts(options: {
           personaId: getActivePersonaId(),
           pitch: chatCfg.pitch,
           rate: chatCfg.speed,
+          accent: chatCfg.accent,
+          tone: chatCfg.tone,
           source: options.source,
           preserveQueue: true,
         });
@@ -717,10 +866,12 @@ async function executeSpeechCore(options: {
   personaId: PersonaId;
   pitch: number;
   rate: number;
+  accent?: string;
+  tone?: string;
   source: 'chat' | 'test';
   preserveQueue?: boolean;
 }): Promise<{ ok: boolean; error?: string }> {
-  const { text, voiceId, identity, personaId, pitch, rate, source } = options;
+  const { text, voiceId, identity, personaId, pitch, rate, accent, tone, source } = options;
 
   const clean = cleanTextForSpeech(text);
   if (!clean || clean.length === 0) {
@@ -733,13 +884,22 @@ async function executeSpeechCore(options: {
     pool = await fetchAvailableDeviceVoices();
   }
 
-  // 1. Resolve requested voice using single source of truth fallback logic
-  const allAvailable = [...GEMINI_LIVE_VOICES, ...pool];
-  const resolved = resolveClosestVoice(voiceId, allAvailable, identity, personaId);
+  // 1. Resolve requested voice, accent locale, and effective rate/pitch
+  const { resolved, targetLang, effectivePitch, effectiveRate, presetVariantIndex } =
+    computeNativeVoiceParameters({
+      voiceId,
+      identity,
+      personaId,
+      pitch,
+      rate,
+      accent,
+      tone,
+      pool,
+    });
 
   addDebugLog(
     'TTS:Speak',
-    `[${source.toUpperCase()}] Requested: "${voiceId}", Resolved: "${resolved.name}" (${resolved.lang}, URI: ${resolved.voiceURI || 'none'}), Rate: ${rate}, Pitch: ${pitch}, Identity: ${identity}`
+    `[${source.toUpperCase()}] Requested: "${voiceId}", Resolved: "${resolved.name}" (lang=${targetLang}, URI: ${resolved.voiceURI || 'none'}), Rate: ${effectiveRate} (base ${rate}), Pitch: ${effectivePitch} (base ${pitch}), Accent: ${accent || 'Default'}, Tone: ${tone || 'Default'}, Identity: ${identity}`
   );
 
   // Stop prior playback unless running as a per-chunk fallback inside an active queue
@@ -751,20 +911,27 @@ async function executeSpeechCore(options: {
   // 2. Play via Native Capacitor TTS if on mobile
   if (Capacitor.isNativePlatform()) {
     try {
-      // Find exact native voice index
+      // Find exact native voice index or locale match
       let nativeIndex: number | undefined = undefined;
-      const foundIdx = rawNativeVoices.findIndex(
+      const exactIdx = rawNativeVoices.findIndex(
         (nv) => nv.name === resolved.name || (nv.voiceURI && nv.voiceURI === resolved.voiceURI)
       );
-      if (foundIdx >= 0) {
-        nativeIndex = foundIdx;
+      if (exactIdx >= 0) {
+        nativeIndex = exactIdx;
+      } else if (rawNativeVoices.length > 0) {
+        const langMatches = rawNativeVoices
+          .map((nv, idx) => ({ nv, idx }))
+          .filter(({ nv }) => String(nv.lang || '').toLowerCase() === targetLang.toLowerCase());
+        if (langMatches.length > 0) {
+          nativeIndex = langMatches[presetVariantIndex % langMatches.length].idx;
+        }
       }
 
       await TextToSpeech.speak({
         text: clean,
-        lang: resolved.lang || 'en-US',
-        rate,
-        pitch,
+        lang: targetLang,
+        rate: effectiveRate,
+        pitch: effectivePitch,
         volume: 1.0,
         voice: nativeIndex,
         category: 'ambient',
@@ -773,7 +940,7 @@ async function executeSpeechCore(options: {
       if (!options.preserveQueue) {
         setSpeakingActiveState(false);
       }
-      addDebugLog('TTS:PlaybackResult', `Playback OK for "${resolved.name}" via Capacitor TTS`);
+      addDebugLog('TTS:PlaybackResult', `Playback OK for "${resolved.name}" (${targetLang}) via Capacitor TTS`);
       return { ok: true };
     } catch (nativeErr: any) {
       const errMsg = nativeErr?.message || String(nativeErr);
@@ -788,15 +955,31 @@ async function executeSpeechCore(options: {
       window.speechSynthesis.cancel();
 
       const utterance = new SpeechSynthesisUtterance(clean);
-      utterance.rate = rate;
-      utterance.pitch = pitch;
-      utterance.lang = resolved.lang || 'en-US';
+      utterance.rate = effectiveRate;
+      utterance.pitch = effectivePitch;
+      utterance.lang = targetLang;
 
       // Match voice in window.speechSynthesis
       const webVoices = rawWebVoices.length > 0 ? rawWebVoices : window.speechSynthesis.getVoices();
-      const matched = webVoices.find(
+      let matched = webVoices.find(
         (wv) => wv.name === resolved.name || (wv.voiceURI && wv.voiceURI === resolved.voiceURI)
-      ) || webVoices.find((wv) => wv.lang.toLowerCase() === (resolved.lang || 'en-US').toLowerCase());
+      );
+      if (!matched && webVoices.length > 0) {
+        const localeVoices = webVoices.filter(
+          (wv) => (wv.lang || '').toLowerCase() === targetLang.toLowerCase()
+        );
+        if (localeVoices.length > 0) {
+          matched = localeVoices[presetVariantIndex % localeVoices.length];
+        } else {
+          const langPrefix = targetLang.split('-')[0].toLowerCase();
+          const prefixVoices = webVoices.filter((wv) =>
+            (wv.lang || '').toLowerCase().startsWith(langPrefix)
+          );
+          if (prefixVoices.length > 0) {
+            matched = prefixVoices[presetVariantIndex % prefixVoices.length];
+          }
+        }
+      }
 
       if (matched) {
         utterance.voice = matched;
@@ -808,7 +991,7 @@ async function executeSpeechCore(options: {
             setSpeakingActiveState(false);
           }
           currentUtterance = null;
-          addDebugLog('TTS:PlaybackResult', `Playback OK for "${resolved.name}" via WebSpeech`);
+          addDebugLog('TTS:PlaybackResult', `Playback OK for "${resolved.name}" (${targetLang}) via WebSpeech`);
           resolve();
         };
 
@@ -874,7 +1057,7 @@ export async function speakTextChatReply(text: string): Promise<void> {
   if (provider === 'openrouter') {
     const res = await playOpenRouterTts({
       text,
-      voice: OPENROUTER_TTS_DEFAULT_VOICE,
+      voice: voiceId || OPENROUTER_TTS_DEFAULT_VOICE,
       speed: rate,
       source: 'chat',
       replyReceivedTime: Date.now(),
@@ -893,30 +1076,90 @@ export async function speakTextChatReply(text: string): Promise<void> {
     personaId,
     pitch,
     rate,
+    accent: chatCfg.accent,
+    tone: chatCfg.tone,
     source: 'chat',
   });
 }
 
+export interface TestVoicePlaybackOptions {
+  provider?: SierraVoiceProvider;
+  speed?: number;
+  pitch?: number;
+  accent?: string;
+  tone?: string;
+}
+
+let lastTestVoiceInvocation: {
+  voiceId: string;
+  provider: SierraVoiceProvider;
+  speed: number;
+  pitch: number;
+  accent: string;
+  tone: string;
+  targetLang: string;
+  effectivePitch: number;
+  effectiveRate: number;
+} | null = null;
+
+export function getLastTestVoiceInvocation() {
+  return lastTestVoiceInvocation;
+}
+
 /**
- * Test Voice preview: uses the EXACT same resolution, parameters, and speech execution
- * as regular chat replies.
+ * Test Voice preview: uses the selected provider, voice, speed, pitch, accent, and tone.
  */
 export async function testVoicePlayback(
   voiceId: string,
   text: string,
   identity: CompanionIdentity = getActiveIdentity(),
   personaId: PersonaId = getActivePersonaId(),
-  providerOverride?: 'native' | 'openrouter'
+  providerOrOptions?: 'native' | 'openrouter' | TestVoicePlaybackOptions
 ): Promise<{ ok: boolean; error?: string }> {
   const chatCfg = getChatVoiceConfig(personaId, identity);
-  const pitch = chatCfg.pitch;
-  const rate = chatCfg.speed;
-  const provider = providerOverride || chatCfg.provider;
+  const opts: TestVoicePlaybackOptions =
+    typeof providerOrOptions === 'string'
+      ? { provider: providerOrOptions }
+      : providerOrOptions || {};
+
+  const provider: SierraVoiceProvider = opts.provider || chatCfg.provider;
+  const rate = opts.speed !== undefined ? opts.speed : chatCfg.speed;
+  const pitch = opts.pitch !== undefined ? opts.pitch : chatCfg.pitch;
+  const accent = opts.accent !== undefined ? opts.accent : chatCfg.accent;
+  const tone = opts.tone !== undefined ? opts.tone : chatCfg.tone;
+
+  const computed = computeNativeVoiceParameters({
+    voiceId,
+    identity,
+    personaId,
+    pitch,
+    rate,
+    accent,
+    tone,
+    pool: getCachedDeviceVoices(),
+  });
+
+  lastTestVoiceInvocation = {
+    voiceId,
+    provider,
+    speed: rate,
+    pitch,
+    accent,
+    tone,
+    targetLang: computed.targetLang,
+    effectivePitch: computed.effectivePitch,
+    effectiveRate: computed.effectiveRate,
+  };
+
+  addDebugLog(
+    'TTS:TestVoice',
+    `[TestVoice] provider=${provider}, voiceId=${voiceId}, speed=${rate}, pitch=${pitch}, accent=${accent}, tone=${tone}, targetLang=${computed.targetLang}, effectivePitch=${computed.effectivePitch}, effectiveRate=${computed.effectiveRate}`
+  );
 
   if (provider === 'openrouter') {
     const res = await playOpenRouterTts({
       text,
-      voice: OPENROUTER_TTS_DEFAULT_VOICE,
+      voice: voiceId || OPENROUTER_TTS_DEFAULT_VOICE,
       speed: rate,
       source: 'test',
     });
@@ -933,6 +1176,8 @@ export async function testVoicePlayback(
     personaId,
     pitch,
     rate,
+    accent,
+    tone,
     source: 'test',
   });
 }

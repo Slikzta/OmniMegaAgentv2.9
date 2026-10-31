@@ -2,7 +2,17 @@ import React, { useState, useRef, useEffect } from 'react';
 import { auth, db, useSafeAuthState } from '../lib/firebase';
 import { collection, addDoc, query, orderBy, onSnapshot, serverTimestamp, doc, updateDoc, deleteDoc, getDocs, getDoc, setDoc } from 'firebase/firestore';
 import { MODELS } from '../lib/gemini';
-import { streamChat, generateMediaImage, generateMediaVideo, useActiveProviderConfig, saveProviderConfig } from '../lib/providers';
+import {
+  streamChat,
+  generateMediaImage,
+  generateMediaVideo,
+  useActiveProviderConfig,
+  saveProviderConfig,
+  getResponseSpeed,
+  setResponseSpeed,
+  doesModelSupportResponseSpeed,
+  type ResponseSpeedLevel,
+} from '../lib/providers';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
@@ -82,6 +92,7 @@ import {
   deleteStoredSession,
   clearStoredMessages,
   subscribeChatStore,
+  deriveChatTitleFromMessage,
 } from '../lib/chatStore';
 import { Square } from 'lucide-react';
 
@@ -412,10 +423,11 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
 
   // Session Management State (Persisted in chatStore)
   const [sessionId, setSessionId] = useState<string>(() => getActiveSessionId());
-  const [sessionTitle, setSessionTitle] = useState<string>("Neural Chat");
+  const [sessionTitle, setSessionTitle] = useState<string>("New Chat");
   const [newTitle, setNewTitle] = useState("");
   const [isClearing, setIsClearing] = useState(false);
   const [isMultiTurn, setIsMultiTurn] = useState(true);
+  const [isTopMenuOpen, setIsTopMenuOpen] = useState(false);
 
   // Load initial messages from persistent local storage
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
@@ -493,15 +505,19 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   };
 
   const [selectedModelId, setSelectedModelId] = useState<string>(() => resolveSafeChatModel(activeProviderModel));
-  const [liveModelFallbackWarning, setLiveModelFallbackWarning] = useState<string | null>(null);
+  const hasShownLiveModelToastRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (activeProviderModel) {
       if (isGeminiLiveModel(activeProviderModel)) {
-        setLiveModelFallbackWarning(`"${activeProviderModel}" is a Live Voice model. Text chat automatically uses ${MODELS.CHAT_FLASH}.`);
         setSelectedModelId(MODELS.CHAT_FLASH);
+        if (!hasShownLiveModelToastRef.current) {
+          hasShownLiveModelToastRef.current = true;
+          toast.info(`"${activeProviderModel}" is a Live Voice model. Text chat automatically uses ${MODELS.CHAT_FLASH}.`, {
+            duration: 5000,
+          });
+        }
       } else {
-        setLiveModelFallbackWarning(null);
         setSelectedModelId(activeProviderModel);
       }
     }
@@ -509,13 +525,16 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
 
   const handleModelChange = (modelId: string) => {
     if (isGeminiLiveModel(modelId)) {
-      toast.warning(`"${modelId}" is a Live Voice model. Switching text chat to ${MODELS.CHAT_FLASH}.`);
-      setLiveModelFallbackWarning(`"${modelId}" is for Live Voice only. Using ${MODELS.CHAT_FLASH} for text chat.`);
+      if (!hasShownLiveModelToastRef.current) {
+        hasShownLiveModelToastRef.current = true;
+        toast.info(`"${modelId}" is a Live Voice model. Switching text chat to ${MODELS.CHAT_FLASH}.`, {
+          duration: 5000,
+        });
+      }
       setSelectedModelId(MODELS.CHAT_FLASH);
       setActiveProviderModel(MODELS.CHAT_FLASH);
       return;
     }
-    setLiveModelFallbackWarning(null);
     setSelectedModelId(modelId);
     setActiveProviderModel(modelId);
   };
@@ -550,12 +569,18 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   const [temperature, setTemperature] = useState(0.7);
   const [topP, setTopP] = useState(0.9);
   const [topK, setTopK] = useState(40);
+  const [responseSpeed, setResponseSpeedState] = useState<ResponseSpeedLevel>(() => getResponseSpeed());
+
+  const handleResponseSpeedChange = (level: ResponseSpeedLevel) => {
+    setResponseSpeedState(level);
+    setResponseSpeed(level);
+  };
 
   useEffect(() => {
     setIsSettingsAnimating(true);
     const timer = setTimeout(() => setIsSettingsAnimating(false), 1000);
     return () => clearTimeout(timer);
-  }, [temperature, topP, topK]);
+  }, [temperature, topP, topK, responseSpeed]);
   const [isSettingsAnimating, setIsSettingsAnimating] = useState(false);
   const [streamingContent, setStreamingContent] = useState<string>('');
   const [streamingMetadata, setStreamingMetadata] = useState<any>(null);
@@ -893,9 +918,13 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       if (!user || !db) {
         const localSessions = getStoredChatSessions();
         setSessions(localSessions.map((s) => ({ id: s.id, title: s.title, timestamp: s.timestamp })));
+        const activeMeta = localSessions.find((s) => s.id === sessionId);
+        if (activeMeta && activeMeta.title) {
+          setSessionTitle(activeMeta.title);
+        }
       }
     });
-  }, [user, db]);
+  }, [user, db, sessionId]);
 
   // Fetch Firestore session title if user logged in
   useEffect(() => {
@@ -905,7 +934,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     const unsubscribe = onSnapshot(sessionDocRef, async (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data();
-        setSessionTitle(data.title || "Neural Chat");
+        setSessionTitle(data.title || "New Chat");
         
         // Load persisted parameters if they exist
         if (data.temperature !== undefined) setTemperature(data.temperature);
@@ -914,7 +943,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       } else {
         // Initialize session doc if it doesn't exist
         try {
-          await setDoc(sessionDocRef, { title: "Neural Chat", createdAt: serverTimestamp() }, { merge: true });
+          await setDoc(sessionDocRef, { title: "New Chat", createdAt: serverTimestamp() }, { merge: true });
         } catch (error) {
           handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}/sessions/${sessionId}`, true);
         }
@@ -1104,6 +1133,16 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       attachments: currentAttachments.map(a => a.preview)
     };
 
+    const isFirstUserTurn = !messages.some((m) => m.role === 'user');
+    const shouldAutoTitle =
+      isFirstUserTurn &&
+      messageText &&
+      (sessionTitle === 'New Chat' || sessionTitle === 'Neural Chat');
+    const derivedTitle = shouldAutoTitle ? deriveChatTitleFromMessage(messageText, 40) : null;
+    if (derivedTitle) {
+      setSessionTitle(derivedTitle);
+    }
+
     setMessages(prev => {
       const next = [...prev, userMessage];
       saveStoredMessages(sessionId, next);
@@ -1120,6 +1159,9 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       if (user && db) {
         try {
           await addDoc(collection(db, `users/${user.uid}/sessions/${sessionId}/messages`), userMessage);
+          if (derivedTitle) {
+            await setDoc(doc(db, `users/${user.uid}/sessions/${sessionId}`), { title: derivedTitle }, { merge: true });
+          }
         } catch (error) {
           console.warn("Could not persist message to Firestore:", error);
         }
@@ -1185,6 +1227,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
             topK,
             useSearch,
             useMaps,
+            responseSpeed,
           },
           {
             onChunk: (chunkText) => {
@@ -1399,45 +1442,45 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
         </AnimatePresence>
 
       <div className="flex flex-col h-full min-h-0 flex-1 min-w-0 bg-zinc-950 relative overflow-hidden">
-        <header className="p-3 sm:p-4 border-b border-zinc-800 flex flex-col gap-2 bg-zinc-950/50 backdrop-blur-md sticky top-0 z-10 shrink-0">
-          {/* Main Top Header Row */}
+        <header className="px-3 py-2 border-b border-zinc-800 flex flex-col gap-2 bg-zinc-950/90 backdrop-blur-md sticky top-0 z-20 shrink-0">
+          {/* Row 1: Sidebar button, Chat Title with Rename Pencil, and single Overflow/Settings menu (Params & Providers) */}
           <div className="flex items-center justify-between gap-2 w-full min-w-0">
-            {/* Left: Chat Picker Button + Title + Model Selector */}
-            <div className="flex items-center gap-2 sm:gap-3 flex-1 min-w-0">
+            <div className="flex items-center gap-1.5 flex-1 min-w-0">
               <Button 
                 size="icon" 
                 variant="ghost" 
                 className="h-8 w-8 text-zinc-400 hover:text-white shrink-0" 
                 onClick={toggleSidebar}
-                title="Choose Chat (Open Sessions Drawer)"
+                title="Open Chats Drawer"
               >
                 <Sidebar className="w-4 h-4" />
               </Button>
 
               {isRenaming ? (
-                <div className="flex items-center gap-1 sm:gap-2 flex-1 max-w-xs">
+                <div className="flex items-center gap-1 flex-1 max-w-xs min-w-0">
                   <Input 
                     value={newTitle}
                     onChange={(e) => setNewTitle(e.target.value)}
                     onKeyDown={(e) => e.key === 'Enter' && handleRenameSession()}
-                    className="h-8 bg-zinc-900 border-zinc-700 text-xs"
+                    className="h-7 bg-zinc-900 border-zinc-700 text-xs px-2"
                     autoFocus
                   />
-                  <Button size="icon" variant="ghost" className="h-8 w-8 text-green-400 shrink-0" onClick={handleRenameSession}>
-                    <Check className="w-4 h-4" />
+                  <Button size="icon" variant="ghost" className="h-7 w-7 text-green-400 shrink-0" onClick={handleRenameSession}>
+                    <Check className="w-3.5 h-3.5" />
                   </Button>
-                  <Button size="icon" variant="ghost" className="h-8 w-8 text-red-400 shrink-0" onClick={() => setIsRenaming(false)}>
-                    <X className="w-4 h-4" />
+                  <Button size="icon" variant="ghost" className="h-7 w-7 text-red-400 shrink-0" onClick={() => setIsRenaming(false)}>
+                    <X className="w-3.5 h-3.5" />
                   </Button>
                 </div>
               ) : (
-                <div className="flex items-center gap-1 sm:gap-2 min-w-0">
+                <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
                   <button
+                    type="button"
                     onClick={toggleSidebar}
-                    className="flex items-center gap-1 text-sm sm:text-base font-semibold truncate hover:text-purple-300 transition-colors text-left"
-                    title="Click to switch chat session"
+                    className="flex items-center gap-1 text-sm font-semibold truncate hover:text-purple-300 transition-colors text-left min-w-0"
+                    title="Switch chat session"
                   >
-                    <span className="truncate max-w-[110px] sm:max-w-[200px]">{sessionTitle}</span>
+                    <span className="truncate max-w-[180px] sm:max-w-[280px]">{sessionTitle}</span>
                     <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                   </button>
                   <Button 
@@ -1454,245 +1497,99 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                   </Button>
                 </div>
               )}
-
-              <Select value={selectedModelId} onValueChange={handleModelChange}>
-                <SelectTrigger className="h-7 bg-zinc-900 border-zinc-700/80 text-[10px] font-bold text-zinc-200 tracking-wider w-fit max-w-[240px] px-2.5 rounded-full shrink-0 shadow-sm hover:border-zinc-500 transition-colors">
-                  <div className="flex items-center gap-1.5 truncate">
-                    <span className={cn(
-                      "w-1.5 h-1.5 rounded-full shrink-0",
-                      activeProvider === 'gemini' ? "bg-purple-400 animate-pulse" :
-                      activeProvider === 'openai' ? "bg-emerald-400" :
-                      activeProvider === 'anthropic' ? "bg-amber-400" :
-                      activeProvider === 'custom' ? "bg-blue-400" : "bg-cyan-400"
-                    )} />
-                    <span className="text-[9px] font-extrabold uppercase text-zinc-400 tracking-wider shrink-0">
-                      {activeProviderMeta?.name ? activeProviderMeta.name.split(' ')[0] : activeProvider}:
-                    </span>
-                    <span className="truncate">
-                      {availableChatModels.find(m => m.id === selectedModelId)?.name?.split('(')[0]?.trim() || selectedModelId}
-                    </span>
-                  </div>
-                </SelectTrigger>
-                <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100 max-h-80">
-                  <div className="px-2 py-1 text-[9px] font-bold text-zinc-400 uppercase tracking-wider border-b border-zinc-800/60 mb-1">
-                    {activeProviderMeta?.name || activeProvider} Models
-                  </div>
-                  {availableChatModels.map(m => (
-                    <SelectItem key={m.id} value={m.id} className="text-xs">
-                      {m.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
             </div>
 
-            {/* Desktop Actions Row */}
-            <div className="hidden md:flex items-center gap-2 shrink-0">
-              {/* Content Mode Pill Selector */}
-              <div className="flex items-center p-0.5 rounded-lg bg-zinc-900 border border-zinc-800">
-                <button
-                  type="button"
-                  onClick={() => handleContentModeChange('sfw')}
-                  className={cn(
-                    "px-2.5 py-1 text-[11px] font-semibold rounded-md transition-all flex items-center gap-1",
-                    contentMode === 'sfw'
-                      ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  )}
-                  title="SFW Mode: Intelligent everyday assistance & companionship"
-                >
-                  <ShieldCheck className="w-3 h-3 text-emerald-400" />
-                  <span>SFW</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleContentModeChange('mature')}
-                  className={cn(
-                    "px-2.5 py-1 text-[11px] font-semibold rounded-md transition-all flex items-center gap-1",
-                    contentMode === 'mature'
-                      ? "bg-rose-500/20 text-rose-300 border border-rose-500/40 shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  )}
-                  title="Mature 18+ Mode: Adult conversations, romance, intimacy & consensual roleplay"
-                >
-                  <Flame className="w-3 h-3 text-rose-400" />
-                  <span>Mature 18+</span>
-                </button>
-              </div>
-
-              {/* Persona Button (Persona Modal only) */}
-              <button
-                type="button"
-                onClick={() => setIsPersonaModalOpen(true)}
-                className="h-8 px-2.5 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-xs text-zinc-200 flex items-center gap-1.5 transition"
-                title="Manage Companion Identity & Persona"
-              >
-                <span>{IDENTITIES[companionIdentity]?.avatar || '👩'}</span>
-                <span className="font-semibold text-indigo-300">{IDENTITIES[companionIdentity]?.name || 'Sierra'}</span>
-                <span className="text-zinc-500 text-[11px]">({UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || selectedPersonaId})</span>
-              </button>
-
-              {/* Chat Voice Button (Chat Voice Modal only) */}
-              <button
-                type="button"
-                onClick={() => setIsChatVoiceModalOpen(true)}
-                className="h-8 px-2.5 rounded-lg bg-zinc-900 border border-indigo-500/30 hover:border-indigo-500/60 text-xs text-indigo-300 flex items-center gap-1.5 transition"
-                title="Configure Text Chat Voice, Accent & Tone"
-              >
-                <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
-                <span>{OPEN_VOICE_POOL.find(v => v.id === chatVoiceId)?.name || chatVoiceId}</span>
-              </button>
-
-              {/* Spoken Replies (TTS) Speaker Toggle */}
+            {/* Single Overflow / Settings Menu holding Params & Providers */}
+            <div className="relative shrink-0">
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => {
-                  const next = !isChatSpeechActive;
-                  setIsChatSpeechActive(next);
-                  setChatSpeechEnabled(next);
-                  if (!next) {
-                    stopSpeaking();
-                  }
-                  toast.success(next ? "Spoken replies enabled (TTS)" : "Spoken replies muted");
-                }}
+                onClick={() => setIsTopMenuOpen((prev) => !prev)}
                 className={cn(
-                  "gap-1.5 h-8 px-2.5",
-                  isChatSpeechActive ? "text-indigo-400 bg-indigo-500/10 border border-indigo-500/20" : "text-zinc-400 hover:text-zinc-200"
+                  "h-8 px-2.5 text-xs gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 hover:bg-zinc-800",
+                  (isParamsOpen || isTopMenuOpen) ? "text-purple-300 border-purple-500/40" : "text-zinc-300"
                 )}
-                title={isChatSpeechActive ? "Mute spoken replies" : "Enable spoken replies (TTS)"}
+                title="Model Parameters & AI Providers"
               >
-                {isChatSpeechActive ? <Volume2 className="w-4 h-4 text-indigo-400" /> : <VolumeX className="w-4 h-4" />}
-                <span className="text-xs">{isChatSpeechActive ? "Voice On" : "Voice Off"}</span>
+                <Settings className="w-3.5 h-3.5 text-purple-400" />
+                <span>Options</span>
+                <ChevronDown className="w-3 h-3 text-zinc-500" />
               </Button>
-              <div className="w-px h-4 bg-zinc-800 mx-1" />
-              <Button 
-                variant="ghost" 
-                size="sm" 
-                onClick={() => setIsMultiTurn(!isMultiTurn)}
-                className={cn("gap-2", isMultiTurn ? "text-purple-400 bg-purple-400/10" : "text-zinc-500")}
-                title={isMultiTurn ? "Multi-turn mode" : "Single-turn mode"}
-              >
-                {isMultiTurn ? <MessagesSquare className="w-4 h-4" /> : <MessageSquare className="w-4 h-4" />}
-                <span className="text-xs hidden lg:inline">{isMultiTurn ? "Multi-turn" : "Single-turn"}</span>
-              </Button>
-              <div className="w-px h-4 bg-zinc-800 mx-1" />
-              <Button 
-                variant="ghost" 
-                size="sm" 
-                onClick={() => setIsClearDialogOpen(true)}
-                className="text-zinc-500 hover:text-red-400 gap-2"
-                title="Clear Chat"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span className="text-xs hidden md:inline">Clear Chat</span>
-              </Button>
-              <div className="w-px h-4 bg-zinc-800 mx-1" />
-              <div className="flex items-center gap-2 px-2 py-1 rounded-lg bg-zinc-900/30 border border-zinc-800/50">
-                <div className="flex items-center gap-1.5">
-                  <Search className={cn("w-3.5 h-3.5 transition-colors", useSearch ? "text-blue-400" : "text-zinc-500")} />
-                  <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">Search</span>
-                </div>
-                <Switch 
-                  size="sm"
-                  checked={useSearch} 
-                  onCheckedChange={setUseSearch}
-                  className="data-checked:bg-blue-500"
-                />
-              </div>
-              <div className="flex items-center gap-2 px-2 py-1 rounded-lg bg-zinc-900/30 border border-zinc-800/50">
-                <div className="flex items-center gap-1.5">
-                  <MapPin className={cn("w-3.5 h-3.5 transition-colors", useMaps ? "text-green-400" : "text-zinc-500")} />
-                  <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">Maps</span>
-                </div>
-                <Switch 
-                  size="sm"
-                  checked={useMaps} 
-                  onCheckedChange={setUseMaps}
-                  className="data-checked:bg-green-500"
-                />
-              </div>
-              <div className="w-px h-4 bg-zinc-800 mx-1" />
-              <Button 
-                variant="ghost" 
-                size="sm" 
-                onClick={toggleParams}
-                className={cn(
-                  "gap-2 transition-all duration-300", 
-                  isParamsOpen ? "text-purple-400 bg-purple-400/10" : "text-zinc-500",
-                  isSettingsAnimating && "text-purple-400 scale-110"
-                )}
-                title="Model Parameters"
-              >
-                <motion.div
-                  animate={isSettingsAnimating ? { rotate: 180 } : { rotate: 0 }}
-                  transition={{ duration: 0.5 }}
-                >
-                  <Settings className="w-4 h-4" />
-                </motion.div>
-                <span className="text-xs">Params</span>
-              </Button>
-              {onOpenSettings && (
-                <>
-                  <div className="w-px h-4 bg-zinc-800 mx-1" />
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={onOpenSettings}
-                    className="gap-1.5 text-zinc-400 hover:text-purple-300 hover:bg-purple-500/10 text-xs transition-colors"
-                    title="Configure AI Providers & System Settings"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-purple-400" />
-                    <span className="font-medium">Providers</span>
-                  </Button>
-                </>
-              )}
-            </div>
 
-            {/* Mobile Actions: Labeled Params & Providers on top row */}
-            <div className="flex md:hidden items-center gap-1 shrink-0">
-              <Button 
-                variant="ghost" 
-                size="sm" 
-                onClick={toggleParams}
-                className={cn("h-7 px-2 text-[10px] gap-1", isParamsOpen ? "text-purple-400 bg-purple-400/10" : "text-zinc-400")}
-                title="Model Parameters (Temperature, Top P, Top K)"
-              >
-                <Settings className="w-3.5 h-3.5" />
-                <span>Params</span>
-              </Button>
-              {onOpenSettings && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={onOpenSettings}
-                  className="h-7 px-2 text-[10px] gap-1 text-zinc-400 hover:text-purple-300"
-                  title="Configure AI Providers & Keys"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-purple-400" />
-                  <span>Providers</span>
-                </Button>
+              {isTopMenuOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30"
+                    onClick={() => setIsTopMenuOpen(false)}
+                  />
+                  <div className="absolute right-0 mt-1.5 w-48 rounded-xl bg-zinc-900 border border-zinc-800 shadow-2xl py-1.5 z-40">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsTopMenuOpen(false);
+                        setIsParamsOpen(true);
+                      }}
+                      className="w-full px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-800 flex items-center justify-between"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Settings className="w-3.5 h-3.5 text-purple-400" />
+                        <span>Params</span>
+                      </span>
+                      <span className="text-[10px] text-zinc-500 font-mono uppercase">{responseSpeed}</span>
+                    </button>
+                    {onOpenSettings && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsTopMenuOpen(false);
+                          onOpenSettings();
+                        }}
+                        className="w-full px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-800 flex items-center gap-2"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                        <span>Providers</span>
+                      </button>
+                    )}
+                  </div>
+                </>
               )}
             </div>
           </div>
 
-          {liveModelFallbackWarning && (
-            <div className="px-2.5 py-1 rounded-lg bg-amber-950/40 border border-amber-500/30 text-[10px] text-amber-300 flex items-center justify-between gap-2">
-              <span>{liveModelFallbackWarning}</span>
-              <button
-                type="button"
-                onClick={() => setLiveModelFallbackWarning(null)}
-                className="text-amber-400 hover:text-amber-200"
-                title="Dismiss warning"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            </div>
-          )}
+          {/* Row 2: Model Picker + Horizontally Scrollable Action Chips (No overlap at 360px) */}
+          <div className="flex items-center gap-2 overflow-x-auto flex-nowrap pb-1 pt-0.5 no-scrollbar w-full text-xs">
+            {/* Model Picker */}
+            <Select value={selectedModelId} onValueChange={handleModelChange}>
+              <SelectTrigger className="h-7 bg-zinc-900 border-zinc-700/80 text-[10px] font-bold text-zinc-200 tracking-wider w-fit max-w-[200px] px-2.5 rounded-lg shrink-0 shadow-sm hover:border-zinc-500 transition-colors">
+                <div className="flex items-center gap-1.5 truncate">
+                  <span className={cn(
+                    "w-1.5 h-1.5 rounded-full shrink-0",
+                    activeProvider === 'gemini' ? "bg-purple-400 animate-pulse" :
+                    activeProvider === 'openai' ? "bg-emerald-400" :
+                    activeProvider === 'anthropic' ? "bg-amber-400" :
+                    activeProvider === 'custom' ? "bg-blue-400" : "bg-cyan-400"
+                  )} />
+                  <span className="text-[9px] font-extrabold uppercase text-zinc-400 tracking-wider shrink-0">
+                    {activeProviderMeta?.name ? activeProviderMeta.name.split(' ')[0] : activeProvider}:
+                  </span>
+                  <span className="truncate">
+                    {availableChatModels.find(m => m.id === selectedModelId)?.name?.split('(')[0]?.trim() || selectedModelId}
+                  </span>
+                </div>
+              </SelectTrigger>
+              <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100 max-h-80">
+                <div className="px-2 py-1 text-[9px] font-bold text-zinc-400 uppercase tracking-wider border-b border-zinc-800/60 mb-1">
+                  {activeProviderMeta?.name || activeProvider} Models
+                </div>
+                {availableChatModels.map(m => (
+                  <SelectItem key={m.id} value={m.id} className="text-xs">
+                    {m.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
 
-          {/* Mobile Secondary Controls Bar (Horizontal scrolling so Maps chip is always reachable) */}
-          <div className="flex md:hidden items-center gap-2 overflow-x-auto flex-nowrap pb-1 pt-0.5 no-scrollbar w-full text-xs">
-            {/* Mobile Content Mode Pill */}
+            {/* Content-Mode Chip */}
             <div className="flex items-center p-0.5 rounded-lg bg-zinc-900 border border-zinc-800 shrink-0">
               <button
                 type="button"
@@ -1703,8 +1600,9 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                     ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
                     : "text-zinc-400 hover:text-zinc-200"
                 )}
-                title="SFW Mode"
+                title="SFW Mode: Everyday conversational companionship"
               >
+                <ShieldCheck className="w-2.5 h-2.5 text-emerald-400" />
                 <span>SFW</span>
               </button>
               <button
@@ -1716,18 +1614,18 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                     ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
                     : "text-zinc-400 hover:text-zinc-200"
                 )}
-                title="Mature 18+ Mode"
+                title="Mature 18+ Mode: Adult conversations, romance, intimacy & consensual roleplay"
               >
                 <Flame className="w-2.5 h-2.5 text-rose-400" />
                 <span>18+</span>
               </button>
             </div>
 
-            {/* Mobile Persona Trigger (Persona Modal only) */}
+            {/* Persona Chip */}
             <button
               type="button"
               onClick={() => setIsPersonaModalOpen(true)}
-              className="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-200 flex items-center gap-1 shrink-0"
+              className="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-[11px] text-zinc-200 flex items-center gap-1 shrink-0"
               title="Manage Companion Identity & Persona"
             >
               <span>{IDENTITIES[companionIdentity]?.avatar || '👩'}</span>
@@ -1735,18 +1633,18 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
               <span className="text-zinc-500 text-[10px]">({UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || selectedPersonaId})</span>
             </button>
 
-            {/* Mobile Chat Voice Trigger (Chat Voice Modal only) */}
+            {/* Chat Voice Chip */}
             <button
               type="button"
               onClick={() => setIsChatVoiceModalOpen(true)}
-              className="h-7 px-2 rounded-lg bg-zinc-900 border border-indigo-500/30 text-[11px] text-indigo-300 flex items-center gap-1 shrink-0"
+              className="h-7 px-2 rounded-lg bg-zinc-900 border border-indigo-500/30 hover:border-indigo-500/60 text-[11px] text-indigo-300 flex items-center gap-1 shrink-0"
               title="Configure Text Chat Voice, Accent & Tone"
             >
               <Volume2 className="w-3 h-3 text-indigo-400" />
               <span>Voice: {OPEN_VOICE_POOL.find(v => v.id === chatVoiceId)?.name || chatVoiceId}</span>
             </button>
 
-            {/* Mobile Spoken Replies Toggle */}
+            {/* TTS Chip */}
             <button
               type="button"
               onClick={() => {
@@ -1754,7 +1652,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                 setIsChatSpeechActive(next);
                 setChatSpeechEnabled(next);
                 if (!next) {
-                  stopSpeaking();
+                  stopSpeaking('User muted TTS chip');
                 }
                 toast.success(next ? "Voice enabled" : "Voice muted");
               }}
@@ -1762,41 +1660,56 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                 "px-2 h-7 rounded-lg border text-[10px] flex items-center gap-1 shrink-0",
                 isChatSpeechActive ? "text-indigo-400 bg-indigo-500/10 border-indigo-500/30" : "text-zinc-400 border-zinc-800"
               )}
-              title={isChatSpeechActive ? "Mute spoken replies" : "Enable spoken replies"}
+              title="Automatically speak assistant replies aloud in Text Chat"
             >
               {isChatSpeechActive ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
               <span>{isChatSpeechActive ? "TTS On" : "TTS Off"}</span>
             </button>
 
-            <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-900/50 border border-zinc-800 shrink-0" title="Toggle Google Search Grounding">
+            {/* Search Grounding Chip */}
+            <div
+              className="flex items-center gap-1.5 px-2 h-7 rounded-lg bg-zinc-900/60 border border-zinc-800 shrink-0"
+              title="Grounds replies with live Google Search web results (Gemini models)"
+            >
               <Search className={cn("w-3 h-3", useSearch ? "text-blue-400" : "text-zinc-500")} />
-              <span className="text-[10px] text-zinc-400 font-medium">Search</span>
+              <span className="text-[10px] text-zinc-300 font-medium">Search</span>
               <Switch size="sm" checked={useSearch} onCheckedChange={setUseSearch} className="scale-75 data-checked:bg-blue-500" />
             </div>
 
-            <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-900/50 border border-zinc-800 shrink-0" title="Toggle Google Maps Grounding">
+            {/* Maps Grounding Chip */}
+            <div
+              className="flex items-center gap-1.5 px-2 h-7 rounded-lg bg-zinc-900/60 border border-zinc-800 shrink-0"
+              title="Grounds replies with Google Maps place and location data (Gemini models)"
+            >
               <MapPin className={cn("w-3 h-3", useMaps ? "text-green-400" : "text-zinc-500")} />
-              <span className="text-[10px] text-zinc-400 font-medium">Maps</span>
+              <span className="text-[10px] text-zinc-300 font-medium">Maps</span>
               <Switch size="sm" checked={useMaps} onCheckedChange={setUseMaps} className="scale-75 data-checked:bg-green-500" />
             </div>
 
+            {/* Conversation Context Chip (formerly Single/Multi) */}
             <Button 
               variant="ghost" 
               size="sm" 
               onClick={() => setIsMultiTurn(!isMultiTurn)}
-              className={cn("h-7 px-2 text-[10px] font-medium shrink-0 gap-1 rounded-lg", isMultiTurn ? "text-purple-400 bg-purple-400/10" : "text-zinc-400")}
-              title={isMultiTurn ? "Multi-turn conversation" : "Single-turn conversation"}
+              className={cn(
+                "h-7 px-2 text-[10px] font-medium shrink-0 gap-1 rounded-lg border",
+                isMultiTurn
+                  ? "text-purple-300 bg-purple-500/10 border-purple-500/30"
+                  : "text-zinc-400 bg-zinc-900/60 border-zinc-800"
+              )}
+              title="Full Context sends earlier messages in this chat; 1-Turn sends only your latest message statelessly"
             >
               {isMultiTurn ? <MessagesSquare className="w-3 h-3" /> : <MessageSquare className="w-3 h-3" />}
-              <span>{isMultiTurn ? "Multi" : "Single"}</span>
+              <span>{isMultiTurn ? "Context: Full" : "Context: 1-Turn"}</span>
             </Button>
 
+            {/* Clear Chat Chip */}
             <Button 
               variant="ghost" 
               size="sm" 
               onClick={() => setIsClearDialogOpen(true)}
-              className="h-7 px-2 text-[10px] font-medium text-zinc-500 hover:text-red-400 shrink-0 gap-1 rounded-lg"
-              title="Clear Chat History"
+              className="h-7 px-2 text-[10px] font-medium text-zinc-400 hover:text-red-400 shrink-0 gap-1 rounded-lg border border-zinc-800 bg-zinc-900/60"
+              title="Clear all messages in the current chat session"
             >
               <Trash2 className="w-3 h-3" />
               <span>Clear</span>
@@ -1804,112 +1717,147 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
           </div>
         </header>
 
+      {/* Params Modal / Bottom Sheet (Collapsed by default, never pushes chat area) */}
       <AnimatePresence>
         {isParamsOpen && (
-          <motion.div
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 'auto', opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            className="border-b border-zinc-800 bg-zinc-900/30 backdrop-blur-md overflow-hidden"
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => setIsParamsOpen(false)}
           >
-            <div className="p-6 grid grid-cols-1 md:grid-cols-3 gap-8 max-w-5xl mx-auto">
-              <div className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <Tooltip>
-                    <TooltipTrigger>
-                      <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest cursor-help border-b border-dotted border-zinc-700 pb-0.5">
-                        Temperature
-                      </label>
-                    </TooltipTrigger>
-                    <TooltipContent side="top" className="max-w-xs p-3 bg-zinc-900 border border-zinc-800 shadow-2xl">
-                      <div className="space-y-1.5">
-                        <p className="font-bold text-purple-400">Randomness & Creativity</p>
-                        <p className="text-zinc-400 leading-relaxed">
-                          Higher values (e.g., 1.0+) make output more diverse and creative, but potentially less coherent. 
-                          Lower values (e.g., 0.2) make it more deterministic and focused.
-                        </p>
-                      </div>
-                    </TooltipContent>
-                  </Tooltip>
-                  <span className="text-xs font-mono text-purple-400 bg-purple-400/10 px-2 py-0.5 rounded">{temperature.toFixed(2)}</span>
+            <motion.div
+              initial={{ y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 40, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-lg bg-zinc-900 border-t sm:border border-zinc-800 rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[85dvh] flex flex-col"
+            >
+              <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between bg-zinc-900/95">
+                <div className="flex items-center gap-2">
+                  <Settings className="w-4 h-4 text-purple-400" />
+                  <h3 className="text-sm font-semibold text-zinc-100">Model Generation Parameters</h3>
                 </div>
-                <Slider 
-                  value={[temperature]} 
-                  onValueChange={(v) => setTemperature(v[0])} 
-                  min={0} 
-                  max={2} 
-                  step={0.01} 
-                />
-                <p className="text-[10px] text-zinc-500 leading-relaxed">
-                  Controls randomness. Higher values make output more creative but less predictable.
-                </p>
+                <button
+                  type="button"
+                  onClick={() => setIsParamsOpen(false)}
+                  className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
+                  aria-label="Close parameters"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
 
-              <div className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <Tooltip>
-                    <TooltipTrigger>
-                      <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest cursor-help border-b border-dotted border-zinc-700 pb-0.5">
-                        Top P
+              <div className="p-4 sm:p-5 space-y-5 overflow-y-auto">
+                {/* Response Speed Selector (Shown only when the selected model supports thinking/reasoning control) */}
+                {doesModelSupportResponseSpeed(selectedModelId, activeProvider) && (
+                  <div className="space-y-2 pb-4 border-b border-zinc-800">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                        Response speed
                       </label>
-                    </TooltipTrigger>
-                    <TooltipContent side="top" className="max-w-xs p-3 bg-zinc-900 border border-zinc-800 shadow-2xl">
-                      <div className="space-y-1.5">
-                        <p className="font-bold text-blue-400">Nucleus Sampling</p>
-                        <p className="text-zinc-400 leading-relaxed">
-                          Only tokens with a cumulative probability exceeding P are considered. 
-                          It helps balance diversity and quality by cutting off the "long tail" of low-probability tokens.
-                        </p>
-                      </div>
-                    </TooltipContent>
-                  </Tooltip>
-                  <span className="text-xs font-mono text-blue-400 bg-blue-400/10 px-2 py-0.5 rounded">{topP.toFixed(2)}</span>
+                      <span className="text-[11px] font-mono text-indigo-300 bg-indigo-500/10 border border-indigo-500/20 px-2 py-0.5 rounded capitalize">
+                        {responseSpeed}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      Controls how fast the model answers: Low is fastest (minimal thinking), Medium is balanced, High uses maximum reasoning depth.
+                    </p>
+                    <div className="grid grid-cols-3 gap-2 pt-1">
+                      {(['low', 'medium', 'high'] as ResponseSpeedLevel[]).map((lvl) => {
+                        const active = responseSpeed === lvl;
+                        return (
+                          <button
+                            key={lvl}
+                            type="button"
+                            onClick={() => handleResponseSpeedChange(lvl)}
+                            className={cn(
+                              "py-2 px-3 rounded-xl border text-xs font-semibold capitalize transition flex flex-col items-center gap-0.5",
+                              active
+                                ? "bg-indigo-600/25 border-indigo-500 text-white shadow-sm"
+                                : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
+                            )}
+                          >
+                            <span>{lvl}</span>
+                            <span className="text-[9px] font-normal opacity-75">
+                              {lvl === 'low' ? 'Fastest' : lvl === 'medium' ? 'Balanced' : 'Deep Thinking'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
+                      Temperature
+                    </label>
+                    <span className="text-xs font-mono text-purple-400 bg-purple-400/10 px-2 py-0.5 rounded">{temperature.toFixed(2)}</span>
+                  </div>
+                  <Slider 
+                    value={[temperature]} 
+                    onValueChange={(v) => setTemperature(v[0])} 
+                    min={0} 
+                    max={2} 
+                    step={0.01} 
+                  />
+                  <p className="text-[10px] text-zinc-500">
+                    Controls randomness. Higher values make output more creative; lower values make it more focused.
+                  </p>
                 </div>
-                <Slider 
-                  value={[topP]} 
-                  onValueChange={(v) => setTopP(v[0])} 
-                  min={0} 
-                  max={1} 
-                  step={0.01} 
-                />
-                <p className="text-[10px] text-zinc-500 leading-relaxed">
-                  Nucleus sampling. Only considers tokens whose cumulative probability exceeds P.
-                </p>
+
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
+                      Top P
+                    </label>
+                    <span className="text-xs font-mono text-blue-400 bg-blue-400/10 px-2 py-0.5 rounded">{topP.toFixed(2)}</span>
+                  </div>
+                  <Slider 
+                    value={[topP]} 
+                    onValueChange={(v) => setTopP(v[0])} 
+                    min={0} 
+                    max={1} 
+                    step={0.01} 
+                  />
+                  <p className="text-[10px] text-zinc-500">
+                    Nucleus sampling. Only considers tokens whose cumulative probability exceeds P.
+                  </p>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
+                      Top K
+                    </label>
+                    <span className="text-xs font-mono text-green-400 bg-green-400/10 px-2 py-0.5 rounded">{topK}</span>
+                  </div>
+                  <Slider 
+                    value={[topK]} 
+                    onValueChange={(v) => setTopK(v[0])} 
+                    min={1} 
+                    max={100} 
+                    step={1} 
+                  />
+                  <p className="text-[10px] text-zinc-500">
+                    Limits the model to the top K most likely tokens at each step.
+                  </p>
+                </div>
               </div>
 
-              <div className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <Tooltip>
-                    <TooltipTrigger>
-                      <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest cursor-help border-b border-dotted border-zinc-700 pb-0.5">
-                        Top K
-                      </label>
-                    </TooltipTrigger>
-                    <TooltipContent side="top" className="max-w-xs p-3 bg-zinc-900 border border-zinc-800 shadow-2xl">
-                      <div className="space-y-1.5">
-                        <p className="font-bold text-green-400">Token Filtering</p>
-                        <p className="text-zinc-400 leading-relaxed">
-                          Limits the model to only consider the top K most likely tokens at each step. 
-                          A lower K (e.g., 10) makes the output more predictable; a higher K (e.g., 100) allows for more variety.
-                        </p>
-                      </div>
-                    </TooltipContent>
-                  </Tooltip>
-                  <span className="text-xs font-mono text-green-400 bg-blue-400/10 px-2 py-0.5 rounded">{topK}</span>
-                </div>
-                <Slider 
-                  value={[topK]} 
-                  onValueChange={(v) => setTopK(v[0])} 
-                  min={1} 
-                  max={100} 
-                  step={1} 
-                />
-                <p className="text-[10px] text-zinc-500 leading-relaxed">
-                  Only considers the top K most likely tokens for each step.
-                </p>
+              <div className="px-4 py-3 border-t border-zinc-800 bg-zinc-900/95 flex justify-end">
+                <Button
+                  size="sm"
+                  onClick={() => setIsParamsOpen(false)}
+                  className="bg-purple-600 hover:bg-purple-500 text-white text-xs rounded-xl px-5"
+                >
+                  Close
+                </Button>
               </div>
-            </div>
-          </motion.div>
+            </motion.div>
+          </div>
         )}
       </AnimatePresence>
 

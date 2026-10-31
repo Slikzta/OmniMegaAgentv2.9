@@ -31,6 +31,16 @@ function notifyListeners() {
 }
 
 /**
+ * Derives a clean ~40-character chat session title from the first user message.
+ */
+export function deriveChatTitleFromMessage(text: string, maxLen: number = 40): string {
+  const cleaned = (text || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'New Chat';
+  if (cleaned.length <= maxLen) return cleaned;
+  return cleaned.slice(0, maxLen).trim() + '...';
+}
+
+/**
  * Loads all stored chat sessions metadata from localStorage.
  */
 export function getStoredChatSessions(): ChatSessionMeta[] {
@@ -41,7 +51,7 @@ export function getStoredChatSessions(): ChatSessionMeta[] {
       // Default initial session
       const defaultSession: ChatSessionMeta = {
         id: 'global-session',
-        title: 'Neural Chat',
+        title: 'New Chat',
         timestamp: Date.now(),
       };
       return [defaultSession];
@@ -49,9 +59,9 @@ export function getStoredChatSessions(): ChatSessionMeta[] {
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) && parsed.length > 0
       ? parsed
-      : [{ id: 'global-session', title: 'Neural Chat', timestamp: Date.now() }];
+      : [{ id: 'global-session', title: 'New Chat', timestamp: Date.now() }];
   } catch {
-    return [{ id: 'global-session', title: 'Neural Chat', timestamp: Date.now() }];
+    return [{ id: 'global-session', title: 'New Chat', timestamp: Date.now() }];
   }
 }
 
@@ -109,18 +119,23 @@ export function saveStoredMessages(sessionId: string, messages: ChatMessage[]) {
   try {
     localStorage.setItem(`${STORAGE_KEY_PREFIX_MSGS}${sessionId}`, JSON.stringify(messages));
     
+    const firstUserMsg = messages.find((m) => m.role === 'user' && m.content?.trim());
+    const autoDerivedTitle = firstUserMsg ? deriveChatTitleFromMessage(firstUserMsg.content, 40) : null;
+
     // Ensure this session exists in sessions list metadata
     const sessions = getStoredChatSessions();
     const existingIdx = sessions.findIndex((s) => s.id === sessionId);
-    let sessionTitle = 'Neural Chat';
+    let sessionTitle = 'New Chat';
     if (existingIdx >= 0) {
       sessions[existingIdx].timestamp = Date.now();
-      sessionTitle = sessions[existingIdx].title || 'Neural Chat';
+      const currentTitle = sessions[existingIdx].title || 'New Chat';
+      if ((currentTitle === 'New Chat' || currentTitle === 'Neural Chat') && autoDerivedTitle) {
+        sessions[existingIdx].title = autoDerivedTitle;
+      }
+      sessionTitle = sessions[existingIdx].title;
       saveStoredChatSessions(sessions);
     } else {
-      sessionTitle = messages[0]?.content
-        ? messages[0].content.slice(0, 30) + (messages[0].content.length > 30 ? '...' : '')
-        : 'Neural Chat';
+      sessionTitle = autoDerivedTitle || 'New Chat';
       sessions.unshift({
         id: sessionId,
         title: sessionTitle,
@@ -185,7 +200,7 @@ export function deleteStoredSession(sessionId: string): string {
   if (sessions.length === 0) {
     const fallback: ChatSessionMeta = {
       id: 'global-session',
-      title: 'Neural Chat',
+      title: 'New Chat',
       timestamp: Date.now(),
     };
     sessions = [fallback];

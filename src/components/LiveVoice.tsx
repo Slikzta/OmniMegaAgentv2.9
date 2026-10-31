@@ -35,6 +35,7 @@ import {
   getActiveVoiceForCurrentPersona,
   getVoiceForPersona,
   getLiveVoiceConfig,
+  resolveAndBuildLiveSetupPayload,
   migrateVoiceConfigs,
   UNIFIED_PERSONAS,
   IDENTITIES,
@@ -1015,10 +1016,13 @@ export default function LiveVoice() {
     const persona = SIERRA_PERSONAS.find(p => p.id === personaId);
     if (!persona) return;
     setSelectedPersona(personaId);
-    setSelectedVoice(persona.voiceName as LiveVoiceName);
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('sierra_selected_persona', personaId);
     }
+    const liveCfg = getLiveVoiceConfig(personaId as PersonaId, companionIdentity);
+    setSelectedVoice(liveCfg.voiceId);
+    setLiveAccent(liveCfg.accent);
+    setLiveTone(liveCfg.tone);
     setIsPersonaModalOpen(false);
     toast.success(`Switched persona to ${persona.name}`);
     restartLiveSessionIfActive();
@@ -1633,22 +1637,29 @@ export default function LiveVoice() {
           const identity = getActiveIdentity();
           const activePersonaId = getActivePersonaId();
           const activeLanguage = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
-          
-          // Determine Live voice config (independent per identity + persona)
-          const liveCfg = getLiveVoiceConfig(activePersonaId, identity);
-          let activeVoice: LiveVoiceName = liveCfg.voiceId;
-          if (!SUPPORTED_LIVE_VOICES.includes(activeVoice as LiveVoiceName)) {
-            const personaConfig = UNIFIED_PERSONAS[activePersonaId] || UNIFIED_PERSONAS.classy;
-            activeVoice = identity === 'tyler' ? personaConfig.defaultVoiceMale : personaConfig.defaultVoiceFemale;
-          }
-
           const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
+
+          // Resolve Live voice strictly from saved Live voice config for current identity + persona
+          const {
+            savedConfigVoice,
+            sentVoiceName: activeVoice,
+            liveConfig: liveCfg,
+          } = resolveAndBuildLiveSetupPayload({
+            model: formattedModel,
+            identity,
+            personaId: activePersonaId,
+            contentMode: activeMode,
+            languageCode: activeLanguage,
+            customDirectives,
+          });
+          setSelectedVoice(activeVoice);
+
           const identityName = identity === 'tyler' ? 'Tyler' : 'Sierra';
 
           logSessionStartSummary('Live', identity, activePersonaId, activeMode, activeVoice);
           addDebugLog(
             'LiveWS:VoiceConfig',
-            `[LiveVoiceConfig] identity=${identity}, persona=${activePersonaId}, voice="${activeVoice}", accent="${liveCfg.accent || 'default'}", tone="${liveCfg.tone || 'natural'}"`
+            `[LiveVoiceConfig] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${activeVoice}" | identity=${identity}, persona=${activePersonaId}, accent="${liveCfg.accent || 'default'}", tone="${liveCfg.tone || 'natural'}"`
           );
 
           const voiceStyleDirective = buildVoiceStyleDirective(liveCfg.accent, liveCfg.tone, activeLanguage);
@@ -3755,31 +3766,29 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
         </div>
       )}
 
-      {/* TOP HEADER CONTROLS BAR (Fixed, never scrolls, safe-area aware) */}
+      {/* TOP HEADER CONTROLS BAR (Wraps cleanly onto multiple lines on narrow phones so all 8 controls + Log are always reachable) */}
       <div className="w-full max-w-lg mx-auto relative z-20 shrink-0 px-2 space-y-1.5 text-center">
-        {/* Top Badges & Actions */}
-        <div className="w-full flex items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1.5">
-            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 border border-zinc-800 shadow-sm">
+        {/* Top Badges & Actions (flex-wrap ensures nothing is pushed off-screen at 360px) */}
+        <div className="w-full flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex flex-wrap items-center gap-1">
+            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 border border-zinc-800 shadow-sm shrink-0">
               <Sparkles className="w-3 h-3 text-purple-400" />
               <span className="text-[9.5px] font-bold text-zinc-300 uppercase tracking-wider">{currentIdentityObj.name} Live</span>
             </div>
             <span className={cn(
-              "text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border",
+              "text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border shrink-0",
               contentMode === 'mature' 
                 ? "bg-rose-500/15 border-rose-500/40 text-rose-300" 
                 : "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
             )}>
               {contentMode === 'mature' ? '18+ Mature' : 'SFW'}
             </span>
-          </div>
 
-          <div className="flex items-center gap-1">
             {/* Persona Picker Trigger (Persona Modal only) */}
             <button
               type="button"
               onClick={() => setIsPersonaModalOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-purple-500/30 text-[10px] font-semibold text-purple-300 shadow-sm active:scale-95 transition-all"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-purple-500/30 text-[10px] font-semibold text-purple-300 shadow-sm active:scale-95 transition-all shrink-0"
               title="Choose Companion Identity & Persona"
             >
               <span>{currentIdentityObj.avatar}</span>
@@ -3791,7 +3800,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
             <button
               type="button"
               onClick={() => setIsVoiceModalOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all shrink-0"
               title="Configure Live Voice, Accent & Tone"
             >
               <Volume2 className="w-3 h-3 text-indigo-400" />
@@ -3802,7 +3811,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
             <button
               type="button"
               onClick={() => setIsLanguageModalOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all shrink-0"
               title="Lock Spoken Language"
             >
               <span>{currentLangObj.flag}</span>
@@ -3814,7 +3823,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
               type="button"
               onClick={toggleCamera}
               className={cn(
-                "p-1.5 rounded-full border text-[10px] transition-all shadow-sm active:scale-95",
+                "p-1.5 rounded-full border text-[10px] transition-all shadow-sm active:scale-95 shrink-0",
                 isCameraActive 
                   ? "bg-purple-600 border-purple-400 text-white animate-pulse" 
                   : "bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-zinc-200"
@@ -3829,7 +3838,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
               type="button"
               onClick={toggleScreenShare}
               className={cn(
-                "p-1.5 rounded-full border text-[10px] transition-all shadow-sm active:scale-95",
+                "p-1.5 rounded-full border text-[10px] transition-all shadow-sm active:scale-95 shrink-0",
                 isScreenShareActive 
                   ? "bg-indigo-600 border-indigo-400 text-white animate-pulse" 
                   : "bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-zinc-200"
@@ -3839,11 +3848,11 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
               {isScreenShareActive ? <Monitor className="w-3.5 h-3.5" /> : <MonitorOff className="w-3.5 h-3.5" />}
             </button>
 
-            {/* Debug Log Trigger */}
+            {/* Debug Log Trigger (Always visible and reachable) */}
             <button
               type="button"
               onClick={() => setIsDebugLogOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-amber-500/30 text-[10px] font-semibold text-amber-300 transition-all shadow-sm active:scale-95"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-amber-500/30 text-[10px] font-semibold text-amber-300 transition-all shadow-sm active:scale-95 shrink-0 ml-auto"
               title="Open Diagnostic Pipeline Logs"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />

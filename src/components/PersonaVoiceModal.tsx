@@ -213,6 +213,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
   const handleLiveAccentSelect = (accent: string) => {
     setLiveAccent(accent);
     const updated = setLiveVoiceConfig({ accent }, selectedPersonaId, selectedIdentity);
+    setLiveVoiceId(updated.voiceId);
     onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
     onLiveVoiceConfigChanged?.(updated);
   };
@@ -220,6 +221,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
   const handleLiveToneSelect = (tone: string) => {
     setLiveTone(tone);
     const updated = setLiveVoiceConfig({ tone }, selectedPersonaId, selectedIdentity);
+    setLiveVoiceId(updated.voiceId);
     onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
     onLiveVoiceConfigChanged?.(updated);
   };
@@ -268,12 +270,16 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
   const handleChatAccentSelect = (accent: string) => {
     setChatAccent(accent);
     const updated = setChatVoiceConfig({ accent }, selectedPersonaId, selectedIdentity);
+    setChatVoiceId(updated.voiceId);
+    onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
     onChatVoiceConfigChanged?.(updated);
   };
 
   const handleChatToneSelect = (tone: string) => {
     setChatTone(tone);
     const updated = setChatVoiceConfig({ tone }, selectedPersonaId, selectedIdentity);
+    setChatVoiceId(updated.voiceId);
+    onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
     onChatVoiceConfigChanged?.(updated);
   };
 
@@ -283,18 +289,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
       const updated = setChatVoiceConfig({ voiceId: voice.id }, selectedPersonaId, selectedIdentity);
       onChanged?.(selectedIdentity, selectedPersonaId, voice.id);
       onChatVoiceConfigChanged?.(updated);
-
-      setProbingVoiceId(voice.id);
-      const res = await probeVoice(voice);
-      setProbingVoiceId(null);
-
-      if (!res.ok) {
-        setVoiceNotice(
-          `"${voice.name}" is currently unavailable on this device (${res.error || 'Playback error'}). A fallback voice will be used.`
-        );
-      } else {
-        setVoiceNotice(null);
-      }
+      setVoiceNotice(null);
     },
     [selectedPersonaId, selectedIdentity, onChanged, onChatVoiceConfigChanged]
   );
@@ -309,24 +304,21 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     setPreviewingVoiceId(voice.id);
     setVoiceNotice(null);
 
-    if (mode === 'chat-voice' && chatProvider === 'native') {
-      const probeRes = await probeVoice(voice);
-      if (!probeRes.ok) {
-        setVoiceNotice(`"${voice.name}" failed verification: ${probeRes.error || 'Device synthesis unavailable'}`);
-        setPreviewingVoiceId(null);
-        return;
-      }
-    }
-
     const identityName = selectedIdentity === 'tyler' ? 'Tyler' : 'Sierra';
-    const sampleText = `Hi, I'm ${identityName}. I'm ready to talk with you in the ${UNIFIED_PERSONAS[selectedPersonaId]?.name || 'Classy'} style.`;
+    const sampleText = `Hi, I'm ${identityName}, speaking in the ${voice.name} voice with ${chatAccent} accent and ${chatTone} tone.`;
 
     const playRes = await testVoicePlayback(
       voice.id,
       sampleText,
       selectedIdentity,
       selectedPersonaId,
-      mode === 'live-voice' ? 'native' : chatProvider
+      {
+        provider: mode === 'live-voice' ? 'native' : chatProvider,
+        speed: chatSpeed,
+        pitch: chatPitch,
+        accent: mode === 'live-voice' ? liveAccent : chatAccent,
+        tone: mode === 'live-voice' ? liveTone : chatTone,
+      }
     );
     setPreviewingVoiceId(null);
 
@@ -533,19 +525,20 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
           {mode === 'live-voice' && (
             <>
               <div className="p-2.5 rounded-xl bg-purple-950/20 border border-purple-500/20 text-[11px] text-purple-200">
-                These settings apply only to <strong>Gemini Live</strong> real-time voice sessions for{' '}
-                <strong>{IDENTITIES[selectedIdentity].name}</strong> ({UNIFIED_PERSONAS[selectedPersonaId]?.name}).
-                Text chat spoken replies use their own separate voice settings.
+                Real-time Gemini Live voice settings for <strong>{IDENTITIES[selectedIdentity].name}</strong> ({UNIFIED_PERSONAS[selectedPersonaId]?.name}).
               </div>
 
-              {/* Accent Selector (Injected into Live Voice Style Directive) */}
+              {/* Accent Selector */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                    Speaking Accent
+                    Accent
                   </label>
                   <span className="text-[10px] text-indigo-300 font-medium">{liveAccent}</span>
                 </div>
+                <p className="text-[10px] text-zinc-500">
+                  Sets regional pronunciation and selects a matching base voice unless you pick one below.
+                </p>
                 <div className="flex flex-wrap gap-1.5">
                   {VOICE_ACCENT_OPTIONS.map((acc) => (
                     <button
@@ -564,14 +557,17 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                 </div>
               </div>
 
-              {/* Tone Selector (Injected into Live Voice Style Directive with Anti-Monotone) */}
+              {/* Tone Selector */}
               <div className="space-y-1.5 pt-2 border-t border-zinc-800">
                 <div className="flex items-center justify-between">
                   <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                    Vocal Tone &amp; Expression
+                    Tone
                   </label>
                   <span className="text-[10px] text-purple-300 font-medium">{liveTone}</span>
                 </div>
+                <p className="text-[10px] text-zinc-500">
+                  Shapes vocal warmth, pacing, and emotional expression during Live sessions.
+                </p>
                 <div className="flex flex-wrap gap-1.5">
                   {VOICE_TONE_OPTIONS.map((tone) => (
                     <button
@@ -594,7 +590,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
               <div className="space-y-2.5 pt-2 border-t border-zinc-800">
                 <div className="flex items-center justify-between">
                   <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                    Gemini Live Voice
+                    Voice
                   </label>
                   <div className="flex items-center gap-1">
                     <span className="text-[10px] text-zinc-500 mr-1 flex items-center gap-1">
@@ -633,9 +629,6 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                         <div className="min-w-0 pr-2 flex-1">
                           <div className="flex items-center gap-1.5 flex-wrap text-xs">
                             <span className="font-semibold text-zinc-100">{voice.name}</span>
-                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-purple-900/60 text-purple-200 border border-purple-700/50 font-semibold">
-                              Gemini Live
-                            </span>
                             {voice.gender && (
                               <span className="text-[9px] px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-300 capitalize">
                                 {voice.gender}
@@ -662,16 +655,15 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
           {mode === 'chat-voice' && (
             <>
               <div className="p-2.5 rounded-xl bg-indigo-950/20 border border-indigo-500/20 text-[11px] text-indigo-200">
-                These settings only affect spoken replies in the <strong>Chat</strong> tab for{' '}
+                Spoken reply settings for the <strong>Chat</strong> tab for{' '}
                 <strong>{IDENTITIES[selectedIdentity].name}</strong> ({UNIFIED_PERSONAS[selectedPersonaId]?.name}).
-                Live voice uses its own separate settings.
               </div>
 
               {/* Spoken Replies On/Off Toggle */}
               <div className="flex items-center justify-between p-3 rounded-xl bg-zinc-950 border border-zinc-800">
                 <div>
                   <span className="text-xs font-semibold text-zinc-100 block">Spoken Chat Replies</span>
-                  <span className="text-[10px] text-zinc-400">Automatically speak assistant replies in Text Chat</span>
+                  <span className="text-[10px] text-zinc-400">Automatically speak assistant replies aloud in Text Chat</span>
                 </div>
                 <button
                   type="button"
@@ -687,10 +679,13 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
               </div>
 
               {/* Provider Selector */}
-              <div className="space-y-2 pt-2 border-t border-zinc-800">
+              <div className="space-y-1.5 pt-2 border-t border-zinc-800">
                 <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  Text Chat Voice Provider
+                  Voice Provider
                 </label>
+                <p className="text-[10px] text-zinc-500">
+                  Choose on-device speech synthesis or OpenRouter HeyGen cloud audio.
+                </p>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
@@ -729,7 +724,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
               </div>
 
               {/* Speed & Pitch Sliders + Reset to Default */}
-              <div className="space-y-3 pt-2 border-t border-zinc-800">
+              <div className="space-y-2.5 pt-2 border-t border-zinc-800">
                 <div className="flex items-center justify-between">
                   <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                     Speed &amp; Pitch
@@ -743,6 +738,9 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                     Reset to default (1.0x)
                   </button>
                 </div>
+                <p className="text-[10px] text-zinc-500">
+                  Adjust speaking rate and vocal pitch for spoken chat replies.
+                </p>
 
                 <div className="grid grid-cols-2 gap-3">
                   <div className="p-2.5 rounded-xl bg-zinc-950 border border-zinc-800 space-y-1.5">
@@ -781,47 +779,52 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
 
               {/* Accent & Tone Chips for Chat Voice */}
               <div className="space-y-2 pt-2 border-t border-zinc-800">
-                {chatProvider === 'openrouter' && (
-                  <p className="text-[10px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 px-2.5 py-1.5 rounded-lg">
-                    Note: OpenRouter HeyGen Voice Turbo uses the Nadine voice and Speed slider; accent and tone chips are not supported by HeyGen&apos;s TTS endpoint and apply only to Native TTS fallback.
+                {chatProvider === 'openrouter' ? (
+                  <p className="text-[10px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 px-2.5 py-2 rounded-lg">
+                    OpenRouter Voice (HeyGen) does not support accent or tone customization; only voice and speed apply.
                   </p>
+                ) : (
+                  <>
+                    <p className="text-[10px] text-zinc-500">
+                      Select regional accent locale and vocal tone; automatically chooses a matching base voice if none was manually picked.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                      <span className="text-zinc-500 mr-1">Accent:</span>
+                      {VOICE_ACCENT_OPTIONS.map((acc) => (
+                        <button
+                          key={acc}
+                          type="button"
+                          onClick={() => handleChatAccentSelect(acc)}
+                          className={`px-2 py-0.5 rounded-full text-[10px] transition ${
+                            chatAccent === acc
+                              ? 'bg-indigo-600 text-white font-semibold'
+                              : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {acc}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                      <span className="text-zinc-500 mr-1">Tone:</span>
+                      {VOICE_TONE_OPTIONS.map((tone) => (
+                        <button
+                          key={tone}
+                          type="button"
+                          onClick={() => handleChatToneSelect(tone)}
+                          className={`px-2 py-0.5 rounded-full text-[10px] transition ${
+                            chatTone === tone
+                              ? 'bg-purple-600 text-white font-semibold'
+                              : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {tone}
+                        </button>
+                      ))}
+                    </div>
+                  </>
                 )}
-
-                <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                  <span className="text-zinc-500 mr-1">Accent:</span>
-                  {VOICE_ACCENT_OPTIONS.map((acc) => (
-                    <button
-                      key={acc}
-                      type="button"
-                      onClick={() => handleChatAccentSelect(acc)}
-                      className={`px-2 py-0.5 rounded-full text-[10px] transition ${
-                        chatAccent === acc
-                          ? 'bg-indigo-600 text-white font-semibold'
-                          : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      {acc}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                  <span className="text-zinc-500 mr-1">Tone:</span>
-                  {VOICE_TONE_OPTIONS.map((tone) => (
-                    <button
-                      key={tone}
-                      type="button"
-                      onClick={() => handleChatToneSelect(tone)}
-                      className={`px-2 py-0.5 rounded-full text-[10px] transition ${
-                        chatTone === tone
-                          ? 'bg-purple-600 text-white font-semibold'
-                          : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      {tone}
-                    </button>
-                  ))}
-                </div>
               </div>
 
               {/* Voice Catalog for Native / Fallback */}
@@ -829,7 +832,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                 <div className="flex items-center justify-between">
                   <div>
                     <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                      {chatProvider === 'openrouter' ? 'Native Fallback Voice' : 'Device Voice Selection'}
+                      Voice
                     </label>
                   </div>
                   <div className="flex items-center gap-1">
@@ -933,8 +936,14 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
             </div>
           )}
 
-          <div className="flex items-center justify-between">
-            {mode !== 'persona' && activeVoiceOption && (
+          <div className="flex items-center justify-between gap-2">
+            {mode === 'live-voice' && (
+              <span className="text-[11px] text-purple-300 bg-purple-950/40 border border-purple-500/30 px-2.5 py-1.5 rounded-xl font-medium">
+                Applies when the session starts
+              </span>
+            )}
+
+            {mode === 'chat-voice' && activeVoiceOption && (
               <button
                 type="button"
                 onClick={() => handleTestVoice(activeVoiceOption)}
@@ -953,6 +962,15 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (mode === 'live-voice') {
+                  const saved = setLiveVoiceConfig(
+                    { voiceId: liveVoiceId, accent: liveAccent, tone: liveTone },
+                    selectedPersonaId,
+                    selectedIdentity
+                  );
+                  onChanged?.(selectedIdentity, selectedPersonaId, saved.voiceId);
+                  onLiveVoiceConfigChanged?.(saved);
+                }
                 stopSpeaking('Closed modal');
                 onClose();
               }}

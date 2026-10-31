@@ -1741,6 +1741,252 @@ test("Independent Live and Chat Voice Configs, One-Time Migration, Voice Style D
   assert.strictEqual(getTtsRate(), 1.0, "Speed/rate must reset to 1.0x");
 });
 
+test("Part 2 & Part 4: Live Voice Setup Payload Exact Match & Accent/Tone Default Base Voice Selection", async () => {
+  const storageMap: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in storageMap ? storageMap[k] : null),
+    setItem: (k: string, v: string) => {
+      storageMap[k] = String(v);
+    },
+    removeItem: (k: string) => {
+      delete storageMap[k];
+    },
+    clear: () => {
+      for (const k of Object.keys(storageMap)) delete storageMap[k];
+    },
+  };
+
+  const {
+    setLiveVoiceConfig,
+    getLiveVoiceConfig,
+    resolveAndBuildLiveSetupPayload,
+    getMatchingBaseVoiceForAccentAndTone,
+  } = await import("../src/lib/persona");
+  const { clearDebugLogs, getDebugLogs } = await import("../src/lib/debugLogStore");
+
+  // 1. Part 4: When user has NOT explicitly picked a voice, accent/tone chips select a matching base voice
+  const freshCfg = getLiveVoiceConfig("classy", "sierra");
+  assert.strictEqual(freshCfg.userSelectedVoice, false);
+
+  const afterFirmTone = setLiveVoiceConfig({ tone: "Firm" }, "classy", "sierra");
+  assert.strictEqual(afterFirmTone.voiceId, "Kore", "Firm tone for Sierra should auto-select Kore when no voice was manually picked");
+  assert.strictEqual(afterFirmTone.userSelectedVoice, false);
+
+  const afterPlayfulTone = setLiveVoiceConfig({ tone: "Upbeat" }, "classy", "sierra");
+  assert.strictEqual(afterPlayfulTone.voiceId, "Aoede", "Upbeat tone for Sierra should auto-select Aoede when no voice was manually picked");
+
+  // Male identity default matching
+  const tylerCalmBritish = getMatchingBaseVoiceForAccentAndTone("British", "Calm", "tyler", "confident");
+  assert.strictEqual(tylerCalmBritish, "Charon", "British + Calm for Tyler should select Charon");
+  const tylerExcitable = getMatchingBaseVoiceForAccentAndTone("Default", "Excitable", "tyler", "dominant");
+  assert.strictEqual(tylerExcitable, "Fenrir", "Excitable tone for Tyler should select Fenrir");
+
+  // 2. Part 2: Once user saves a Live voice, starting a session MUST send that exact voiceName
+  // even if legacy keys or persona defaults exist in localStorage
+  storageMap["sierra_voice_sierra_classy"] = "Aoede"; // legacy key that must NOT override
+  storageMap["sierra_voice_name"] = "Aoede"; // legacy key that must NOT override
+
+  setLiveVoiceConfig({ voiceId: "Puck" }, "classy", "sierra");
+  const savedAfterPick = getLiveVoiceConfig("classy", "sierra");
+  assert.strictEqual(savedAfterPick.voiceId, "Puck");
+  assert.strictEqual(savedAfterPick.userSelectedVoice, true);
+
+  // Changing accent/tone after user picked a voice must preserve the user's chosen voice ("Puck")
+  setLiveVoiceConfig({ accent: "British", tone: "Calm" }, "classy", "sierra");
+  assert.strictEqual(getLiveVoiceConfig("classy", "sierra").voiceId, "Puck");
+
+  clearDebugLogs();
+  const sessionStartResult = resolveAndBuildLiveSetupPayload({
+    identity: "sierra",
+    personaId: "classy",
+    model: "models/gemini-2.0-flash-exp",
+    systemInstruction: "System prompt test",
+  });
+
+  assert.strictEqual(sessionStartResult.savedConfigVoice, "Puck", "savedConfigVoice must match saved Live config");
+  assert.strictEqual(sessionStartResult.sentVoiceName, "Puck", "sentVoiceName must match saved Live config");
+  assert.strictEqual(
+    sessionStartResult.setupMessage.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName,
+    "Puck",
+    "Live WebSocket setup payload must send the exact saved voiceName"
+  );
+
+  // Verify side-by-side log of savedConfigVoice and sentVoiceName
+  const logs = getDebugLogs();
+  const sideBySideLog = logs.find(
+    (l) =>
+      l.stage === "LiveVoice:SessionStart" &&
+      l.detail.includes('savedConfigVoice="Puck"') &&
+      l.detail.includes('sentVoiceName="Puck"')
+  );
+  assert.ok(sideBySideLog, "Must log savedConfigVoice and sentVoiceName side by side at session start");
+});
+
+test("Part 3: Test Voice Uses Selected Provider, Voice, Speed, Pitch, Accent, and Tone", async () => {
+  const {
+    testVoicePlayback,
+    getLastTestVoiceInvocation,
+    computeNativeVoiceParameters,
+    mapAccentToLocale,
+  } = await import("../src/lib/ttsService");
+
+  // 1. Verify accent-to-locale mapping
+  assert.strictEqual(mapAccentToLocale("British"), "en-GB");
+  assert.strictEqual(mapAccentToLocale("Australian"), "en-AU");
+  assert.strictEqual(mapAccentToLocale("Southern US"), "en-US");
+  assert.strictEqual(mapAccentToLocale("Irish"), "en-IE");
+
+  // 2. Verify distinct voice/tone/speed/pitch modulation so voices never sound identical
+  const paramsAoedeUpbeat = computeNativeVoiceParameters({
+    voiceId: "Aoede",
+    identity: "sierra",
+    personaId: "classy",
+    rate: 1.2,
+    pitch: 1.1,
+    accent: "British",
+    tone: "Upbeat",
+    pool: [],
+  });
+  const paramsCharonCalm = computeNativeVoiceParameters({
+    voiceId: "Charon",
+    identity: "tyler",
+    personaId: "confident",
+    rate: 0.85,
+    pitch: 0.9,
+    accent: "American",
+    tone: "Calm",
+    pool: [],
+  });
+
+  assert.strictEqual(paramsAoedeUpbeat.targetLang, "en-GB");
+  assert.strictEqual(paramsCharonCalm.targetLang, "en-US");
+  assert.ok(
+    paramsAoedeUpbeat.effectiveRate > paramsCharonCalm.effectiveRate,
+    `Expected Aoede+Upbeat+1.2x rate (${paramsAoedeUpbeat.effectiveRate}) > Charon+Calm+0.85x rate (${paramsCharonCalm.effectiveRate})`
+  );
+  assert.ok(
+    paramsAoedeUpbeat.effectivePitch > paramsCharonCalm.effectivePitch,
+    `Expected Aoede+Upbeat+1.1x pitch (${paramsAoedeUpbeat.effectivePitch}) > Charon+Calm+0.9x pitch (${paramsCharonCalm.effectivePitch})`
+  );
+
+  // 3. Verify testVoicePlayback records and forwards the selected provider, voiceId, speed, pitch, accent, and tone
+  await testVoicePlayback("Kore", "Testing voice parameters", "sierra", "classy", {
+    provider: "native",
+    speed: 1.35,
+    pitch: 1.15,
+    accent: "Australian",
+    tone: "Firm",
+  });
+
+  const lastCall = getLastTestVoiceInvocation();
+  assert.ok(lastCall, "Last Test Voice invocation must be recorded");
+  assert.strictEqual(lastCall!.voiceId, "Kore");
+  assert.strictEqual(lastCall!.provider, "native");
+  assert.strictEqual(lastCall!.speed, 1.35);
+  assert.strictEqual(lastCall!.pitch, 1.15);
+  assert.strictEqual(lastCall!.accent, "Australian");
+  assert.strictEqual(lastCall!.tone, "Firm");
+});
+
+test("Part 5, Part 7 & Part 8: New Chat Auto-Title, Response Speed Selector, and Chat Toggles", async () => {
+  const storageMap: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in storageMap ? storageMap[k] : null),
+    setItem: (k: string, v: string) => {
+      storageMap[k] = String(v);
+    },
+    removeItem: (k: string) => {
+      delete storageMap[k];
+    },
+    clear: () => {
+      for (const k of Object.keys(storageMap)) delete storageMap[k];
+    },
+  };
+
+  const {
+    getStoredChatSessions,
+    createStoredSession,
+    saveStoredMessages,
+    renameStoredSession,
+    deriveChatTitleFromMessage,
+  } = await import("../src/lib/chatStore");
+
+  const {
+    getResponseSpeed,
+    setResponseSpeed,
+    doesModelSupportResponseSpeed,
+    buildModelThinkingConfig,
+  } = await import("../src/lib/providers");
+
+  // 1. Part 5: Default session title is 'New Chat' (not 'Neural Chat') and auto-titles from first user message (~40 chars)
+  const initialSessions = getStoredChatSessions();
+  assert.strictEqual(initialSessions[0].title, "New Chat");
+
+  const created = createStoredSession();
+  assert.strictEqual(created.title, "New Chat");
+
+  const firstMsg = "Can we design a distributed event-driven architecture for mobile sync?";
+  const expectedTitle = deriveChatTitleFromMessage(firstMsg, 40);
+  assert.ok(expectedTitle.length <= 43, "Auto-derived title should be around 40 characters + ellipsis");
+  assert.strictEqual(expectedTitle, "Can we design a distributed event-driven...");
+
+  saveStoredMessages(created.id, [
+    { id: "1", role: "user", content: firstMsg, timestamp: Date.now() },
+  ]);
+  const updatedSession = getStoredChatSessions().find((s) => s.id === created.id);
+  assert.strictEqual(updatedSession?.title, expectedTitle, "Session must auto-title from the first user message");
+
+  // Still renamable with the pencil
+  renameStoredSession(created.id, "Custom Architecture Plan");
+  assert.strictEqual(
+    getStoredChatSessions().find((s) => s.id === created.id)?.title,
+    "Custom Architecture Plan"
+  );
+
+  // 2. Part 7: Response speed defaults to 'medium', persists in localStorage, checks model support, and maps to thinkingConfig
+  assert.strictEqual(getResponseSpeed(), "medium", "Response speed must default to medium");
+  setResponseSpeed("low");
+  assert.strictEqual(getResponseSpeed(), "low");
+  assert.strictEqual(storageMap["sierra_response_speed"], "low");
+
+  assert.strictEqual(doesModelSupportResponseSpeed("gemini-3.5-flash-lite", "gemini"), true);
+  assert.strictEqual(doesModelSupportResponseSpeed("o3-mini", "openai"), true);
+  assert.strictEqual(doesModelSupportResponseSpeed("gpt-4o-mini", "openai"), false, "Non-thinking OpenAI models should hide the control");
+  assert.strictEqual(doesModelSupportResponseSpeed("llama3.2", "ollama"), false, "Models without thinking support should hide the control");
+
+  const lowCfg = buildModelThinkingConfig("gemini-3.5-flash-lite", "gemini", "low");
+  assert.deepStrictEqual(lowCfg.geminiThinkingConfig, { thinkingBudget: 0 });
+
+  const medCfg = buildModelThinkingConfig("gemini-3.5-flash-lite", "gemini", "medium");
+  assert.deepStrictEqual(medCfg.geminiThinkingConfig, { thinkingBudget: 1024 });
+
+  const highCfg = buildModelThinkingConfig("gemini-3.5-flash-lite", "gemini", "high");
+  assert.deepStrictEqual(highCfg.geminiThinkingConfig, { thinkingBudget: 8192 });
+
+  const o3High = buildModelThinkingConfig("o3-mini", "openai", "high");
+  assert.strictEqual(o3High.openaiReasoningEffort, "high");
+
+  // 3. Part 8: Verify ChatInterface defaults isMultiTurn to true (Context: Full) and providers.ts wires googleMaps
+  const fs = await import("node:fs");
+  const chatInterfaceCode = fs.readFileSync("src/components/ChatInterface.tsx", "utf8");
+  assert.ok(
+    chatInterfaceCode.includes("const [isMultiTurn, setIsMultiTurn] = useState(true);"),
+    "Single/Multi (Context) toggle must default to true (Context: Full)"
+  );
+  assert.ok(
+    chatInterfaceCode.includes("Context: Full") && chatInterfaceCode.includes("Context: 1-Turn"),
+    "Context toggle chip must be labelled Context: Full / Context: 1-Turn"
+  );
+
+  const providersCode = fs.readFileSync("src/lib/providers.ts", "utf8");
+  assert.ok(
+    providersCode.includes("if (params.useSearch) tools.push({ googleSearch: {} });") &&
+      providersCode.includes("if (params.useMaps) tools.push({ googleMaps: {} });"),
+    "Both Search (googleSearch) and Maps (googleMaps) grounding tools must be wired in providers.ts"
+  );
+});
+
+
 
 
 

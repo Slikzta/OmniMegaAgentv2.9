@@ -2,6 +2,84 @@ import { useSyncExternalStore } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { isGeminiLiveModel, testGeminiLiveWebSocket, streamGeminiLiveWebSocket } from './gemini';
 import { ContentMode, SIERRA_SAFETY_SETTINGS } from './persona';
+import { addDebugLog } from './debugLogStore';
+
+export type ResponseSpeedLevel = 'low' | 'medium' | 'high';
+export const STORAGE_KEY_RESPONSE_SPEED = 'sierra_response_speed';
+
+export function getResponseSpeed(): ResponseSpeedLevel {
+  if (typeof localStorage === 'undefined') return 'medium';
+  const raw = (localStorage.getItem(STORAGE_KEY_RESPONSE_SPEED) || '').toLowerCase();
+  if (raw === 'low' || raw === 'medium' || raw === 'high') {
+    return raw;
+  }
+  return 'medium';
+}
+
+export function setResponseSpeed(level: ResponseSpeedLevel): ResponseSpeedLevel {
+  const safeLevel: ResponseSpeedLevel =
+    level === 'low' || level === 'medium' || level === 'high' ? level : 'medium';
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(STORAGE_KEY_RESPONSE_SPEED, safeLevel);
+  }
+  return safeLevel;
+}
+
+/**
+ * Checks whether the selected model and provider support response speed / thinking budget controls.
+ */
+export function doesModelSupportResponseSpeed(modelId?: string, providerId?: string): boolean {
+  const prov = (providerId || getActiveProviderId() || 'gemini').toLowerCase();
+  const m = (modelId || '').toLowerCase();
+  if (prov === 'gemini') {
+    if (isGeminiLiveModel(m)) return false;
+    return m.includes('gemini-2.5') || m.includes('gemini-3') || m.includes('flash') || m.includes('pro');
+  }
+  if (prov === 'openai' || prov === 'custom') {
+    return m.startsWith('o1') || m.startsWith('o3') || m.includes('deepseek-r1') || m.includes('reason');
+  }
+  if (prov === 'anthropic') {
+    return m.includes('claude-3-7') || m.includes('claude-4');
+  }
+  return false;
+}
+
+/**
+ * Maps ResponseSpeedLevel ('low' = fastest/minimal thinking, 'medium' = balanced, 'high' = max thinking)
+ * to the provider-specific thinking/reasoning parameter.
+ */
+export function buildModelThinkingConfig(
+  modelId?: string,
+  providerId?: string,
+  level?: ResponseSpeedLevel
+): {
+  geminiThinkingConfig?: { thinkingBudget: number };
+  openaiReasoningEffort?: 'low' | 'medium' | 'high';
+  anthropicThinking?: { type: 'enabled'; budget_tokens: number } | undefined;
+} {
+  const effectiveLevel = level || getResponseSpeed();
+  if (!doesModelSupportResponseSpeed(modelId, providerId)) {
+    return {};
+  }
+  const prov = (providerId || getActiveProviderId() || 'gemini').toLowerCase();
+  if (prov === 'gemini') {
+    const budget = effectiveLevel === 'low' ? 0 : effectiveLevel === 'high' ? 8192 : 1024;
+    return { geminiThinkingConfig: { thinkingBudget: budget } };
+  }
+  if (prov === 'openai' || prov === 'custom') {
+    return { openaiReasoningEffort: effectiveLevel };
+  }
+  if (prov === 'anthropic') {
+    if (effectiveLevel === 'low') return {};
+    return {
+      anthropicThinking: {
+        type: 'enabled',
+        budget_tokens: effectiveLevel === 'high' ? 4096 : 1024,
+      },
+    };
+  }
+  return {};
+}
 
 export interface ProviderContentCapability {
   matureSupport: 'full' | 'permissive' | 'moderate' | 'filtered';
@@ -754,6 +832,7 @@ export interface StreamChatParams {
   topK?: number;
   useSearch?: boolean;
   useMaps?: boolean;
+  responseSpeed?: ResponseSpeedLevel;
 }
 
 export async function streamChat(
@@ -817,10 +896,19 @@ export async function streamChat(
   // Resolve effective provider and model from shared provider configuration
   const effectiveProvider = params.provider || getActiveProviderId();
   const effectiveModel = params.model || getSelectedModelForProvider(effectiveProvider);
+  const effectiveResponseSpeed = params.responseSpeed || getResponseSpeed();
+  const supportedSpeed = doesModelSupportResponseSpeed(effectiveModel, effectiveProvider);
+  const thinkingParams = buildModelThinkingConfig(effectiveModel, effectiveProvider, effectiveResponseSpeed);
+
+  const reqLogMsg = `provider=${effectiveProvider}, model=${effectiveModel}, responseSpeed=${effectiveResponseSpeed} (supported=${supportedSpeed}), useSearch=${Boolean(params.useSearch)}, useMaps=${Boolean(params.useMaps)}`;
+  addDebugLog('Chat:Request', reqLogMsg);
+  console.log(`[Chat:Request] ${reqLogMsg}`);
+
   params = {
     ...params,
     provider: effectiveProvider,
     model: effectiveModel,
+    responseSpeed: effectiveResponseSpeed,
   };
 
   // On native Capacitor, call provider APIs directly from client with saved keys and endpoints
@@ -860,14 +948,20 @@ export async function streamChat(
 
       const tools: any[] = [];
       if (params.useSearch) tools.push({ googleSearch: {} });
+      if (params.useMaps) tools.push({ googleMaps: {} });
+
+      const generationConfig: Record<string, any> = {
+        temperature: params.temperature,
+        topP: params.topP,
+        topK: params.topK,
+      };
+      if (thinkingParams.geminiThinkingConfig) {
+        generationConfig.thinkingConfig = thinkingParams.geminiThinkingConfig;
+      }
 
       const reqBody: any = {
         contents,
-        generationConfig: {
-          temperature: params.temperature,
-          topP: params.topP,
-          topK: params.topK,
-        },
+        generationConfig,
         safetySettings: SIERRA_SAFETY_SETTINGS,
       };
       if (params.systemInstruction) {
@@ -967,16 +1061,20 @@ export async function streamChat(
 
       (async () => {
         try {
+          const openaiBody: Record<string, any> = {
+            model,
+            messages: formattedMsgs,
+            temperature: params.temperature,
+            top_p: params.topP,
+            stream: true,
+          };
+          if (thinkingParams.openaiReasoningEffort) {
+            openaiBody.reasoning_effort = thinkingParams.openaiReasoningEffort;
+          }
           const res = await fetch(url, {
             method: 'POST',
             headers,
-            body: JSON.stringify({
-              model,
-              messages: formattedMsgs,
-              temperature: params.temperature,
-              top_p: params.topP,
-              stream: true,
-            }),
+            body: JSON.stringify(openaiBody),
             signal: controller.signal,
           });
 

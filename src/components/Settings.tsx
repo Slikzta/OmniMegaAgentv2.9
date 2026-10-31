@@ -86,7 +86,7 @@ interface SettingsProps {
 export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   const [config, setConfig] = useState<ProvidersConfigResponse | null>(null);
   const [selectedProviderId, setSelectedProviderId] = useState<string>('gemini');
-  const [activeTab, setActiveTab] = useState<'providers' | 'voice' | 'sierra' | 'mobile'>('providers');
+  const [activeTab, setActiveTab] = useState<'providers' | 'voice' | 'sierra'>('providers');
   const [isLoading, setIsLoading] = useState(true);
 
   // Sierra Content Mode & Directives State (Shared Store)
@@ -428,17 +428,6 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
           )}
         >
           Live Voice & Audio
-        </button>
-        <button
-          onClick={() => setActiveTab('mobile')}
-          className={cn(
-            "px-4 py-2 text-xs font-bold uppercase tracking-wider rounded-lg transition-all",
-            activeTab === 'mobile' 
-              ? "bg-purple-600/20 text-purple-300 border border-purple-500/40" 
-              : "text-zinc-400 hover:text-white hover:bg-zinc-900"
-          )}
-        >
-          Android APK & Mobile PWA
         </button>
       </div>
 
@@ -1045,7 +1034,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
               </div>
             </Card>
           </div>
-        ) : activeTab === 'voice' ? (
+        ) : (
           /* Live Voice & Audio Tab */
           <div className="space-y-6" data-tick={voiceSettingsTick}>
             {/* 1. Persona Card */}
@@ -1187,8 +1176,24 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                       size="sm"
                       variant="outline"
                       onClick={async () => {
-                        const idName = getActiveIdentity() === 'tyler' ? 'Tyler' : 'Sierra';
-                        await speakTextChatReply(`Hello! This is ${idName} speaking with your current pitch of ${ttsPitch} and speed of ${ttsRate}.`);
+                        const id = getActiveIdentity();
+                        const pId = getActivePersonaId();
+                        const chatCfg = getChatVoiceConfig(pId, id);
+                        const idName = id === 'tyler' ? 'Tyler' : 'Sierra';
+                        const { testVoicePlayback } = await import('../lib/ttsService');
+                        await testVoicePlayback(
+                          chatCfg.voiceId,
+                          `Hello! This is ${idName} speaking with ${chatCfg.voiceId} at speed ${ttsRate} and pitch ${ttsPitch}.`,
+                          id,
+                          pId,
+                          {
+                            provider: chatCfg.provider,
+                            speed: ttsRate,
+                            pitch: ttsPitch,
+                            accent: chatCfg.accent,
+                            tone: chatCfg.tone,
+                          }
+                        );
                       }}
                       className="border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-200 h-8"
                     >
@@ -1310,29 +1315,6 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                     </Button>
                   </div>
                 </div>
-              </div>
-            </Card>
-          </div>
-        ) : (
-          /* Android APK Packaging Tab */
-          <div className="space-y-6">
-            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
-              <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                <Smartphone className="w-5 h-5 text-purple-400" />
-                Android APK Build
-              </CardTitle>
-              <CardDescription className="text-xs text-zinc-400 mt-1">
-                Native Android application packaging powered by Capacitor.
-              </CardDescription>
-
-              <div className="mt-4 p-5 rounded-2xl bg-zinc-950 border border-zinc-800 space-y-2">
-                <div className="flex items-center gap-2 text-purple-300 font-bold text-sm">
-                  <Check className="w-4 h-4 text-emerald-400" />
-                  Built via GitHub Actions: &ldquo;Build Project Sierra Android APK&rdquo; (Capacitor)
-                </div>
-                <p className="text-xs text-zinc-400 leading-relaxed">
-                  The Android APK is built automatically by the GitHub Actions workflow <strong>Build Project Sierra Android APK</strong> using Capacitor. Download the latest signed/debug APK artifact directly from the repository&rsquo;s Actions tab.
-                </p>
               </div>
             </Card>
           </div>
