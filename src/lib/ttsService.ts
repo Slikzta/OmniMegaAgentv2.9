@@ -27,6 +27,33 @@ import {
 let isSpeakingActive = false;
 let currentUtterance: SpeechSynthesisUtterance | null = null;
 let currentAudioElement: HTMLAudioElement | null = null;
+let activeAbortController: AbortController | null = null;
+
+type SpeakingStatusListener = (isSpeaking: boolean) => void;
+const speakingStatusListeners = new Set<SpeakingStatusListener>();
+
+export function setSpeakingActiveState(active: boolean): void {
+  isSpeakingActive = active;
+  for (const listener of speakingStatusListeners) {
+    try {
+      listener(isSpeakingActive);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+export function subscribeSpeakingStatus(cb: SpeakingStatusListener): () => void {
+  speakingStatusListeners.add(cb);
+  try {
+    cb(isSpeakingActive);
+  } catch {
+    // Ignore
+  }
+  return () => {
+    speakingStatusListeners.delete(cb);
+  };
+}
 
 // Raw device voice reference map for native index lookup
 let rawNativeVoices: CapVoice[] = [];
@@ -258,10 +285,25 @@ export async function probeVoice(voice: VoiceOption): Promise<ProbeResult> {
 }
 
 /**
- * Stops any ongoing text-to-speech output (native, web speech, or OpenRouter audio).
+ * Stops any ongoing text-to-speech output (native, web speech, or OpenRouter audio),
+ * aborts pending OpenRouter requests, clears the chunk queue, and logs TTS:Stop.
  */
-export async function stopSpeaking(): Promise<void> {
-  isSpeakingActive = false;
+export async function stopSpeaking(reason: string = 'Stopped'): Promise<void> {
+  const wasSpeaking = isSpeakingActive || activeAbortController !== null || currentAudioElement !== null;
+  setSpeakingActiveState(false);
+
+  if (activeAbortController) {
+    try {
+      activeAbortController.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    activeAbortController = null;
+  }
+
+  if (wasSpeaking || reason) {
+    addDebugLog('TTS:Stop', `Stopped speech (reason: ${reason})`);
+  }
 
   // Stop any active OpenRouter HTMLAudioElement
   if (currentAudioElement) {
@@ -294,10 +336,10 @@ export async function stopSpeaking(): Promise<void> {
 }
 
 /**
- * Splits long text into chunks of at most maxChars (default 4500, under 5000 limit)
+ * Splits long text into chunks of at most maxChars (default 250)
  * splitting cleanly at sentence boundaries (. ! ? \n).
  */
-export function splitTextIntoSentenceChunks(text: string, maxChars: number = 4500): string[] {
+export function splitTextIntoSentenceChunks(text: string, maxChars: number = 250): string[] {
   if (!text || text.length <= maxChars) {
     return text ? [text] : [];
   }
@@ -319,7 +361,7 @@ export function splitTextIntoSentenceChunks(text: string, maxChars: number = 450
     const sentenceDelims = ['. ', '! ', '? ', '.\n', '!\n', '?\n', '\n\n', '\n'];
     for (const delim of sentenceDelims) {
       const idx = slice.lastIndexOf(delim);
-      if (idx > splitIdx && idx > 100) {
+      if (idx > splitIdx && idx > 20) {
         splitIdx = idx + delim.length;
       }
     }
@@ -607,6 +649,7 @@ export async function playOpenRouterTts(options: {
             pitch: getTtsPitch(),
             rate: getTtsRate(),
             source: options.source,
+            preserveQueue: true,
           });
         }
       } else {
@@ -632,6 +675,7 @@ export async function playOpenRouterTts(options: {
           pitch: getTtsPitch(),
           rate: getTtsRate(),
           source: options.source,
+          preserveQueue: true,
         });
       }
     }
@@ -662,6 +706,7 @@ async function executeSpeechCore(options: {
   pitch: number;
   rate: number;
   source: 'chat' | 'test';
+  preserveQueue?: boolean;
 }): Promise<{ ok: boolean; error?: string }> {
   const { text, voiceId, identity, personaId, pitch, rate, source } = options;
 
@@ -685,9 +730,11 @@ async function executeSpeechCore(options: {
     `[${source.toUpperCase()}] Requested: "${voiceId}", Resolved: "${resolved.name}" (${resolved.lang}, URI: ${resolved.voiceURI || 'none'}), Rate: ${rate}, Pitch: ${pitch}, Identity: ${identity}`
   );
 
-  // Stop prior playback
-  await stopSpeaking();
-  isSpeakingActive = true;
+  // Stop prior playback unless running as a per-chunk fallback inside an active queue
+  if (!options.preserveQueue) {
+    await stopSpeaking('Starting native TTS');
+    setSpeakingActiveState(true);
+  }
 
   // 2. Play via Native Capacitor TTS if on mobile
   if (Capacitor.isNativePlatform()) {
@@ -711,7 +758,9 @@ async function executeSpeechCore(options: {
         category: 'ambient',
       });
 
-      isSpeakingActive = false;
+      if (!options.preserveQueue) {
+        setSpeakingActiveState(false);
+      }
       addDebugLog('TTS:PlaybackResult', `Playback OK for "${resolved.name}" via Capacitor TTS`);
       return { ok: true };
     } catch (nativeErr: any) {
@@ -743,14 +792,18 @@ async function executeSpeechCore(options: {
 
       await new Promise<void>((resolve, reject) => {
         utterance.onend = () => {
-          isSpeakingActive = false;
+          if (!options.preserveQueue) {
+            setSpeakingActiveState(false);
+          }
           currentUtterance = null;
           addDebugLog('TTS:PlaybackResult', `Playback OK for "${resolved.name}" via WebSpeech`);
           resolve();
         };
 
         utterance.onerror = (e) => {
-          isSpeakingActive = false;
+          if (!options.preserveQueue) {
+            setSpeakingActiveState(false);
+          }
           currentUtterance = null;
           if (e.error === 'interrupted' || e.error === 'canceled') {
             resolve();
@@ -766,14 +819,18 @@ async function executeSpeechCore(options: {
 
       return { ok: true };
     } catch (err: any) {
-      isSpeakingActive = false;
+      if (!options.preserveQueue) {
+        setSpeakingActiveState(false);
+      }
       const errMsg = err?.message || 'Speech failed';
       addDebugLog('TTS:PlaybackResult', `Playback ERROR: ${errMsg}`);
       return { ok: false, error: errMsg };
     }
   }
 
-  isSpeakingActive = false;
+  if (!options.preserveQueue) {
+    setSpeakingActiveState(false);
+  }
   addDebugLog('TTS:PlaybackResult', 'No TTS engine available on this environment');
   return { ok: false, error: 'No TTS engine available' };
 }

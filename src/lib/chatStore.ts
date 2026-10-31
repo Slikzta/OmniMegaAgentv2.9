@@ -1,4 +1,11 @@
 import { ChatMessage } from '../types';
+import {
+  getConversationSummaries,
+  summarizeAndSaveConversation,
+  STORAGE_KEY_CONVERSATION_SUMMARIES,
+  MAX_CONVERSATION_SUMMARIES,
+  ConversationSummary,
+} from './persona';
 
 export interface ChatSessionMeta {
   id: string;
@@ -105,20 +112,32 @@ export function saveStoredMessages(sessionId: string, messages: ChatMessage[]) {
     // Ensure this session exists in sessions list metadata
     const sessions = getStoredChatSessions();
     const existingIdx = sessions.findIndex((s) => s.id === sessionId);
+    let sessionTitle = 'Neural Chat';
     if (existingIdx >= 0) {
       sessions[existingIdx].timestamp = Date.now();
+      sessionTitle = sessions[existingIdx].title || 'Neural Chat';
       saveStoredChatSessions(sessions);
     } else {
-      const title = messages[0]?.content
+      sessionTitle = messages[0]?.content
         ? messages[0].content.slice(0, 30) + (messages[0].content.length > 30 ? '...' : '')
         : 'Neural Chat';
       sessions.unshift({
         id: sessionId,
-        title,
+        title: sessionTitle,
         timestamp: Date.now(),
       });
       saveStoredChatSessions(sessions);
     }
+
+    if (messages.length > 0) {
+      summarizeAndSaveConversation(
+        sessionId,
+        messages.map((m) => ({ role: m.role, content: m.content })),
+        sessionTitle,
+        'chat'
+      );
+    }
+
     notifyListeners();
   } catch (err) {
     console.warn('Failed to persist messages to localStorage:', err);
@@ -200,4 +219,119 @@ export function subscribeChatStore(listener: StoreListener): () => void {
   return () => {
     listeners.delete(listener);
   };
+}
+
+export interface LocalBackupPayload {
+  version: number;
+  exportedAt: string;
+  summaries: ConversationSummary[];
+  sessions: ChatSessionMeta[];
+  messagesBySession: Record<string, ChatMessage[]>;
+  preferences?: {
+    companionIdentity?: string | null;
+    selectedPersona?: string | null;
+    contentMode?: string | null;
+    customDirectives?: string | null;
+  };
+}
+
+/**
+ * Exports all local on-device conversation summaries, chat history, and non-secret preferences as a JSON string.
+ */
+export function exportLocalBackupData(): string {
+  const summaries = getConversationSummaries();
+  const sessions = getStoredChatSessions();
+  const messagesBySession: Record<string, ChatMessage[]> = {};
+  for (const s of sessions) {
+    messagesBySession[s.id] = getStoredMessages(s.id);
+  }
+
+  const payload: LocalBackupPayload = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    summaries,
+    sessions,
+    messagesBySession,
+    preferences: typeof localStorage !== 'undefined' ? {
+      companionIdentity: localStorage.getItem('sierra_companion_identity'),
+      selectedPersona: localStorage.getItem('sierra_selected_persona'),
+      contentMode: localStorage.getItem('sierra_content_mode'),
+      customDirectives: localStorage.getItem('sierra_custom_directives'),
+    } : undefined,
+  };
+
+  return JSON.stringify(payload, null, 2);
+}
+
+/**
+ * Imports and restores local on-device conversation summaries, chat history, and preferences from a JSON backup string.
+ */
+export function importLocalBackupData(jsonText: string): { summariesCount: number; sessionsCount: number } {
+  const parsed = JSON.parse(jsonText);
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Invalid backup JSON format');
+  }
+
+  let summariesCount = 0;
+  let sessionsCount = 0;
+
+  if (typeof localStorage !== 'undefined') {
+    if (Array.isArray(parsed.summaries)) {
+      const validSummaries: ConversationSummary[] = parsed.summaries
+        .filter((item: any) => item && typeof item.id === 'string' && typeof item.summary === 'string' && item.summary.trim().length > 0)
+        .map((item: any) => ({
+          id: String(item.id),
+          source: item.source === 'live' ? 'live' : 'chat',
+          title: item.title ? String(item.title) : undefined,
+          summary: String(item.summary).slice(0, 300),
+          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : Date.now(),
+        }))
+        .slice(-MAX_CONVERSATION_SUMMARIES);
+
+      localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(validSummaries));
+      summariesCount = validSummaries.length;
+    }
+
+    if (Array.isArray(parsed.sessions) && parsed.sessions.length > 0) {
+      const validSessions: ChatSessionMeta[] = parsed.sessions
+        .filter((s: any) => s && typeof s.id === 'string')
+        .map((s: any) => ({
+          id: String(s.id),
+          title: s.title ? String(s.title) : 'Neural Chat',
+          timestamp: typeof s.timestamp === 'number' ? s.timestamp : Date.now(),
+        }));
+
+      if (validSessions.length > 0) {
+        saveStoredChatSessions(validSessions);
+        sessionsCount = validSessions.length;
+      }
+    }
+
+    if (parsed.messagesBySession && typeof parsed.messagesBySession === 'object') {
+      for (const [sid, msgs] of Object.entries(parsed.messagesBySession)) {
+        if (Array.isArray(msgs)) {
+          localStorage.setItem(`${STORAGE_KEY_PREFIX_MSGS}${sid}`, JSON.stringify(msgs));
+        }
+      }
+    }
+
+    if (parsed.preferences && typeof parsed.preferences === 'object') {
+      const prefs = parsed.preferences;
+      if (typeof prefs.companionIdentity === 'string') {
+        localStorage.setItem('sierra_companion_identity', prefs.companionIdentity);
+      }
+      if (typeof prefs.selectedPersona === 'string') {
+        localStorage.setItem('sierra_selected_persona', prefs.selectedPersona);
+      }
+      if (typeof prefs.contentMode === 'string') {
+        localStorage.setItem('sierra_content_mode', prefs.contentMode);
+      }
+      if (typeof prefs.customDirectives === 'string') {
+        localStorage.setItem('sierra_custom_directives', prefs.customDirectives);
+      }
+    }
+  }
+
+  notifyListeners();
+  return { summariesCount, sessionsCount };
 }

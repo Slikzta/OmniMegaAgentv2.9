@@ -834,10 +834,6 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     return () => clearTimeout(timer);
   }, [user, db, sessionId, temperature, topP, topK]);
 
-  // Fetch session title
-  useEffect(() => {
-    if (!user || !db || !sessionId) return;
-
   // Sync with chatStore for local offline and tab persistence
   useEffect(() => {
     // If not authenticated with Firestore, load from local chatStore

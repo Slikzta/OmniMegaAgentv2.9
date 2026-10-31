@@ -38,7 +38,8 @@ import {
   logSessionStartSummary,
   type CompanionIdentity,
   type PersonaId,
-  OPEN_VOICE_POOL
+  OPEN_VOICE_POOL,
+  summarizeAndSaveConversation
 } from '../lib/persona';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
@@ -97,6 +98,17 @@ export default function LiveVoice() {
   const [isPushing, setIsPushing] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([]);
+  const liveSessionIdRef = useRef<string>(`live-${Date.now()}`);
+  useEffect(() => {
+    if (transcripts.length > 0) {
+      summarizeAndSaveConversation(
+        liveSessionIdRef.current,
+        transcripts.map((t) => ({ role: t.sender === 'user' ? 'user' : 'model', content: t.text })),
+        'Live Voice Conversation',
+        'live'
+      );
+    }
+  }, [transcripts]);
   const [userSpeechDetected, setUserSpeechDetected] = useState(false);
   const [selectedPersona, setSelectedPersona] = useState<string>(() => {
     return getActivePersonaId();

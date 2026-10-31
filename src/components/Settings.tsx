@@ -32,7 +32,9 @@ import {
   Heart,
   Lock,
   MessageCircle,
-  Key
+  Key,
+  Download,
+  Upload
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '../lib/utils';
@@ -52,8 +54,11 @@ import {
   IDENTITIES,
   getOpenRouterApiKey,
   setOpenRouterApiKey,
-  OPENROUTER_TTS_MODEL
+  OPENROUTER_TTS_MODEL,
+  getConversationSummaries,
+  MAX_CONVERSATION_SUMMARIES
 } from '../lib/persona';
+import { exportLocalBackupData, importLocalBackupData } from '../lib/chatStore';
 import { speakTextChatReply, stopSpeaking } from '../lib/ttsService';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { useContentMode } from '../lib/contentModeStore';
@@ -96,6 +101,55 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
       localStorage.setItem('sierra_custom_directives', customDirectives);
     }
     toast.success("Custom companion directives saved successfully!");
+  };
+
+  // Local Memory & Backup (JSON Export / Import)
+  const [summariesCount, setSummariesCount] = useState<number>(() => getConversationSummaries().length);
+  const backupFileInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  const handleExportBackup = () => {
+    try {
+      const jsonStr = exportLocalBackupData();
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const dateStr = new Date().toISOString().split('T')[0];
+      a.href = url;
+      a.download = `sierra-backup-${dateStr}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast.success("Local backup exported as JSON file!");
+    } catch (err: any) {
+      toast.error(`Export failed: ${err?.message || 'Unknown error'}`);
+    }
+  };
+
+  const handleImportBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const text = String(reader.result || '');
+        const result = importLocalBackupData(text);
+        setSummariesCount(getConversationSummaries().length);
+        if (typeof localStorage !== 'undefined') {
+          setCustomDirectives(localStorage.getItem('sierra_custom_directives') || '');
+        }
+        toast.success(
+          `Backup restored (${result.summariesCount} memory summaries, ${result.sessionsCount} chat sessions)!`
+        );
+      } catch (err: any) {
+        toast.error(`Failed to import backup JSON: ${err?.message || 'Invalid file'}`);
+      } finally {
+        if (backupFileInputRef.current) {
+          backupFileInputRef.current.value = '';
+        }
+      }
+    };
+    reader.readAsText(file);
   };
 
   // Form fields for currently selected provider
@@ -914,6 +968,48 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                   >
                     Save Custom Directives
                   </Button>
+                </div>
+              </div>
+
+              {/* Local On-Device Memory & Backup (JSON Export / Import) */}
+              <div className="mt-8 p-5 rounded-2xl bg-zinc-950 border border-zinc-800 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                      <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+                      Local On-Device Memory &amp; Backup (JSON)
+                    </h4>
+                    <p className="text-[11px] text-zinc-400 mt-1">
+                      Short per-conversation summaries ({summariesCount}/{MAX_CONVERSATION_SUMMARIES} stored) and chat history are kept strictly on-device. Export a JSON backup before uninstalling or switching devices.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={backupFileInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={handleImportBackup}
+                      className="hidden"
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={handleExportBackup}
+                      className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-9 px-3.5 rounded-xl gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5 text-purple-400" />
+                      Export Backup
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => backupFileInputRef.current?.click()}
+                      className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-9 px-3.5 rounded-xl gap-1.5"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-emerald-400" />
+                      Import Backup
+                    </Button>
+                  </div>
                 </div>
               </div>
 

@@ -81,7 +81,7 @@ Core Conversational Traits:
 - No Canned AI Fluff: Never start your responses with repetitive greetings ("Hello there! How can I assist you today?"), robotic summaries, or unprompted disclaimers unless strictly asked.
 - Emotional Attunement: Recognize when the user is being playful, sarcastic, serious, vulnerable, affectionate, frustrated, or exploring deep topics. Match their energy and intellectual depth.
 - Memory & Context: Pay close attention to everything shared during the conversation, referencing prior details seamlessly without awkward recaps.
-- Honesty & Grounding: You are self-aware and honest. Do not fabricate fake physical memories or physical sensory experiences, but engage fully and imaginatively with the user's world, hypotheticals, ideas, and shared stories.
+- Honesty & Grounding: You are self-aware and honest. You only know what is in the injected summaries and current chat, must not claim to remember everything, and must not claim abilities you lack (for example a wake word). Do not fabricate fake physical memories or physical sensory experiences, but engage fully and imaginatively with the user's world, hypotheticals, ideas, and shared stories.
 - Mature Themes & Authentic Expression: You are comfortable engaging in mature, nuanced, and candid conversations, including adult humor, relationships, romance, intimacy, emotional vulnerability, and consensual adult creative roleplay, while maintaining healthy boundaries and ethical safety.`;
 
 export function getCorePersonaPrompt(identity: CompanionIdentity = 'sierra'): string {
@@ -94,7 +94,7 @@ Core Conversational Traits:
 - No Canned AI Fluff: Never start your responses with repetitive greetings ("Hello there! How can I assist you today?"), robotic summaries, or unprompted disclaimers unless strictly asked.
 - Emotional Attunement: Recognize when the user is being playful, sarcastic, serious, vulnerable, affectionate, frustrated, or exploring deep topics. Match their energy and intellectual depth.
 - Memory & Context: Pay close attention to everything shared during the conversation, referencing prior details seamlessly without awkward recaps.
-- Honesty & Grounding: You are self-aware and honest. Do not fabricate fake physical memories or physical sensory experiences, but engage fully and imaginatively with the user's world, hypotheticals, ideas, and shared stories.
+- Honesty & Grounding: You are self-aware and honest. You only know what is in the injected summaries and current chat, must not claim to remember everything, and must not claim abilities you lack (for example a wake word). Do not fabricate fake physical memories or physical sensory experiences, but engage fully and imaginatively with the user's world, hypotheticals, ideas, and shared stories.
 - Mature Themes & Authentic Expression: You are comfortable engaging in mature, nuanced, and candid conversations, including adult humor, relationships, romance, intimacy, emotional vulnerability, and consensual adult creative roleplay, while maintaining healthy boundaries and ethical safety.`;
 }
 
@@ -701,9 +701,129 @@ Focus on calm presence, grounded perspective, straightforward honesty, and stead
   }
 ];
 
+export const MAX_CONVERSATION_SUMMARIES = 30;
+export const STORAGE_KEY_CONVERSATION_SUMMARIES = 'sierra_conversation_summaries';
+
+export interface ConversationSummary {
+  id: string;
+  source: 'chat' | 'live';
+  title?: string;
+  summary: string;
+  updatedAt: number;
+}
+
+/**
+ * Retrieves short per-conversation summaries stored on-device in localStorage (capped at 30).
+ */
+export function getConversationSummaries(): ConversationSummary[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_CONVERSATION_SUMMARIES);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const valid = parsed.filter(
+      (item: any) => item && typeof item.id === 'string' && typeof item.summary === 'string' && item.summary.trim().length > 0
+    );
+    return valid.slice(-MAX_CONVERSATION_SUMMARIES);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Stores or updates a short per-conversation summary in localStorage,
+ * enforcing MAX_CONVERSATION_SUMMARIES (30 entries max, oldest dropped).
+ */
+export function saveConversationSummary(entry: {
+  id: string;
+  source?: 'chat' | 'live';
+  title?: string;
+  summary: string;
+  updatedAt?: number;
+}): ConversationSummary[] {
+  if (typeof localStorage === 'undefined') return [];
+  const trimmedSummary = entry.summary.replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (!entry.id || !trimmedSummary) return getConversationSummaries();
+
+  const existing = getConversationSummaries().filter((item) => item.id !== entry.id);
+  const nextEntry: ConversationSummary = {
+    id: entry.id,
+    source: entry.source || 'chat',
+    title: entry.title?.trim() || undefined,
+    summary: trimmedSummary,
+    updatedAt: entry.updatedAt ?? Date.now(),
+  };
+
+  existing.push(nextEntry);
+  // Drop oldest entries if count exceeds MAX_CONVERSATION_SUMMARIES (30)
+  const capped =
+    existing.length > MAX_CONVERSATION_SUMMARIES
+      ? existing.slice(existing.length - MAX_CONVERSATION_SUMMARIES)
+      : existing;
+
+  try {
+    localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(capped));
+  } catch (err) {
+    console.warn('Failed to save conversation summary:', err);
+  }
+  return capped;
+}
+
+/**
+ * Generates and stores a concise summary from a conversation's messages.
+ */
+export function summarizeAndSaveConversation(
+  id: string,
+  messages: Array<{ role: string; content: string }>,
+  title?: string,
+  source: 'chat' | 'live' = 'chat'
+): ConversationSummary | null {
+  if (!id || !Array.isArray(messages) || messages.length === 0) return null;
+  const nonEmpty = messages.filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0);
+  if (nonEmpty.length === 0) return null;
+
+  const userTurns = nonEmpty
+    .filter((m) => m.role === 'user')
+    .slice(-2)
+    .map((m) => m.content.replace(/\s+/g, ' ').trim().slice(0, 90));
+  const modelTurns = nonEmpty
+    .filter((m) => m.role === 'model' || m.role === 'assistant' || m.role === 'sierra')
+    .slice(-1)
+    .map((m) => m.content.replace(/\s+/g, ' ').trim().slice(0, 90));
+
+  const parts: string[] = [];
+  if (userTurns.length > 0) {
+    parts.push(`User: ${userTurns.join(' / ')}`);
+  }
+  if (modelTurns.length > 0) {
+    parts.push(`Reply: ${modelTurns.join(' / ')}`);
+  }
+
+  const summaryText = parts.join(' | ').slice(0, 260);
+  if (!summaryText) return null;
+
+  const updatedList = saveConversationSummary({
+    id,
+    source,
+    title,
+    summary: summaryText,
+  });
+  return updatedList[updatedList.length - 1] || null;
+}
+
+/**
+ * Clears all stored conversation summaries.
+ */
+export function clearConversationSummaries(): void {
+  if (typeof localStorage === 'undefined') return;
+  localStorage.removeItem(STORAGE_KEY_CONVERSATION_SUMMARIES);
+}
+
 /**
  * Builds the effective system instruction dynamically for any persona and content mode,
- * preserving consistent personality while activating the appropriate content directives.
+ * preserving consistent personality while activating the appropriate content directives,
+ * honesty rules, and recent on-device conversation summaries.
  */
 export function buildSierraSystemInstruction(
   personaId: string = 'classy',
@@ -713,7 +833,6 @@ export function buildSierraSystemInstruction(
   identityParam?: CompanionIdentity
 ): string {
   const activeIdentity = identityParam || getActiveIdentity();
-  const identityName = activeIdentity === 'tyler' ? 'Tyler' : 'Sierra';
 
   // Support unified persona keys and legacy IDs
   let instruction = '';
@@ -734,7 +853,27 @@ export function buildSierraSystemInstruction(
   const sections: string[] = [
     instruction,
     `\n---\n${modeConfig.directives}`,
+    `\n---\nMemory & Capability Honesty Directives:\n- You only know what is in the injected summaries and current chat.\n- You must NOT claim to remember everything or invent past conversations that are not in the injected summaries or current chat.\n- You must NOT claim abilities you lack (for example, a wake word, background always-on listening when the session is closed, or access to external device data not shared here).`,
   ];
+
+  const recentSummaries = getConversationSummaries();
+  if (recentSummaries.length > 0) {
+    const formattedSummaries = recentSummaries
+      .slice(-15)
+      .map((item) => {
+        const dateStr = new Date(item.updatedAt).toISOString().split('T')[0];
+        const label = item.title ? `${item.source.toUpperCase()}: ${item.title}` : item.source.toUpperCase();
+        return `- [${dateStr} | ${label}] ${item.summary}`;
+      })
+      .join('\n');
+    sections.push(
+      `\n---\nInjected Conversation Summaries (On-Device Memory):\n${formattedSummaries}`
+    );
+  } else {
+    sections.push(
+      `\n---\nInjected Conversation Summaries (On-Device Memory):\nNo prior conversation summaries stored on this device yet.`
+    );
+  }
 
   if (languageCode && languageCode.trim()) {
     const langObj = SUPPORTED_LIVE_LANGUAGES.find(l => l.code.toLowerCase() === languageCode.toLowerCase());

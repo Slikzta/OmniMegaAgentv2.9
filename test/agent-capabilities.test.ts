@@ -1336,4 +1336,207 @@ test("OpenRouter Text-to-Speech Voice Provider Contract and Fallback Pipeline", 
   assert.strictEqual(oddView.getUint32(40, true), 100, "data chunk size must be trimmed to even byte boundary");
 });
 
+test("250-Char Sentence Chunk Splitter, Stop Queue Cancellation, and ChatStore Session Restore", async () => {
+  const storageMap: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in storageMap ? storageMap[k] : null),
+    setItem: (k: string, v: string) => {
+      storageMap[k] = String(v);
+    },
+    removeItem: (k: string) => {
+      delete storageMap[k];
+    },
+    clear: () => {
+      for (const k of Object.keys(storageMap)) delete storageMap[k];
+    },
+  };
+
+  const {
+    splitTextIntoSentenceChunks,
+    stopSpeaking,
+    setSpeakingActiveState,
+    subscribeSpeakingStatus,
+    playOpenRouterTts,
+  } = await import("../src/lib/ttsService");
+  const { setOpenRouterApiKey } = await import("../src/lib/persona");
+  const { getDebugLogs, clearDebugLogs } = await import("../src/lib/debugLogStore");
+  const {
+    createStoredSession,
+    renameStoredSession,
+    getStoredChatSessions,
+    saveStoredMessages,
+    getStoredMessages,
+    getActiveSessionId,
+  } = await import("../src/lib/chatStore");
+
+  // 1. 250-char default sentence chunk splitter with > 20 delimiter threshold
+  const conversationalParagraph =
+    "Hey there! I was just thinking about our conversation earlier today. " +
+    "It really meant a lot to me to hear your thoughts on the architecture. " +
+    "Should we dive into the next phase right now? " +
+    "Let me know what feels right to you, and we will make it happen together! " +
+    "I am ready whenever you are.";
+  const chunks250 = splitTextIntoSentenceChunks(conversationalParagraph); // defaults to 250
+  assert.ok(chunks250.length >= 2, `Expected at least 2 chunks for ~295 char text, got ${chunks250.length}`);
+  for (const chunk of chunks250) {
+    assert.ok(chunk.length <= 250, `Chunk length ${chunk.length} exceeds 250 char limit`);
+    assert.ok(
+      chunk.endsWith(".") || chunk.endsWith("!") || chunk.endsWith("?"),
+      `Chunk "${chunk}" should end on a sentence boundary`
+    );
+  }
+
+  // 2. subscribeSpeakingStatus and stopSpeaking aborting an in-flight OpenRouter queue
+  clearDebugLogs();
+  const statusHistory: boolean[] = [];
+  const unsubscribe = subscribeSpeakingStatus((speaking) => {
+    statusHistory.push(speaking);
+  });
+
+  setSpeakingActiveState(true);
+  assert.strictEqual(statusHistory[statusHistory.length - 1], true);
+
+  // Mock fetch that hangs until aborted to verify stopSpeaking aborts activeAbortController
+  const originalFetch = globalThis.fetch;
+  let fetchAborted = false;
+  globalThis.fetch = ((_url: any, init?: RequestInit) => {
+    return new Promise((_resolve, reject) => {
+      if (init?.signal) {
+        init.signal.addEventListener("abort", () => {
+          fetchAborted = true;
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }
+    });
+  }) as any;
+
+  try {
+    setOpenRouterApiKey("sk-or-v1-test-abort-key");
+    const playPromise = playOpenRouterTts({
+      text: conversationalParagraph,
+      source: "chat",
+    });
+
+    // Wait a tick for fetch to start, then call stopSpeaking with reason
+    await new Promise((r) => setTimeout(r, 20));
+    await stopSpeaking("User pressed Stop button");
+    await playPromise;
+
+    assert.strictEqual(fetchAborted, true, "stopSpeaking must abort pending OpenRouter fetch via AbortController");
+    assert.strictEqual(statusHistory[statusHistory.length - 1], false, "Speaking state must be false after stopSpeaking");
+
+    const logs = getDebugLogs();
+    const stopLogs = logs.filter((l) => l.stage === "TTS:Stop" && l.detail.includes("User pressed Stop button"));
+    assert.ok(stopLogs.length >= 1, "stopSpeaking must log TTS:Stop with the provided reason");
+  } finally {
+    globalThis.fetch = originalFetch;
+    unsubscribe();
+  }
+
+  // 3. chatStore session creation, rename, message persistence, and session title restore
+  const newSession = createStoredSession("Initial Topic");
+  assert.strictEqual(getActiveSessionId(), newSession.id);
+  assert.strictEqual(getStoredChatSessions()[0].title, "Initial Topic");
+
+  renameStoredSession(newSession.id, "Deep Late-Night Talk");
+  const restoredSessions = getStoredChatSessions();
+  const restoredMeta = restoredSessions.find((s) => s.id === newSession.id);
+  assert.ok(restoredMeta, "Renamed session must exist in stored sessions");
+  assert.strictEqual(restoredMeta!.title, "Deep Late-Night Talk", "Session title must be restored from chatStore");
+
+  saveStoredMessages(newSession.id, [
+    { id: "m1", role: "user", content: "Hello Sierra", timestamp: 1000 },
+    { id: "m2", role: "model", content: "Hey! Good to see you.", timestamp: 1001 },
+  ]);
+  const restoredMsgs = getStoredMessages(newSession.id);
+  assert.strictEqual(restoredMsgs.length, 2);
+  assert.strictEqual(restoredMsgs[1].content, "Hey! Good to see you.");
+});
+
+test("On-Device Conversation Memory (30-Entry Cap), Prompt Injection, Backup Export/Import, and Honesty Directives", async () => {
+  const storageMap: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in storageMap ? storageMap[k] : null),
+    setItem: (k: string, v: string) => {
+      storageMap[k] = String(v);
+    },
+    removeItem: (k: string) => {
+      delete storageMap[k];
+    },
+    clear: () => {
+      for (const k of Object.keys(storageMap)) delete storageMap[k];
+    },
+  };
+
+  const {
+    MAX_CONVERSATION_SUMMARIES,
+    saveConversationSummary,
+    getConversationSummaries,
+    clearConversationSummaries,
+    buildSierraSystemInstruction,
+  } = await import("../src/lib/persona");
+  const { exportLocalBackupData, importLocalBackupData } = await import("../src/lib/chatStore");
+
+  clearConversationSummaries();
+  assert.strictEqual(MAX_CONVERSATION_SUMMARIES, 30);
+
+  // 1. Store 35 summaries and verify cap of 30 with oldest 5 dropped
+  for (let i = 1; i <= 35; i++) {
+    saveConversationSummary({
+      id: `conv-${i}`,
+      source: i % 2 === 0 ? "live" : "chat",
+      title: `Topic ${i}`,
+      summary: `Discussed subject number ${i} in detail.`,
+      updatedAt: 1000 + i,
+    });
+  }
+
+  const stored = getConversationSummaries();
+  assert.strictEqual(stored.length, 30, "Must cap stored summaries at 30 entries");
+  assert.strictEqual(stored[0].id, "conv-6", "Oldest entries (1..5) must be dropped");
+  assert.strictEqual(stored[stored.length - 1].id, "conv-35", "Newest entry (35) must be retained");
+
+  // 2. Verify summaries and honesty directives are injected into both Sierra and Tyler system prompts
+  const sierraPrompt = buildSierraSystemInstruction("classy", "sfw", undefined, undefined, "sierra");
+  const tylerPrompt = buildSierraSystemInstruction("confident", "mature", undefined, undefined, "tyler");
+
+  for (const prompt of [sierraPrompt, tylerPrompt]) {
+    assert.ok(
+      prompt.includes("Injected Conversation Summaries (On-Device Memory):"),
+      "Prompt must include injected conversation summaries section"
+    );
+    assert.ok(
+      prompt.includes("Discussed subject number 35 in detail."),
+      "Prompt must inject the most recent conversation summaries"
+    );
+    assert.ok(
+      prompt.includes("only know what is in the injected summaries and current chat"),
+      "Prompt must state companion only knows what is in the injected summaries and current chat"
+    );
+    assert.ok(
+      prompt.includes("must not claim to remember everything") ||
+        prompt.includes("must NOT claim to remember everything"),
+      "Prompt must forbid claiming to remember everything"
+    );
+    assert.ok(
+      prompt.includes("wake word"),
+      "Prompt must forbid claiming unsupported abilities such as a wake word"
+    );
+  }
+
+  // 3. Verify JSON Export and Import backup round-trip
+  const backupJson = exportLocalBackupData();
+  clearConversationSummaries();
+  assert.strictEqual(getConversationSummaries().length, 0);
+
+  const importResult = importLocalBackupData(backupJson);
+  assert.strictEqual(importResult.summariesCount, 30);
+  assert.strictEqual(getConversationSummaries().length, 30);
+  assert.strictEqual(getConversationSummaries()[29].summary, "Discussed subject number 35 in detail.");
+});
+
+
+
 
