@@ -456,26 +456,41 @@ export function setActivePersonaId(personaId: string) {
   addDebugLog('Persona:Change', `Selected persona set to: ${mappedId}`);
 }
 
-export function getVoiceForPersona(personaId: PersonaId, identity: CompanionIdentity): string {
-  if (typeof localStorage !== 'undefined') {
-    const saved = localStorage.getItem(`sierra_voice_${identity}_${personaId}`);
-    if (saved && !saved.startsWith('tts-')) return saved;
-  }
+export function getDefaultLiveVoiceForPersona(personaId: PersonaId, identity: CompanionIdentity): LiveVoiceName {
   const persona = UNIFIED_PERSONAS[personaId] || UNIFIED_PERSONAS.classy;
   return identity === 'tyler' ? persona.defaultVoiceMale : persona.defaultVoiceFemale;
 }
 
-export function setVoiceForPersona(personaId: PersonaId, identity: CompanionIdentity, voiceId: string) {
-  if (typeof localStorage !== 'undefined') {
-    localStorage.setItem(`sierra_voice_${identity}_${personaId}`, voiceId);
-  }
-  addDebugLog('Voice:Change', `Voice for ${identity}/${personaId} set to: ${voiceId}`);
-}
+export const VOICE_ACCENT_OPTIONS = [
+  'Default',
+  'American',
+  'British',
+  'Australian',
+  'Canadian',
+  'Irish',
+  'Scottish',
+  'Southern US',
+  'Indian',
+  'New Zealand',
+] as const;
 
-export function getActiveVoiceForCurrentPersona(): string {
-  const id = getActiveIdentity();
-  const persona = getActivePersonaId();
-  return getVoiceForPersona(persona, id);
+export const VOICE_TONE_OPTIONS = [
+  'Default',
+  'Upbeat',
+  'Breezy',
+  'Firm',
+  'Warm',
+  'Calm',
+  'Playful',
+  'Sultry',
+  'Informative',
+  'Excitable',
+] as const;
+
+export interface LiveVoiceConfig {
+  voiceId: LiveVoiceName;
+  accent: string;
+  tone: string;
 }
 
 /**
@@ -488,6 +503,360 @@ export const OPENROUTER_TTS_ENDPOINT = 'https://openrouter.ai/api/v1/audio/speec
 export const OPENROUTER_TTS_MODEL = 'heygen/heygen-voice-1-turbo:free';
 export const OPENROUTER_TTS_DEFAULT_VOICE = 'nadine';
 
+export interface ChatVoiceConfig {
+  provider: SierraVoiceProvider;
+  voiceId: string;
+  speed: number;
+  pitch: number;
+  accent: string;
+  tone: string;
+  enabled: boolean;
+}
+
+export const VOICE_CONFIG_MIGRATION_KEY = 'sierra_voice_configs_migrated_v1';
+
+/**
+ * One-time migration: copies any existing single voice setting (`sierra_voice_${identity}_${persona}`)
+ * into both independent Live and Text Chat voice configs without overwriting already-configured values.
+ */
+export function migrateVoiceConfigs(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (localStorage.getItem(VOICE_CONFIG_MIGRATION_KEY) === 'true') {
+      return;
+    }
+
+    const identities: CompanionIdentity[] = ['sierra', 'tyler'];
+    const personas: PersonaId[] = ['classy', 'confident', 'dominant', 'unhinged', 'custom'];
+    const legacyProvider: SierraVoiceProvider =
+      localStorage.getItem('sierra_voice_provider') === 'openrouter' ? 'openrouter' : 'native';
+    const legacyPitchRaw = parseFloat(localStorage.getItem('sierra_tts_pitch') || '1.0');
+    const legacyPitch = isNaN(legacyPitchRaw) ? 1.0 : Math.max(0.5, Math.min(2.0, legacyPitchRaw));
+    const legacySpeedRaw = parseFloat(
+      localStorage.getItem('sierra_tts_rate') || localStorage.getItem('sierra_tts_speed') || '1.0'
+    );
+    const legacySpeed = isNaN(legacySpeedRaw) ? 1.0 : Math.max(0.5, Math.min(2.0, legacySpeedRaw));
+    const legacyEnabled = localStorage.getItem('sierra_chat_speech_enabled') === 'true';
+    const legacyAccent = localStorage.getItem('sierra_voice_accent') || 'Default';
+    const legacyTone = localStorage.getItem('sierra_voice_tone') || '';
+
+    for (const id of identities) {
+      for (const p of personas) {
+        const legacyVoice = localStorage.getItem(`sierra_voice_${id}_${p}`);
+        if (!legacyVoice) continue;
+
+        const liveKey = `sierra_live_voice_config_${id}_${p}`;
+        if (!localStorage.getItem(liveKey)) {
+          const isValidLive = SUPPORTED_LIVE_VOICES.includes(legacyVoice as LiveVoiceName);
+          const liveVoiceId: LiveVoiceName = isValidLive
+            ? (legacyVoice as LiveVoiceName)
+            : getDefaultLiveVoiceForPersona(p, id);
+          const defaultTone = GEMINI_LIVE_VOICES.find((v) => v.id === liveVoiceId)?.tone || 'Default';
+          const liveConfig: LiveVoiceConfig = {
+            voiceId: liveVoiceId,
+            accent: legacyAccent,
+            tone: legacyTone || defaultTone,
+          };
+          localStorage.setItem(liveKey, JSON.stringify(liveConfig));
+        }
+
+        const chatKey = `sierra_chat_voice_config_${id}_${p}`;
+        if (!localStorage.getItem(chatKey)) {
+          const chatConfig: ChatVoiceConfig = {
+            provider: legacyProvider,
+            voiceId: legacyVoice,
+            speed: legacySpeed,
+            pitch: legacyPitch,
+            accent: legacyAccent,
+            tone: legacyTone || 'Default',
+            enabled: legacyEnabled,
+          };
+          localStorage.setItem(chatKey, JSON.stringify(chatConfig));
+        }
+      }
+    }
+
+    localStorage.setItem(VOICE_CONFIG_MIGRATION_KEY, 'true');
+    addDebugLog('Voice:Migration', 'Completed one-time voice config migration to independent Live and Chat configs.');
+  } catch (err) {
+    console.warn('Voice config migration error:', err);
+  }
+}
+
+/**
+ * Merges incoming user transcript chunks across short pauses and deduplicates
+ * overlapping repeated text at chunk boundaries or within repeated phrases
+ * (e.g. "Do you remember" + "Do you remember what we talked about").
+ */
+export function mergeAndDeduplicateTranscript(existing: string, incoming: string): string {
+  const cleanIncoming = (incoming || '').replace(/\s+/g, ' ').trim();
+  const cleanExisting = (existing || '').replace(/\s+/g, ' ').trim();
+  if (!cleanIncoming) return cleanExisting;
+  if (!cleanExisting) return deduplicateRepeatedPhrases(cleanIncoming);
+
+  const lowerExisting = cleanExisting.toLowerCase();
+  const lowerIncoming = cleanIncoming.toLowerCase();
+
+  // Case 1: incoming is already identical or a prefix/suffix duplicate of existing
+  if (lowerExisting === lowerIncoming) return cleanExisting;
+  if (lowerIncoming.startsWith(lowerExisting)) {
+    return deduplicateRepeatedPhrases(cleanIncoming);
+  }
+  if (lowerExisting.endsWith(lowerIncoming)) {
+    return deduplicateRepeatedPhrases(cleanExisting);
+  }
+
+  // Case 2: Word-level suffix-of-existing matching prefix-of-incoming overlap
+  const existingWords = cleanExisting.split(' ');
+  const incomingWords = cleanIncoming.split(' ');
+  const maxOverlap = Math.min(existingWords.length, incomingWords.length);
+  for (let k = maxOverlap; k >= 1; k--) {
+    const suffix = existingWords.slice(existingWords.length - k).join(' ').toLowerCase().replace(/[.,!?]+$/g, '');
+    const prefix = incomingWords.slice(0, k).join(' ').toLowerCase().replace(/[.,!?]+$/g, '');
+    if (suffix && suffix === prefix) {
+      const merged = [...existingWords, ...incomingWords.slice(k)].join(' ');
+      return deduplicateRepeatedPhrases(merged);
+    }
+  }
+
+  // Case 3: Character-level join when chunks arrive across a short pause
+  const rawExisting = existing || '';
+  const rawIncoming = incoming || '';
+  const needsSpace =
+    rawExisting.length > 0 &&
+    !rawExisting.endsWith(' ') &&
+    !rawIncoming.startsWith(' ') &&
+    !/^[.,!?;:]/.test(rawIncoming);
+
+  return deduplicateRepeatedPhrases(`${cleanExisting}${needsSpace ? ' ' : ' '}${cleanIncoming}`.replace(/\s+/g, ' ').trim());
+}
+
+function deduplicateRepeatedPhrases(text: string): string {
+  const words = text.trim().split(/\s+/);
+  if (words.length < 2) return text.trim();
+  let result = [...words];
+  for (let n = Math.min(8, Math.floor(result.length / 2)); n >= 1; n--) {
+    const filtered: string[] = [];
+    let i = 0;
+    while (i < result.length) {
+      if (i + 2 * n <= result.length) {
+        const firstChunk = result.slice(i, i + n).join(' ').toLowerCase().replace(/[.,!?]+$/g, '');
+        const secondChunk = result.slice(i + n, i + 2 * n).join(' ').toLowerCase().replace(/[.,!?]+$/g, '');
+        if (firstChunk.length >= 2 && firstChunk === secondChunk) {
+          filtered.push(...result.slice(i + n, i + 2 * n));
+          i += 2 * n;
+          continue;
+        }
+      }
+      filtered.push(result[i]);
+      i++;
+    }
+    result = filtered;
+  }
+  return result.join(' ');
+}
+
+export function getLiveVoiceConfig(
+  personaId: PersonaId = getActivePersonaId(),
+  identity: CompanionIdentity = getActiveIdentity()
+): LiveVoiceConfig {
+  migrateVoiceConfigs();
+  const safePersona: PersonaId = personaId in UNIFIED_PERSONAS ? personaId : 'classy';
+  const defaultVoiceId = getDefaultLiveVoiceForPersona(safePersona, identity);
+  const defaultTone = GEMINI_LIVE_VOICES.find((v) => v.id === defaultVoiceId)?.tone || 'Default';
+  const fallback: LiveVoiceConfig = {
+    voiceId: defaultVoiceId,
+    accent: 'Default',
+    tone: defaultTone,
+  };
+
+  if (typeof localStorage === 'undefined') return fallback;
+
+  try {
+    const raw = localStorage.getItem(`sierra_live_voice_config_${identity}_${safePersona}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const validVoiceId: LiveVoiceName = SUPPORTED_LIVE_VOICES.includes(parsed.voiceId)
+        ? parsed.voiceId
+        : defaultVoiceId;
+      return {
+        voiceId: validVoiceId,
+        accent: typeof parsed.accent === 'string' && parsed.accent.trim() ? parsed.accent.trim() : 'Default',
+        tone: typeof parsed.tone === 'string' && parsed.tone.trim() ? parsed.tone.trim() : defaultTone,
+      };
+    }
+
+    // Check legacy key if not yet migrated
+    const legacy = localStorage.getItem(`sierra_voice_${identity}_${safePersona}`);
+    if (legacy && SUPPORTED_LIVE_VOICES.includes(legacy as LiveVoiceName)) {
+      return {
+        voiceId: legacy as LiveVoiceName,
+        accent: 'Default',
+        tone: GEMINI_LIVE_VOICES.find((v) => v.id === legacy)?.tone || defaultTone,
+      };
+    }
+  } catch {}
+
+  return fallback;
+}
+
+export function setLiveVoiceConfig(
+  partial: Partial<LiveVoiceConfig>,
+  personaId: PersonaId = getActivePersonaId(),
+  identity: CompanionIdentity = getActiveIdentity()
+): LiveVoiceConfig {
+  const safePersona: PersonaId = personaId in UNIFIED_PERSONAS ? personaId : 'classy';
+  const current = getLiveVoiceConfig(safePersona, identity);
+  const next: LiveVoiceConfig = {
+    voiceId:
+      partial.voiceId && SUPPORTED_LIVE_VOICES.includes(partial.voiceId)
+        ? partial.voiceId
+        : current.voiceId,
+    accent: partial.accent !== undefined ? partial.accent : current.accent,
+    tone: partial.tone !== undefined ? partial.tone : current.tone,
+  };
+
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(`sierra_live_voice_config_${identity}_${safePersona}`, JSON.stringify(next));
+  }
+  addDebugLog(
+    'LiveVoice:Config',
+    `[LiveVoice] Saved config for ${identity}/${safePersona}: voice=${next.voiceId}, accent=${next.accent}, tone=${next.tone}`
+  );
+  return next;
+}
+
+export function getChatVoiceConfig(
+  personaId: PersonaId = getActivePersonaId(),
+  identity: CompanionIdentity = getActiveIdentity()
+): ChatVoiceConfig {
+  migrateVoiceConfigs();
+  const safePersona: PersonaId = personaId in UNIFIED_PERSONAS ? personaId : 'classy';
+  const defaultVoiceId = getDefaultLiveVoiceForPersona(safePersona, identity);
+  const fallback: ChatVoiceConfig = {
+    provider: getSelectedVoiceProvider(),
+    voiceId: defaultVoiceId,
+    speed: getTtsRate(),
+    pitch: getTtsPitch(),
+    accent: 'Default',
+    tone: 'Default',
+    enabled: isChatSpeechEnabled(),
+  };
+
+  if (typeof localStorage === 'undefined') return fallback;
+
+  try {
+    const raw = localStorage.getItem(`sierra_chat_voice_config_${identity}_${safePersona}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        provider: parsed.provider === 'openrouter' ? 'openrouter' : 'native',
+        voiceId: typeof parsed.voiceId === 'string' && parsed.voiceId.trim() ? parsed.voiceId.trim() : defaultVoiceId,
+        speed: typeof parsed.speed === 'number' && !isNaN(parsed.speed) ? Math.max(0.5, Math.min(2.0, parsed.speed)) : fallback.speed,
+        pitch: typeof parsed.pitch === 'number' && !isNaN(parsed.pitch) ? Math.max(0.5, Math.min(2.0, parsed.pitch)) : fallback.pitch,
+        accent: typeof parsed.accent === 'string' && parsed.accent.trim() ? parsed.accent.trim() : 'Default',
+        tone: typeof parsed.tone === 'string' && parsed.tone.trim() ? parsed.tone.trim() : 'Default',
+        enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : fallback.enabled,
+      };
+    }
+
+    const legacy = localStorage.getItem(`sierra_voice_${identity}_${safePersona}`);
+    if (legacy && !legacy.startsWith('tts-')) {
+      return {
+        ...fallback,
+        voiceId: legacy,
+      };
+    }
+  } catch {}
+
+  return fallback;
+}
+
+export function setChatVoiceConfig(
+  partial: Partial<ChatVoiceConfig>,
+  personaId: PersonaId = getActivePersonaId(),
+  identity: CompanionIdentity = getActiveIdentity()
+): ChatVoiceConfig {
+  const safePersona: PersonaId = personaId in UNIFIED_PERSONAS ? personaId : 'classy';
+  const current = getChatVoiceConfig(safePersona, identity);
+  const next: ChatVoiceConfig = {
+    provider: partial.provider !== undefined ? partial.provider : current.provider,
+    voiceId: partial.voiceId !== undefined ? partial.voiceId : current.voiceId,
+    speed:
+      partial.speed !== undefined
+        ? Math.max(0.5, Math.min(2.0, partial.speed))
+        : current.speed,
+    pitch:
+      partial.pitch !== undefined
+        ? Math.max(0.5, Math.min(2.0, partial.pitch))
+        : current.pitch,
+    accent: partial.accent !== undefined ? partial.accent : current.accent,
+    tone: partial.tone !== undefined ? partial.tone : current.tone,
+    enabled: partial.enabled !== undefined ? partial.enabled : current.enabled,
+  };
+
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(`sierra_chat_voice_config_${identity}_${safePersona}`, JSON.stringify(next));
+    // Sync top-level TTS keys when updated through ChatVoiceConfig
+    if (partial.provider !== undefined) {
+      localStorage.setItem('sierra_voice_provider', next.provider);
+    }
+    if (partial.speed !== undefined) {
+      localStorage.setItem('sierra_tts_rate', next.speed.toString());
+      localStorage.setItem('sierra_tts_speed', next.speed.toString());
+    }
+    if (partial.pitch !== undefined) {
+      localStorage.setItem('sierra_tts_pitch', next.pitch.toString());
+    }
+    if (partial.enabled !== undefined) {
+      localStorage.setItem('sierra_chat_speech_enabled', next.enabled ? 'true' : 'false');
+    }
+  }
+  addDebugLog(
+    'ChatVoice:Config',
+    `[ChatVoice] Saved config for ${identity}/${safePersona}: provider=${next.provider}, voice=${next.voiceId}, speed=${next.speed}, pitch=${next.pitch}, accent=${next.accent}, tone=${next.tone}, enabled=${next.enabled}`
+  );
+  return next;
+}
+
+export function resetTtsSlidersToDefault(
+  personaId: PersonaId = getActivePersonaId(),
+  identity: CompanionIdentity = getActiveIdentity()
+): ChatVoiceConfig & { rate: number } {
+  setTtsPitch(1.0);
+  setTtsRate(1.0);
+  const updated = setChatVoiceConfig({ pitch: 1.0, speed: 1.0 }, personaId, identity);
+  return { ...updated, rate: 1.0 };
+}
+
+export function getVoiceForPersona(personaId: PersonaId, identity: CompanionIdentity): string {
+  if (typeof localStorage !== 'undefined') {
+    const liveRaw = localStorage.getItem(`sierra_live_voice_config_${identity}_${personaId}`);
+    if (liveRaw) {
+      try {
+        const parsed = JSON.parse(liveRaw);
+        if (parsed.voiceId) return parsed.voiceId;
+      } catch {}
+    }
+    const saved = localStorage.getItem(`sierra_voice_${identity}_${personaId}`);
+    if (saved && !saved.startsWith('tts-')) return saved;
+  }
+  return getDefaultLiveVoiceForPersona(personaId, identity);
+}
+
+export function setVoiceForPersona(personaId: PersonaId, identity: CompanionIdentity, voiceId: string) {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(`sierra_voice_${identity}_${personaId}`, voiceId);
+  }
+  addDebugLog('Voice:Change', `Voice for ${identity}/${personaId} set to: ${voiceId}`);
+}
+
+export function getActiveVoiceForCurrentPersona(): string {
+  const id = getActiveIdentity();
+  const persona = getActivePersonaId();
+  return getLiveVoiceConfig(persona, id).voiceId;
+}
+
 export function getSelectedVoiceProvider(): SierraVoiceProvider {
   if (typeof localStorage === 'undefined') return 'native';
   const saved = localStorage.getItem('sierra_voice_provider');
@@ -497,6 +866,16 @@ export function getSelectedVoiceProvider(): SierraVoiceProvider {
 export function setSelectedVoiceProvider(provider: SierraVoiceProvider) {
   if (typeof localStorage !== 'undefined') {
     localStorage.setItem('sierra_voice_provider', provider);
+    try {
+      const id = getActiveIdentity();
+      const p = getActivePersonaId();
+      const raw = localStorage.getItem(`sierra_chat_voice_config_${id}_${p}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        parsed.provider = provider;
+        localStorage.setItem(`sierra_chat_voice_config_${id}_${p}`, JSON.stringify(parsed));
+      }
+    } catch {}
   }
   addDebugLog('TTS:VoiceProvider', `Text chat voice provider set to: ${provider.toUpperCase()}`);
 }
@@ -564,6 +943,67 @@ export function setChatSpeechEnabled(enabled: boolean) {
 }
 
 /**
+ * Builds an explicit vocal speaking-style directive for the chosen accent and tone.
+ * Compatible with Language Lock (keeps languageCode as the base language while instructing accent and vocal inflection).
+ * Always includes the anti-monotone directive so responses vary pitch, pace, and genuine emotion.
+ */
+export function buildVoiceStyleDirective(
+  accent?: string,
+  tone?: string,
+  languageCode: string = 'en-US'
+): string {
+  const cleanAccent = accent && accent.trim() && accent.toLowerCase() !== 'all' && accent.toLowerCase() !== 'default'
+    ? accent.trim()
+    : '';
+  const cleanTone = tone && tone.trim() && tone.toLowerCase() !== 'all' && tone.toLowerCase() !== 'default'
+    ? tone.trim()
+    : '';
+
+  const accentMap: Record<string, string> = {
+    american: 'Speak with a natural American accent and authentic American conversational cadence.',
+    british: 'Speak with a natural, authentic British accent, subtle British vocal inflection, and crisp articulation.',
+    australian: 'Speak with a natural, authentic Australian accent and warm Aussie vowel inflection and rhythm.',
+    canadian: 'Speak with a natural, friendly Canadian accent and cadence.',
+    irish: 'Speak with a natural, melodic Irish accent and warm lilt.',
+    scottish: 'Speak with a natural, expressive Scottish accent and rhythmic cadence.',
+    'southern us': 'Speak with a warm, natural Southern US drawl and charming cadence.',
+    indian: 'Speak with a natural, articulate Indian English accent and melodic rhythm.',
+    'new zealand': 'Speak with a natural, relaxed New Zealand (Kiwi) accent and vowel inflection.',
+  };
+
+  const toneMap: Record<string, string> = {
+    upbeat: 'Deliver your voice with upbeat, energetic, bright, and expressive intonation.',
+    breezy: 'Deliver your voice with a breezy, effortless, warm, and relaxed conversational flow.',
+    firm: 'Deliver your voice with a firm, confident, grounded, and self-assured vocal presence.',
+    warm: 'Deliver your voice with deep warmth, affectionate resonance, and inviting intimacy.',
+    calm: 'Deliver your voice with a calm, soothing, unhurried, and steady vocal cadence.',
+    playful: 'Deliver your voice with playful, teasing, lively, and spirited vocal energy.',
+    sultry: 'Deliver your voice with a low, smooth, sultry, and magnetic vocal texture.',
+    informative: 'Deliver your voice with clear, resonant, articulate, and engaging vocal poise.',
+    excitable: 'Deliver your voice with dynamic, animated, enthusiastic, and high-energy vocal inflection.',
+  };
+
+  const accentLine = cleanAccent
+    ? accentMap[cleanAccent.toLowerCase()] || `Speak with a natural ${cleanAccent} accent and vocal inflection.`
+    : 'Speak with a natural, authentic conversational cadence.';
+
+  const toneLine = cleanTone
+    ? toneMap[cleanTone.toLowerCase()] || `Use a ${cleanTone.toLowerCase()}, expressive vocal tone.`
+    : 'Use an expressive, emotionally attuned vocal tone.';
+
+  const isEnglish = !languageCode || languageCode.toLowerCase().startsWith('en');
+  const langObj = SUPPORTED_LIVE_LANGUAGES.find((l) => l.code.toLowerCase() === (languageCode || 'en-US').toLowerCase());
+  const languageGuard = isEnglish
+    ? 'Stay in English.'
+    : `Stay in ${langObj ? langObj.name : languageCode}.`;
+
+  const antiMonotone =
+    'Never sound flat or monotone. Vary your pitch and pace, and show genuine emotion in your voice.';
+
+  return `Voice Style Directive:\n- ${accentLine}\n- ${toneLine}\n- ${antiMonotone}\n- ${languageGuard}`;
+}
+
+/**
  * Logs a standard one-line session start summary to the persistent debug log
  * [Session:Start] identity: <name>, persona: <id>, contentMode: <mode>, voice: <voiceId>
  */
@@ -574,9 +1014,18 @@ export function logSessionStartSummary(
   contentMode: string,
   voiceId: string
 ) {
-  const line = `[Session:Start:${source}] identity: ${identity}, persona: ${personaId}, contentMode: ${contentMode}, voice: ${voiceId}`;
-  addDebugLog(`Session:Start:${source}`, line);
-  console.log(line);
+  const safePersona: PersonaId = personaId in UNIFIED_PERSONAS ? (personaId as PersonaId) : 'classy';
+  if (source === 'Live') {
+    const liveCfg = getLiveVoiceConfig(safePersona, identity);
+    const line = `[Session:Start:Live] identity: ${identity}, persona: ${personaId}, contentMode: ${contentMode}, voice: ${voiceId || liveCfg.voiceId}, accent: ${liveCfg.accent}, tone: ${liveCfg.tone}`;
+    addDebugLog('Session:Start:Live', line);
+    console.log(line);
+  } else {
+    const chatCfg = getChatVoiceConfig(safePersona, identity);
+    const line = `[Session:Start:Chat] identity: ${identity}, persona: ${personaId}, contentMode: ${contentMode}, provider: ${chatCfg.provider}, voice: ${voiceId || chatCfg.voiceId}, speed: ${chatCfg.speed}, pitch: ${chatCfg.pitch}, accent: ${chatCfg.accent}, tone: ${chatCfg.tone}, speechEnabled: ${chatCfg.enabled}`;
+    addDebugLog('Session:Start:Chat', line);
+    console.log(line);
+  }
 }
 
 export interface SierraPersonaConfig {
@@ -764,6 +1213,7 @@ export function saveConversationSummary(entry: {
 
   try {
     localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(capped));
+    addDebugLog('Memory', `[Memory] Saved summary #${capped.length}`);
   } catch (err) {
     console.warn('Failed to save conversation summary:', err);
   }
@@ -772,6 +1222,7 @@ export function saveConversationSummary(entry: {
 
 /**
  * Generates and stores a concise summary from a conversation's messages.
+ * Requires at least one user turn AND at least one Sierra/model turn.
  */
 export function summarizeAndSaveConversation(
   id: string,
@@ -792,13 +1243,15 @@ export function summarizeAndSaveConversation(
     .slice(-1)
     .map((m) => m.content.replace(/\s+/g, ' ').trim().slice(0, 90));
 
-  const parts: string[] = [];
-  if (userTurns.length > 0) {
-    parts.push(`User: ${userTurns.join(' / ')}`);
+  // Save a summary only if at least one user turn and one Sierra turn exist
+  if (userTurns.length === 0 || modelTurns.length === 0) {
+    return null;
   }
-  if (modelTurns.length > 0) {
-    parts.push(`Reply: ${modelTurns.join(' / ')}`);
-  }
+
+  const parts: string[] = [
+    `User: ${userTurns.join(' / ')}`,
+    `Reply: ${modelTurns.join(' / ')}`,
+  ];
 
   const summaryText = parts.join(' | ').slice(0, 260);
   if (!summaryText) return null;
@@ -823,16 +1276,22 @@ export function clearConversationSummaries(): void {
 /**
  * Builds the effective system instruction dynamically for any persona and content mode,
  * preserving consistent personality while activating the appropriate content directives,
- * honesty rules, and recent on-device conversation summaries.
+ * honesty rules, Voice Style Directive, and recent on-device conversation summaries.
  */
 export function buildSierraSystemInstruction(
   personaId: string = 'classy',
   contentMode: ContentMode = 'sfw',
   customDirectives?: string,
   languageCode?: string,
-  identityParam?: CompanionIdentity
+  identityParam?: CompanionIdentity,
+  accentOverride?: string,
+  toneOverride?: string
 ): string {
   const activeIdentity = identityParam || getActiveIdentity();
+  const safePersona: PersonaId = personaId in UNIFIED_PERSONAS ? (personaId as PersonaId) : getActivePersonaId();
+  const liveCfg = getLiveVoiceConfig(safePersona, activeIdentity);
+  const effectiveAccent = accentOverride !== undefined ? accentOverride : liveCfg.accent;
+  const effectiveTone = toneOverride !== undefined ? toneOverride : liveCfg.tone;
 
   // Support unified persona keys and legacy IDs
   let instruction = '';
@@ -849,27 +1308,35 @@ export function buildSierraSystemInstruction(
   }
 
   const modeConfig = CONTENT_MODES[contentMode] || CONTENT_MODES.sfw;
+  const voiceStyleDirective = buildVoiceStyleDirective(effectiveAccent, effectiveTone, languageCode || 'en-US');
 
   const sections: string[] = [
     instruction,
     `\n---\n${modeConfig.directives}`,
+    `\n---\n${voiceStyleDirective}`,
     `\n---\nMemory & Capability Honesty Directives:\n- You only know what is in the injected summaries and current chat.\n- You must NOT claim to remember everything or invent past conversations that are not in the injected summaries or current chat.\n- You must NOT claim abilities you lack (for example, a wake word, background always-on listening when the session is closed, or access to external device data not shared here).`,
   ];
 
+  // Re-read summaries fresh from localStorage at each session start
   const recentSummaries = getConversationSummaries();
-  if (recentSummaries.length > 0) {
-    const formattedSummaries = recentSummaries
-      .slice(-15)
+  const injectedSummaries = recentSummaries.slice(-15);
+  if (injectedSummaries.length > 0) {
+    const formattedSummaries = injectedSummaries
       .map((item) => {
         const dateStr = new Date(item.updatedAt).toISOString().split('T')[0];
         const label = item.title ? `${item.source.toUpperCase()}: ${item.title}` : item.source.toUpperCase();
         return `- [${dateStr} | ${label}] ${item.summary}`;
       })
       .join('\n');
+    addDebugLog(
+      'Memory',
+      `[Memory] Injected ${injectedSummaries.length} summaries, ${formattedSummaries.length} chars`
+    );
     sections.push(
       `\n---\nInjected Conversation Summaries (On-Device Memory):\n${formattedSummaries}`
     );
   } else {
+    addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars`);
     sections.push(
       `\n---\nInjected Conversation Summaries (On-Device Memory):\nNo prior conversation summaries stored on this device yet.`
     );

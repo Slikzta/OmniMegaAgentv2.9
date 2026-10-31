@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { X, Check, Volume2, Sparkles, Filter, AlertCircle, Loader2 } from 'lucide-react';
+import { X, Check, Volume2, Sparkles, Filter, AlertCircle, Loader2, ShieldCheck, Flame, RotateCcw } from 'lucide-react';
 import {
   CompanionIdentity,
   IDENTITIES,
@@ -7,17 +7,28 @@ import {
   UNIFIED_PERSONAS,
   VoiceOption,
   GEMINI_LIVE_VOICES,
+  LiveVoiceName,
+  VOICE_ACCENT_OPTIONS,
+  VOICE_TONE_OPTIONS,
   getActiveIdentity,
   setActiveIdentity,
   getActivePersonaId,
   setActivePersonaId,
-  getVoiceForPersona,
-  setVoiceForPersona,
+  getLiveVoiceConfig,
+  setLiveVoiceConfig,
+  getChatVoiceConfig,
+  setChatVoiceConfig,
+  resetTtsSlidersToDefault,
   SierraVoiceProvider,
-  getSelectedVoiceProvider,
   setSelectedVoiceProvider,
+  setChatSpeechEnabled,
+  setTtsPitch,
+  setTtsRate,
   OPENROUTER_TTS_MODEL,
+  ContentMode,
+  CONTENT_MODES,
 } from '../lib/persona';
+import { useContentMode } from '../lib/contentModeStore';
 import {
   fetchAvailableDeviceVoices,
   probeVoice,
@@ -25,22 +36,66 @@ import {
   stopSpeaking,
 } from '../lib/ttsService';
 
-interface PersonaVoiceModalProps {
+export type ModalSurfaceMode = 'persona' | 'live-voice' | 'chat-voice';
+
+export interface PersonaVoiceModalProps {
   isOpen: boolean;
   onClose: () => void;
+  mode?: ModalSurfaceMode;
   onChanged?: (identity: CompanionIdentity, personaId: PersonaId, voiceId: string) => void;
+  onLiveVoiceConfigChanged?: (config: { voiceId: LiveVoiceName; accent: string; tone: string }) => void;
+  onChatVoiceConfigChanged?: (config: {
+    provider: SierraVoiceProvider;
+    voiceId: string;
+    speed: number;
+    pitch: number;
+    accent: string;
+    tone: string;
+    enabled: boolean;
+  }) => void;
 }
+
+export const PersonaModal: React.FC<Omit<PersonaVoiceModalProps, 'mode'>> = (props) => (
+  <PersonaVoiceModal {...props} mode="persona" />
+);
+
+export const VoiceModal: React.FC<
+  Omit<PersonaVoiceModalProps, 'mode'> & { surface: 'live' | 'chat' }
+> = ({ surface, ...props }) => (
+  <PersonaVoiceModal {...props} mode={surface === 'live' ? 'live-voice' : 'chat-voice'} />
+);
 
 export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
   isOpen,
   onClose,
+  mode = 'persona',
   onChanged,
+  onLiveVoiceConfigChanged,
+  onChatVoiceConfigChanged,
 }) => {
   const [selectedIdentity, setSelectedIdentity] = useState<CompanionIdentity>(getActiveIdentity());
   const [selectedPersonaId, setSelectedPersonaId] = useState<PersonaId>(getActivePersonaId());
-  const [currentVoiceId, setCurrentVoiceId] = useState<string>(
-    getVoiceForPersona(getActivePersonaId(), getActiveIdentity())
-  );
+  const [contentMode, setContentMode] = useContentMode();
+  const [customDirectives, setCustomDirectives] = useState<string>(() => {
+    if (typeof localStorage === 'undefined') return '';
+    return localStorage.getItem('sierra_custom_directives') || '';
+  });
+
+  // Independent Live Voice State
+  const initialLiveCfg = getLiveVoiceConfig(selectedPersonaId, selectedIdentity);
+  const [liveVoiceId, setLiveVoiceId] = useState<LiveVoiceName>(initialLiveCfg.voiceId);
+  const [liveAccent, setLiveAccent] = useState<string>(initialLiveCfg.accent || 'Default');
+  const [liveTone, setLiveTone] = useState<string>(initialLiveCfg.tone || 'Default');
+
+  // Independent Chat Voice State
+  const initialChatCfg = getChatVoiceConfig(selectedPersonaId, selectedIdentity);
+  const [chatProvider, setChatProvider] = useState<SierraVoiceProvider>(initialChatCfg.provider);
+  const [chatVoiceId, setChatVoiceId] = useState<string>(initialChatCfg.voiceId);
+  const [chatSpeed, setChatSpeed] = useState<number>(initialChatCfg.speed);
+  const [chatPitch, setChatPitch] = useState<number>(initialChatCfg.pitch);
+  const [chatAccent, setChatAccent] = useState<string>(initialChatCfg.accent || 'Default');
+  const [chatTone, setChatTone] = useState<string>(initialChatCfg.tone || 'Default');
+  const [chatSpeechEnabledState, setChatSpeechEnabledState] = useState<boolean>(initialChatCfg.enabled);
 
   const [availableVoices, setAvailableVoices] = useState<VoiceOption[]>(GEMINI_LIVE_VOICES);
   const [isLoadingVoices, setIsLoadingVoices] = useState(false);
@@ -48,79 +103,205 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
   const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
 
-  // Voice Provider: Native TTS vs OpenRouter Voice (for text-chat replies)
-  const [voiceProvider, setVoiceProviderState] = useState<SierraVoiceProvider>(getSelectedVoiceProvider());
-
-  // Filters
+  // Gender filter for voice list
   const [genderFilter, setGenderFilter] = useState<'all' | 'female' | 'male'>('all');
-  const [toneFilter, setToneFilter] = useState<string>('all');
-  const [accentFilter, setAccentFilter] = useState<string>('all');
 
-  // Discover real device voices on open
+  // Refresh state from storage whenever modal opens
   useEffect(() => {
     if (!isOpen) return;
+    const id = getActiveIdentity();
+    const pId = getActivePersonaId();
+    setSelectedIdentity(id);
+    setSelectedPersonaId(pId);
+    if (typeof localStorage !== 'undefined') {
+      setCustomDirectives(localStorage.getItem('sierra_custom_directives') || '');
+    }
 
-    let mounted = true;
-    setIsLoadingVoices(true);
+    const lCfg = getLiveVoiceConfig(pId, id);
+    setLiveVoiceId(lCfg.voiceId);
+    setLiveAccent(lCfg.accent || 'Default');
+    setLiveTone(lCfg.tone || 'Default');
+
+    const cCfg = getChatVoiceConfig(pId, id);
+    setChatProvider(cCfg.provider);
+    setChatVoiceId(cCfg.voiceId);
+    setChatSpeed(cCfg.speed);
+    setChatPitch(cCfg.pitch);
+    setChatAccent(cCfg.accent || 'Default');
+    setChatTone(cCfg.tone || 'Default');
+    setChatSpeechEnabledState(cCfg.enabled);
     setVoiceNotice(null);
 
-    fetchAvailableDeviceVoices()
-      .then((voices) => {
-        if (!mounted) return;
-        setAvailableVoices(voices);
-        setIsLoadingVoices(false);
-      })
-      .catch(() => {
-        if (!mounted) return;
-        setIsLoadingVoices(false);
-      });
+    if (mode === 'chat-voice') {
+      let mounted = true;
+      setIsLoadingVoices(true);
+      fetchAvailableDeviceVoices()
+        .then((voices) => {
+          if (!mounted) return;
+          setAvailableVoices(voices);
+          setIsLoadingVoices(false);
+        })
+        .catch(() => {
+          if (!mounted) return;
+          setIsLoadingVoices(false);
+        });
+      return () => {
+        mounted = false;
+        stopSpeaking();
+      };
+    } else if (mode === 'live-voice') {
+      setAvailableVoices(GEMINI_LIVE_VOICES);
+    }
 
     return () => {
-      mounted = false;
       stopSpeaking();
     };
-  }, [isOpen]);
+  }, [isOpen, mode]);
 
-  // Update voice state whenever identity changes
   const handleIdentityChange = (newIdentity: CompanionIdentity) => {
     setSelectedIdentity(newIdentity);
     setActiveIdentity(newIdentity);
-    const voiceForNewId = getVoiceForPersona(selectedPersonaId, newIdentity);
-    setCurrentVoiceId(voiceForNewId);
+
+    const lCfg = getLiveVoiceConfig(selectedPersonaId, newIdentity);
+    setLiveVoiceId(lCfg.voiceId);
+    setLiveAccent(lCfg.accent || 'Default');
+    setLiveTone(lCfg.tone || 'Default');
+
+    const cCfg = getChatVoiceConfig(selectedPersonaId, newIdentity);
+    setChatProvider(cCfg.provider);
+    setChatVoiceId(cCfg.voiceId);
+    setChatSpeed(cCfg.speed);
+    setChatPitch(cCfg.pitch);
+    setChatAccent(cCfg.accent || 'Default');
+    setChatTone(cCfg.tone || 'Default');
+    setChatSpeechEnabledState(cCfg.enabled);
+
     setVoiceNotice(null);
-    onChanged?.(newIdentity, selectedPersonaId, voiceForNewId);
+    const activeVoice = mode === 'chat-voice' ? cCfg.voiceId : lCfg.voiceId;
+    onChanged?.(newIdentity, selectedPersonaId, activeVoice);
   };
 
   const handlePersonaSelect = (personaId: PersonaId) => {
     setSelectedPersonaId(personaId);
     setActivePersonaId(personaId);
-    const voice = getVoiceForPersona(personaId, selectedIdentity);
-    setCurrentVoiceId(voice);
-    setVoiceNotice(null);
-    onChanged?.(selectedIdentity, personaId, voice);
+
+    const lCfg = getLiveVoiceConfig(personaId, selectedIdentity);
+    const cCfg = getChatVoiceConfig(personaId, selectedIdentity);
+    setLiveVoiceId(lCfg.voiceId);
+    setChatVoiceId(cCfg.voiceId);
+
+    const activeVoice = mode === 'chat-voice' ? cCfg.voiceId : lCfg.voiceId;
+    onChanged?.(selectedIdentity, personaId, activeVoice);
   };
 
-  // Lazy probe when selecting a voice
-  const handleVoiceSelect = useCallback(async (voice: VoiceOption) => {
-    setCurrentVoiceId(voice.id);
-    setVoiceForPersona(selectedPersonaId, selectedIdentity, voice.id);
-    onChanged?.(selectedIdentity, selectedPersonaId, voice.id);
-
-    // Run lazy probe on selection
-    setProbingVoiceId(voice.id);
-    const res = await probeVoice(voice);
-    setProbingVoiceId(null);
-
-    if (!res.ok) {
-      setVoiceNotice(`"${voice.name}" is currently unavailable on this device (${res.error || 'Playback error'}). A fallback voice will be used.`);
-    } else {
-      setVoiceNotice(null);
+  const handleCustomDirectivesChange = (val: string) => {
+    setCustomDirectives(val);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('sierra_custom_directives', val);
     }
-  }, [selectedPersonaId, selectedIdentity, onChanged]);
+  };
+
+  // Live Voice Handlers
+  const handleLiveVoiceSelect = (voice: VoiceOption) => {
+    const nextVoiceId = voice.id as LiveVoiceName;
+    setLiveVoiceId(nextVoiceId);
+    const updated = setLiveVoiceConfig({ voiceId: nextVoiceId }, selectedPersonaId, selectedIdentity);
+    onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
+    onLiveVoiceConfigChanged?.(updated);
+  };
+
+  const handleLiveAccentSelect = (accent: string) => {
+    setLiveAccent(accent);
+    const updated = setLiveVoiceConfig({ accent }, selectedPersonaId, selectedIdentity);
+    onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
+    onLiveVoiceConfigChanged?.(updated);
+  };
+
+  const handleLiveToneSelect = (tone: string) => {
+    setLiveTone(tone);
+    const updated = setLiveVoiceConfig({ tone }, selectedPersonaId, selectedIdentity);
+    onChanged?.(selectedIdentity, selectedPersonaId, updated.voiceId);
+    onLiveVoiceConfigChanged?.(updated);
+  };
+
+  // Chat Voice Handlers
+  const handleChatProviderChange = (provider: SierraVoiceProvider) => {
+    setChatProvider(provider);
+    setSelectedVoiceProvider(provider);
+    const updated = setChatVoiceConfig({ provider }, selectedPersonaId, selectedIdentity);
+    onChatVoiceConfigChanged?.(updated);
+  };
+
+  const handleChatSpeechToggle = (enabled: boolean) => {
+    setChatSpeechEnabledState(enabled);
+    setChatSpeechEnabled(enabled);
+    const updated = setChatVoiceConfig({ enabled }, selectedPersonaId, selectedIdentity);
+    if (!enabled) {
+      stopSpeaking('Chat speech muted in Voice Modal');
+    }
+    onChatVoiceConfigChanged?.(updated);
+  };
+
+  const handleChatSpeedChange = (speed: number) => {
+    const rounded = parseFloat(speed.toFixed(2));
+    setChatSpeed(rounded);
+    setTtsRate(rounded);
+    const updated = setChatVoiceConfig({ speed: rounded }, selectedPersonaId, selectedIdentity);
+    onChatVoiceConfigChanged?.(updated);
+  };
+
+  const handleChatPitchChange = (pitch: number) => {
+    const rounded = parseFloat(pitch.toFixed(2));
+    setChatPitch(rounded);
+    setTtsPitch(rounded);
+    const updated = setChatVoiceConfig({ pitch: rounded }, selectedPersonaId, selectedIdentity);
+    onChatVoiceConfigChanged?.(updated);
+  };
+
+  const handleResetSliders = () => {
+    const updated = resetTtsSlidersToDefault(selectedPersonaId, selectedIdentity);
+    setChatSpeed(1.0);
+    setChatPitch(1.0);
+    onChatVoiceConfigChanged?.(updated);
+  };
+
+  const handleChatAccentSelect = (accent: string) => {
+    setChatAccent(accent);
+    const updated = setChatVoiceConfig({ accent }, selectedPersonaId, selectedIdentity);
+    onChatVoiceConfigChanged?.(updated);
+  };
+
+  const handleChatToneSelect = (tone: string) => {
+    setChatTone(tone);
+    const updated = setChatVoiceConfig({ tone }, selectedPersonaId, selectedIdentity);
+    onChatVoiceConfigChanged?.(updated);
+  };
+
+  const handleChatVoiceSelect = useCallback(
+    async (voice: VoiceOption) => {
+      setChatVoiceId(voice.id);
+      const updated = setChatVoiceConfig({ voiceId: voice.id }, selectedPersonaId, selectedIdentity);
+      onChanged?.(selectedIdentity, selectedPersonaId, voice.id);
+      onChatVoiceConfigChanged?.(updated);
+
+      setProbingVoiceId(voice.id);
+      const res = await probeVoice(voice);
+      setProbingVoiceId(null);
+
+      if (!res.ok) {
+        setVoiceNotice(
+          `"${voice.name}" is currently unavailable on this device (${res.error || 'Playback error'}). A fallback voice will be used.`
+        );
+      } else {
+        setVoiceNotice(null);
+      }
+    },
+    [selectedPersonaId, selectedIdentity, onChanged, onChatVoiceConfigChanged]
+  );
 
   const handleTestVoice = async (voice: VoiceOption) => {
     if (previewingVoiceId === voice.id) {
-      await stopSpeaking();
+      await stopSpeaking('Stopped voice preview');
       setPreviewingVoiceId(null);
       return;
     }
@@ -128,18 +309,25 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     setPreviewingVoiceId(voice.id);
     setVoiceNotice(null);
 
-    // Run probe first
-    const probeRes = await probeVoice(voice);
-    if (!probeRes.ok) {
-      setVoiceNotice(`"${voice.name}" failed verification: ${probeRes.error || 'Device synthesis unavailable'}`);
-      setPreviewingVoiceId(null);
-      return;
+    if (mode === 'chat-voice' && chatProvider === 'native') {
+      const probeRes = await probeVoice(voice);
+      if (!probeRes.ok) {
+        setVoiceNotice(`"${voice.name}" failed verification: ${probeRes.error || 'Device synthesis unavailable'}`);
+        setPreviewingVoiceId(null);
+        return;
+      }
     }
 
     const identityName = selectedIdentity === 'tyler' ? 'Tyler' : 'Sierra';
     const sampleText = `Hi, I'm ${identityName}. I'm ready to talk with you in the ${UNIFIED_PERSONAS[selectedPersonaId]?.name || 'Classy'} style.`;
-    
-    const playRes = await testVoicePlayback(voice.id, sampleText, selectedIdentity, selectedPersonaId);
+
+    const playRes = await testVoicePlayback(
+      voice.id,
+      sampleText,
+      selectedIdentity,
+      selectedPersonaId,
+      mode === 'live-voice' ? 'native' : chatProvider
+    );
     setPreviewingVoiceId(null);
 
     if (!playRes.ok) {
@@ -147,42 +335,34 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
     }
   };
 
-  // Currently selected voice object
+  const currentVoiceId = mode === 'live-voice' ? liveVoiceId : chatVoiceId;
+  const voicePool = mode === 'live-voice' ? GEMINI_LIVE_VOICES : availableVoices;
+
   const activeVoiceOption = useMemo(() => {
-    return availableVoices.find((v) => v.id === currentVoiceId) || availableVoices[0];
-  }, [availableVoices, currentVoiceId]);
+    return voicePool.find((v) => v.id === currentVoiceId) || voicePool[0];
+  }, [voicePool, currentVoiceId]);
 
-  // Available metadata tones across voices (only from metadata)
-  const allTones = useMemo(() => {
-    const set = new Set<string>();
-    availableVoices.forEach((v) => {
-      if (v.tone) set.add(v.tone);
-    });
-    return Array.from(set);
-  }, [availableVoices]);
-
-  // Available accents (strictly derived from real locales)
-  const allAccents = useMemo(() => {
-    const set = new Set<string>();
-    availableVoices.forEach((v) => {
-      if (!v.isLiveVoice && v.accent) set.add(v.accent);
-    });
-    return Array.from(set);
-  }, [availableVoices]);
-
-  // Filtered voice list
   const filteredVoices = useMemo(() => {
-    return availableVoices.filter((voice) => {
+    return voicePool.filter((voice) => {
       if (genderFilter !== 'all' && voice.gender !== genderFilter) return false;
-      if (toneFilter !== 'all' && voice.tone !== toneFilter) return false;
-      if (accentFilter !== 'all') {
-        if (!voice.accent || voice.accent !== accentFilter) return false;
+      if (mode === 'chat-voice' && chatProvider === 'native' && chatAccent !== 'Default') {
+        // When filtering native device voices by accent, prefer matching accent or keep Live fallback voices visible
+        if (!voice.isLiveVoice && voice.accent && voice.accent.toLowerCase() !== chatAccent.toLowerCase()) {
+          return false;
+        }
       }
       return true;
     });
-  }, [availableVoices, genderFilter, toneFilter, accentFilter]);
+  }, [voicePool, genderFilter, mode, chatProvider, chatAccent]);
 
   if (!isOpen) return null;
+
+  const modalTitle =
+    mode === 'persona'
+      ? 'Manage Companion Persona'
+      : mode === 'live-voice'
+      ? 'Live Voice Settings (Gemini Live)'
+      : 'Text Chat Voice Settings';
 
   return (
     <div
@@ -197,16 +377,20 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
           paddingBottom: 'env(safe-area-inset-bottom)',
         }}
       >
-        {/* FIXED HEADER: Identity Quick Toggle & Title */}
+        {/* FIXED HEADER: Title & Shared Identity Quick Switch */}
         <div className="flex-shrink-0 px-4 py-3 border-b border-zinc-800 bg-zinc-900/95 sticky top-0 z-10 space-y-2.5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-indigo-400" />
-              <h2 className="text-sm font-semibold text-zinc-100">Companion Identity & Voice</h2>
+              {mode === 'persona' ? (
+                <Sparkles className="w-4 h-4 text-indigo-400" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-purple-400" />
+              )}
+              <h2 className="text-sm font-semibold text-zinc-100">{modalTitle}</h2>
             </div>
             <button
               onClick={() => {
-                stopSpeaking();
+                stopSpeaking('Closed modal');
                 onClose();
               }}
               className="p-1 rounded-lg text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 transition"
@@ -216,7 +400,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
             </button>
           </div>
 
-          {/* Identity Quick Switch */}
+          {/* Shared Companion Identity Switch (Sierra / Tyler) */}
           <div className="grid grid-cols-2 gap-2 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
             {(['sierra', 'tyler'] as CompanionIdentity[]).map((idKey) => {
               const config = IDENTITIES[idKey];
@@ -241,192 +425,378 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
           </div>
         </div>
 
-        {/* VERTICALLY SCROLLABLE MIDDLE AREA */}
+        {/* VERTICALLY SCROLLABLE BODY */}
         <div
           className="flex-1 overflow-y-auto p-4 space-y-4"
           style={{ WebkitOverflowScrolling: 'touch' }}
         >
-          {/* Persona Selection */}
-          <div className="space-y-2">
-            <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Select Persona
-            </label>
-            <div className="grid grid-cols-1 gap-2">
-              {(Object.keys(UNIFIED_PERSONAS) as PersonaId[]).map((pId) => {
-                const persona = UNIFIED_PERSONAS[pId];
-                const isSelected = selectedPersonaId === pId;
-                return (
-                  <div
-                    key={pId}
-                    onClick={() => handlePersonaSelect(pId)}
-                    className={`p-3 rounded-xl border cursor-pointer transition flex items-start gap-3 ${
-                      isSelected
-                        ? 'bg-indigo-950/40 border-indigo-500/80 text-white shadow-sm'
-                        : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-300'
-                    }`}
-                  >
-                    <span className="text-xl mt-0.5">{persona.avatar}</span>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-xs">{persona.name}</span>
-                        {isSelected && (
-                          <span className="text-[10px] bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 px-1.5 py-0.2 rounded-full flex items-center gap-1 font-medium">
-                            <Check className="w-2.5 h-2.5" /> Active
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-zinc-400 mt-0.5 line-clamp-1">{persona.tagline}</p>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Text-Chat Voice Provider Selection */}
-          <div className="space-y-2 pt-2 border-t border-zinc-800">
-            <div className="flex items-center justify-between">
-              <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Text Chat Voice Provider
-              </label>
-              <span className="text-[10px] text-zinc-500">Applies to text-chat replies</span>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setVoiceProviderState('native');
-                  setSelectedVoiceProvider('native');
-                }}
-                className={`p-2.5 rounded-xl border text-left transition flex flex-col justify-between ${
-                  voiceProvider === 'native'
-                    ? 'bg-indigo-950/40 border-indigo-500 text-white shadow-sm'
-                    : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-400'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-zinc-100">Native TTS</span>
-                  {voiceProvider === 'native' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
-                </div>
-                <p className="text-[10px] text-zinc-400 mt-1">Device &amp; System Voices</p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setVoiceProviderState('openrouter');
-                  setSelectedVoiceProvider('openrouter');
-                }}
-                className={`p-2.5 rounded-xl border text-left transition flex flex-col justify-between ${
-                  voiceProvider === 'openrouter'
-                    ? 'bg-purple-950/40 border-purple-500 text-white shadow-sm'
-                    : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-400'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-zinc-100">OpenRouter Voice</span>
-                  {voiceProvider === 'openrouter' && <Check className="w-3.5 h-3.5 text-purple-400" />}
-                </div>
-                <p className="text-[10px] text-zinc-400 mt-1 font-mono truncate">{OPENROUTER_TTS_MODEL.split('/')[1] || 'HeyGen'}</p>
-              </button>
-            </div>
-          </div>
-
-          {/* Real Voice Catalog Section */}
-          <div className="space-y-2.5 pt-2 border-t border-zinc-800">
-            <div className="flex items-center justify-between">
-              <div>
+          {/* ================= MODE 1: PERSONA MODAL ================= */}
+          {mode === 'persona' && (
+            <>
+              {/* Persona Selection */}
+              <div className="space-y-2">
                 <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  Voice Selection
+                  Select Persona
                 </label>
-                <p className="text-[10px] text-zinc-500">
-                  Assigned for {IDENTITIES[selectedIdentity].name} ({UNIFIED_PERSONAS[selectedPersonaId]?.name})
-                </p>
-              </div>
-              {isLoadingVoices && (
-                <div className="flex items-center gap-1 text-[10px] text-zinc-400">
-                  <Loader2 className="w-3 h-3 animate-spin text-indigo-400" />
-                  <span>Scanning device...</span>
+                <div className="grid grid-cols-1 gap-2">
+                  {(Object.keys(UNIFIED_PERSONAS) as PersonaId[]).map((pId) => {
+                    const persona = UNIFIED_PERSONAS[pId];
+                    const isSelected = selectedPersonaId === pId;
+                    return (
+                      <div
+                        key={pId}
+                        onClick={() => handlePersonaSelect(pId)}
+                        className={`p-3 rounded-xl border cursor-pointer transition flex items-start gap-3 ${
+                          isSelected
+                            ? 'bg-indigo-950/40 border-indigo-500/80 text-white shadow-sm'
+                            : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-300'
+                        }`}
+                      >
+                        <span className="text-xl mt-0.5">{persona.avatar}</span>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-xs">{persona.name}</span>
+                            {isSelected && (
+                              <span className="text-[10px] bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 px-1.5 py-0.2 rounded-full flex items-center gap-1 font-medium">
+                                <Check className="w-2.5 h-2.5" /> Active
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-zinc-400 mt-0.5 line-clamp-1">{persona.tagline}</p>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              )}
-            </div>
-
-            {/* Filter Chips: Gender, Tone, Accent */}
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                <span className="text-zinc-500 flex items-center gap-1 mr-1">
-                  <Filter className="w-2.5 h-2.5" /> Gender:
-                </span>
-                {(['all', 'female', 'male'] as const).map((g) => (
-                  <button
-                    key={g}
-                    type="button"
-                    onClick={() => setGenderFilter(g)}
-                    className={`px-2 py-0.5 rounded-full text-[10px] transition capitalize ${
-                      genderFilter === g
-                        ? 'bg-zinc-200 text-zinc-950 font-semibold'
-                        : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    {g}
-                  </button>
-                ))}
               </div>
 
-              {allTones.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                  <span className="text-zinc-500 mr-1">Tone:</span>
-                  <button
-                    type="button"
-                    onClick={() => setToneFilter('all')}
-                    className={`px-2 py-0.5 rounded-full text-[10px] transition ${
-                      toneFilter === 'all'
-                        ? 'bg-zinc-200 text-zinc-950 font-semibold'
-                        : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    All
-                  </button>
-                  {allTones.map((tone) => (
+              {/* Content Mode (SFW vs Mature 18+) */}
+              <div className="space-y-2 pt-3 border-t border-zinc-800">
+                <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Content Mode
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['sfw', 'mature'] as ContentMode[]).map((cm) => {
+                    const cfg = CONTENT_MODES[cm];
+                    const active = contentMode === cm;
+                    return (
+                      <button
+                        key={cm}
+                        type="button"
+                        onClick={() => setContentMode(cm)}
+                        className={`p-3 rounded-xl border text-left transition flex flex-col justify-between ${
+                          active
+                            ? cm === 'mature'
+                              ? 'bg-rose-950/40 border-rose-500/70 text-white'
+                              : 'bg-emerald-950/40 border-emerald-500/70 text-white'
+                            : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-400'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold flex items-center gap-1.5 text-zinc-100">
+                            {cm === 'mature' ? (
+                              <Flame className="w-3.5 h-3.5 text-rose-400" />
+                            ) : (
+                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                            )}
+                            {cm === 'mature' ? 'Mature 18+' : 'SFW Mode'}
+                          </span>
+                          {active && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+                        </div>
+                        <p className="text-[10px] text-zinc-400 mt-1 line-clamp-2">{cfg.shortDesc}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Custom Directives */}
+              <div className="space-y-2 pt-3 border-t border-zinc-800">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Custom Directives
+                  </label>
+                  <span className="text-[10px] text-zinc-500">Applies to Live &amp; Text Chat</span>
+                </div>
+                <textarea
+                  value={customDirectives}
+                  onChange={(e) => handleCustomDirectivesChange(e.target.value)}
+                  placeholder="Optional custom instructions, preferred nickname, boundaries, or roleplay context..."
+                  rows={3}
+                  className="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500 resize-none select-text"
+                />
+              </div>
+            </>
+          )}
+
+          {/* ================= MODE 2: LIVE VOICE MODAL ================= */}
+          {mode === 'live-voice' && (
+            <>
+              <div className="p-2.5 rounded-xl bg-purple-950/20 border border-purple-500/20 text-[11px] text-purple-200">
+                These settings apply only to <strong>Gemini Live</strong> real-time voice sessions for{' '}
+                <strong>{IDENTITIES[selectedIdentity].name}</strong> ({UNIFIED_PERSONAS[selectedPersonaId]?.name}).
+                Text chat spoken replies use their own separate voice settings.
+              </div>
+
+              {/* Accent Selector (Injected into Live Voice Style Directive) */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Speaking Accent
+                  </label>
+                  <span className="text-[10px] text-indigo-300 font-medium">{liveAccent}</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {VOICE_ACCENT_OPTIONS.map((acc) => (
+                    <button
+                      key={acc}
+                      type="button"
+                      onClick={() => handleLiveAccentSelect(acc)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] transition ${
+                        liveAccent === acc
+                          ? 'bg-indigo-600 text-white font-semibold shadow-sm'
+                          : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                      }`}
+                    >
+                      {acc}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Tone Selector (Injected into Live Voice Style Directive with Anti-Monotone) */}
+              <div className="space-y-1.5 pt-2 border-t border-zinc-800">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Vocal Tone &amp; Expression
+                  </label>
+                  <span className="text-[10px] text-purple-300 font-medium">{liveTone}</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {VOICE_TONE_OPTIONS.map((tone) => (
                     <button
                       key={tone}
                       type="button"
-                      onClick={() => setToneFilter(tone)}
-                      className={`px-2 py-0.5 rounded-full text-[10px] transition capitalize ${
-                        toneFilter === tone
-                          ? 'bg-zinc-200 text-zinc-950 font-semibold'
-                          : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      onClick={() => handleLiveToneSelect(tone)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] transition ${
+                        liveTone === tone
+                          ? 'bg-purple-600 text-white font-semibold shadow-sm'
+                          : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
                       }`}
                     >
                       {tone}
                     </button>
                   ))}
                 </div>
-              )}
+              </div>
 
-              {/* Accent Filter Chips: Hidden when a Gemini Live-only voice is selected */}
-              {activeVoiceOption && !activeVoiceOption.isLiveVoice && allAccents.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1 text-[11px] animate-in fade-in">
-                  <span className="text-zinc-500 mr-1">Accent:</span>
+              {/* Gender Filter & Gemini Live Prebuilt Voices */}
+              <div className="space-y-2.5 pt-2 border-t border-zinc-800">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Gemini Live Voice
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] text-zinc-500 mr-1 flex items-center gap-1">
+                      <Filter className="w-2.5 h-2.5" /> Gender:
+                    </span>
+                    {(['all', 'female', 'male'] as const).map((g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => setGenderFilter(g)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] transition capitalize ${
+                          genderFilter === g
+                            ? 'bg-zinc-200 text-zinc-950 font-semibold'
+                            : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {g}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2">
+                  {filteredVoices.map((voice) => {
+                    const isSelected = liveVoiceId === voice.id;
+                    return (
+                      <div
+                        key={voice.id}
+                        onClick={() => handleLiveVoiceSelect(voice)}
+                        className={`p-3 rounded-xl border cursor-pointer transition flex items-center justify-between ${
+                          isSelected
+                            ? 'bg-indigo-950/60 border-indigo-500 text-white shadow-sm'
+                            : 'bg-zinc-950/40 border-zinc-800 hover:border-zinc-700 text-zinc-300'
+                        }`}
+                      >
+                        <div className="min-w-0 pr-2 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                            <span className="font-semibold text-zinc-100">{voice.name}</span>
+                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-purple-900/60 text-purple-200 border border-purple-700/50 font-semibold">
+                              Gemini Live
+                            </span>
+                            {voice.gender && (
+                              <span className="text-[9px] px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-300 capitalize">
+                                {voice.gender}
+                              </span>
+                            )}
+                            {voice.tone && (
+                              <span className="text-[9px] px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-400 capitalize">
+                                {voice.tone}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[10px] text-zinc-500 truncate mt-0.5">{voice.description}</p>
+                        </div>
+                        {isSelected && <Check className="w-4 h-4 text-indigo-400 shrink-0" />}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ================= MODE 3: CHAT VOICE MODAL ================= */}
+          {mode === 'chat-voice' && (
+            <>
+              <div className="p-2.5 rounded-xl bg-indigo-950/20 border border-indigo-500/20 text-[11px] text-indigo-200">
+                These settings only affect spoken replies in the <strong>Chat</strong> tab for{' '}
+                <strong>{IDENTITIES[selectedIdentity].name}</strong> ({UNIFIED_PERSONAS[selectedPersonaId]?.name}).
+                Live voice uses its own separate settings.
+              </div>
+
+              {/* Spoken Replies On/Off Toggle */}
+              <div className="flex items-center justify-between p-3 rounded-xl bg-zinc-950 border border-zinc-800">
+                <div>
+                  <span className="text-xs font-semibold text-zinc-100 block">Spoken Chat Replies</span>
+                  <span className="text-[10px] text-zinc-400">Automatically speak assistant replies in Text Chat</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleChatSpeechToggle(!chatSpeechEnabledState)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                    chatSpeechEnabledState
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {chatSpeechEnabledState ? 'Enabled' : 'Muted'}
+                </button>
+              </div>
+
+              {/* Provider Selector */}
+              <div className="space-y-2 pt-2 border-t border-zinc-800">
+                <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Text Chat Voice Provider
+                </label>
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => setAccentFilter('all')}
-                    className={`px-2 py-0.5 rounded-full text-[10px] transition ${
-                      accentFilter === 'all'
-                        ? 'bg-zinc-200 text-zinc-950 font-semibold'
-                        : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                    onClick={() => handleChatProviderChange('native')}
+                    className={`p-2.5 rounded-xl border text-left transition flex flex-col justify-between ${
+                      chatProvider === 'native'
+                        ? 'bg-indigo-950/40 border-indigo-500 text-white shadow-sm'
+                        : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-400'
                     }`}
                   >
-                    All
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-zinc-100">Native TTS</span>
+                      {chatProvider === 'native' && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+                    </div>
+                    <p className="text-[10px] text-zinc-400 mt-1">Device &amp; System Voices</p>
                   </button>
-                  {allAccents.map((acc) => (
+
+                  <button
+                    type="button"
+                    onClick={() => handleChatProviderChange('openrouter')}
+                    className={`p-2.5 rounded-xl border text-left transition flex flex-col justify-between ${
+                      chatProvider === 'openrouter'
+                        ? 'bg-purple-950/40 border-purple-500 text-white shadow-sm'
+                        : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-400'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-zinc-100">OpenRouter Voice</span>
+                      {chatProvider === 'openrouter' && <Check className="w-3.5 h-3.5 text-purple-400" />}
+                    </div>
+                    <p className="text-[10px] text-zinc-400 mt-1 font-mono truncate">
+                      {OPENROUTER_TTS_MODEL.split('/')[1] || 'HeyGen Voice Turbo'}
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {/* Speed & Pitch Sliders + Reset to Default */}
+              <div className="space-y-3 pt-2 border-t border-zinc-800">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Speed &amp; Pitch
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleResetSliders}
+                    className="inline-flex items-center gap-1 text-[10px] text-indigo-400 hover:text-indigo-300 font-medium"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Reset to default (1.0x)
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="p-2.5 rounded-xl bg-zinc-950 border border-zinc-800 space-y-1.5">
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-zinc-400">Speed</span>
+                      <span className="font-mono text-indigo-300">{chatSpeed.toFixed(2)}x</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.5"
+                      max="2.0"
+                      step="0.05"
+                      value={chatSpeed}
+                      onChange={(e) => handleChatSpeedChange(parseFloat(e.target.value))}
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-zinc-950 border border-zinc-800 space-y-1.5">
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-zinc-400">Pitch</span>
+                      <span className="font-mono text-indigo-300">{chatPitch.toFixed(2)}x</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.5"
+                      max="2.0"
+                      step="0.05"
+                      value={chatPitch}
+                      onChange={(e) => handleChatPitchChange(parseFloat(e.target.value))}
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Accent & Tone Chips for Chat Voice */}
+              <div className="space-y-2 pt-2 border-t border-zinc-800">
+                {chatProvider === 'openrouter' && (
+                  <p className="text-[10px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 px-2.5 py-1.5 rounded-lg">
+                    Note: OpenRouter HeyGen Voice Turbo uses the Nadine voice and Speed slider; accent and tone chips are not supported by HeyGen&apos;s TTS endpoint and apply only to Native TTS fallback.
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  <span className="text-zinc-500 mr-1">Accent:</span>
+                  {VOICE_ACCENT_OPTIONS.map((acc) => (
                     <button
                       key={acc}
                       type="button"
-                      onClick={() => setAccentFilter(acc)}
+                      onClick={() => handleChatAccentSelect(acc)}
                       className={`px-2 py-0.5 rounded-full text-[10px] transition ${
-                        accentFilter === acc
-                          ? 'bg-zinc-200 text-zinc-950 font-semibold'
+                        chatAccent === acc
+                          ? 'bg-indigo-600 text-white font-semibold'
                           : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
                       }`}
                     >
@@ -434,95 +804,127 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
                     </button>
                   ))}
                 </div>
-              )}
-            </div>
 
-            {/* Voice Cards */}
-            <div className="grid grid-cols-1 gap-2 pt-1">
-              {filteredVoices.map((voice) => {
-                const isSelected = currentVoiceId === voice.id;
-                const isProbing = probingVoiceId === voice.id;
-                const isPreviewing = previewingVoiceId === voice.id;
+                <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  <span className="text-zinc-500 mr-1">Tone:</span>
+                  {VOICE_TONE_OPTIONS.map((tone) => (
+                    <button
+                      key={tone}
+                      type="button"
+                      onClick={() => handleChatToneSelect(tone)}
+                      className={`px-2 py-0.5 rounded-full text-[10px] transition ${
+                        chatTone === tone
+                          ? 'bg-purple-600 text-white font-semibold'
+                          : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {tone}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-                return (
-                  <div
-                    key={voice.id}
-                    onClick={() => handleVoiceSelect(voice)}
-                    className={`p-2.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
-                      isSelected
-                        ? 'bg-indigo-950/60 border-indigo-500 text-white shadow-sm'
-                        : 'bg-zinc-950/40 border-zinc-800 hover:border-zinc-700 text-zinc-300'
-                    } ${voice.isUnavailable ? 'opacity-50' : ''}`}
-                  >
-                    <div className="min-w-0 pr-2 flex-1">
-                      <div className="flex items-center gap-1.5 flex-wrap text-xs">
-                        <span className="font-semibold text-zinc-100">{voice.name}</span>
-                        
-                        {voice.isLiveVoice && (
-                          <span className="text-[9px] px-1.5 py-0.2 rounded bg-purple-900/60 text-purple-200 border border-purple-700/50 font-semibold">
-                            Gemini Live
-                          </span>
-                        )}
-
-                        {voice.accent && (
-                          <span className="text-[9px] px-1.5 py-0.2 rounded bg-zinc-800 text-indigo-300">
-                            {voice.accent}
-                          </span>
-                        )}
-
-                        {voice.gender && (
-                          <span className="text-[9px] px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-300 capitalize">
-                            {voice.gender}
-                          </span>
-                        )}
-
-                        {voice.tone && (
-                          <span className="text-[9px] px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-400 capitalize">
-                            {voice.tone}
-                          </span>
-                        )}
-
-                        {voice.isUnavailable && (
-                          <span className="text-[9px] px-1.5 py-0.2 rounded bg-rose-900/60 text-rose-300 border border-rose-700/50 flex items-center gap-1">
-                            <AlertCircle className="w-2.5 h-2.5" /> Unavailable
-                          </span>
-                        )}
-                      </div>
-
-                      <p className="text-[10px] text-zinc-500 truncate mt-0.5">
-                        {voice.description || voice.lang}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleTestVoice(voice);
-                        }}
-                        disabled={isPreviewing || isProbing}
-                        className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition"
-                        title="Preview voice"
-                      >
-                        {isPreviewing ? (
-                          <Volume2 className="w-4 h-4 animate-pulse text-indigo-400" />
-                        ) : isProbing ? (
-                          <Loader2 className="w-4 h-4 animate-spin text-zinc-400" />
-                        ) : (
-                          <Volume2 className="w-4 h-4" />
-                        )}
-                      </button>
-                      {isSelected && <Check className="w-4 h-4 text-indigo-400" />}
-                    </div>
+              {/* Voice Catalog for Native / Fallback */}
+              <div className="space-y-2 pt-2 border-t border-zinc-800">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      {chatProvider === 'openrouter' ? 'Native Fallback Voice' : 'Device Voice Selection'}
+                    </label>
                   </div>
-                );
-              })}
-            </div>
-          </div>
+                  <div className="flex items-center gap-1">
+                    {isLoadingVoices && (
+                      <Loader2 className="w-3 h-3 animate-spin text-indigo-400 mr-1" />
+                    )}
+                    <span className="text-[10px] text-zinc-500 mr-1">Gender:</span>
+                    {(['all', 'female', 'male'] as const).map((g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => setGenderFilter(g)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] transition capitalize ${
+                          genderFilter === g
+                            ? 'bg-zinc-200 text-zinc-950 font-semibold'
+                            : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {g}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 max-h-56 overflow-y-auto pr-1">
+                  {filteredVoices.map((voice) => {
+                    const isSelected = chatVoiceId === voice.id;
+                    const isProbing = probingVoiceId === voice.id;
+                    const isPreviewing = previewingVoiceId === voice.id;
+
+                    return (
+                      <div
+                        key={voice.id}
+                        onClick={() => handleChatVoiceSelect(voice)}
+                        className={`p-2.5 rounded-xl border cursor-pointer transition flex items-center justify-between ${
+                          isSelected
+                            ? 'bg-indigo-950/60 border-indigo-500 text-white shadow-sm'
+                            : 'bg-zinc-950/40 border-zinc-800 hover:border-zinc-700 text-zinc-300'
+                        } ${voice.isUnavailable ? 'opacity-50' : ''}`}
+                      >
+                        <div className="min-w-0 pr-2 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                            <span className="font-semibold text-zinc-100">{voice.name}</span>
+                            {voice.accent && (
+                              <span className="text-[9px] px-1.5 py-0.2 rounded bg-zinc-800 text-indigo-300">
+                                {voice.accent}
+                              </span>
+                            )}
+                            {voice.gender && (
+                              <span className="text-[9px] px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-300 capitalize">
+                                {voice.gender}
+                              </span>
+                            )}
+                            {voice.isUnavailable && (
+                              <span className="text-[9px] px-1.5 py-0.2 rounded bg-rose-900/60 text-rose-300 border border-rose-700/50 flex items-center gap-1">
+                                <AlertCircle className="w-2.5 h-2.5" /> Unavailable
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[10px] text-zinc-500 truncate mt-0.5">
+                            {voice.description || voice.lang}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleTestVoice(voice);
+                            }}
+                            disabled={isPreviewing || isProbing}
+                            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition"
+                            title="Preview voice"
+                          >
+                            {isPreviewing ? (
+                              <Volume2 className="w-4 h-4 animate-pulse text-indigo-400" />
+                            ) : isProbing ? (
+                              <Loader2 className="w-4 h-4 animate-spin text-zinc-400" />
+                            ) : (
+                              <Volume2 className="w-4 h-4" />
+                            )}
+                          </button>
+                          {isSelected && <Check className="w-4 h-4 text-indigo-400" />}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
         </div>
 
-        {/* FIXED FOOTER: Notice, Test Voice & Done */}
+        {/* FIXED FOOTER */}
         <div className="flex-shrink-0 px-4 py-3 border-t border-zinc-800 bg-zinc-900/95 flex flex-col gap-2">
           {voiceNotice && (
             <div className="flex items-start gap-1.5 text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/20 px-2.5 py-1.5 rounded-lg">
@@ -532,14 +934,18 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
           )}
 
           <div className="flex items-center justify-between">
-            {activeVoiceOption && (
+            {mode !== 'persona' && activeVoiceOption && (
               <button
                 type="button"
                 onClick={() => handleTestVoice(activeVoiceOption)}
                 disabled={previewingVoiceId === activeVoiceOption.id}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 transition"
               >
-                <Volume2 className={`w-3.5 h-3.5 ${previewingVoiceId === activeVoiceOption.id ? 'animate-pulse text-indigo-400' : ''}`} />
+                <Volume2
+                  className={`w-3.5 h-3.5 ${
+                    previewingVoiceId === activeVoiceOption.id ? 'animate-pulse text-indigo-400' : ''
+                  }`}
+                />
                 <span>{previewingVoiceId === activeVoiceOption.id ? 'Testing...' : 'Test Voice'}</span>
               </button>
             )}
@@ -547,7 +953,7 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
             <button
               type="button"
               onClick={() => {
-                stopSpeaking();
+                stopSpeaking('Closed modal');
                 onClose();
               }}
               className="px-5 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition shadow-sm ml-auto"

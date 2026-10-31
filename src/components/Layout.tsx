@@ -51,7 +51,10 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
   return (
     <div className="flex flex-col md:flex-row h-[100dvh] min-h-0 w-screen bg-zinc-950 text-zinc-100 overflow-hidden font-sans select-none">
       {/* Mobile Top App Bar */}
-      <header className="md:hidden flex items-center justify-between px-4 py-2.5 bg-zinc-900/90 border-b border-zinc-800/80 backdrop-blur-xl z-30 shrink-0">
+      <header
+        className="md:hidden flex items-center justify-between px-4 pb-2.5 bg-zinc-900/90 border-b border-zinc-800/80 backdrop-blur-xl z-30 shrink-0"
+        style={{ paddingTop: 'max(24px, env(safe-area-inset-top))' }}
+      >
         <div className="flex items-center gap-2.5">
           {activeTab !== 'chat' ? (
             <button
@@ -75,7 +78,7 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
         </div>
 
         <div className="flex items-center gap-2">
-          {user ? (
+          {user && (
             <div className="flex items-center gap-2">
               <Avatar className="w-7 h-7 border border-zinc-700">
                 <AvatarImage src={user.photoURL || ''} />
@@ -89,23 +92,16 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
                 <LogOut className="w-4 h-4" />
               </button>
             </div>
-          ) : (
-            <Button
-              onClick={signInWithGoogle}
-              size="sm"
-              variant="outline"
-              className="h-8 px-2.5 text-xs gap-1.5 border-zinc-700 hover:bg-zinc-800"
-            >
-              <LogIn className="w-3.5 h-3.5" />
-              <span>Sign In</span>
-            </Button>
           )}
         </div>
       </header>
 
       {/* Desktop / Tablet Sidebar */}
       <aside className="hidden md:flex w-64 border-r border-zinc-800 flex-col bg-zinc-900/50 backdrop-blur-xl shrink-0">
-        <div className="p-6 flex items-center gap-3">
+        <div
+          className="px-6 pb-6 flex items-center gap-3"
+          style={{ paddingTop: 'max(24px, env(safe-area-inset-top))' }}
+        >
           <div className="w-9 h-9 bg-gradient-to-br from-indigo-500 via-purple-500 to-pink-500 rounded-xl flex items-center justify-center shadow-lg shadow-purple-500/20">
             <Sparkles className="w-5 h-5 text-white" />
           </div>
@@ -139,8 +135,8 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
           })}
         </nav>
 
-        <div className="p-4 border-t border-zinc-800">
-          {user ? (
+        {user && (
+          <div className="p-4 border-t border-zinc-800">
             <div className="flex items-center gap-3 p-2 rounded-xl bg-zinc-800/30">
               <Avatar className="w-9 h-9 border border-zinc-700">
                 <AvatarImage src={user.photoURL || ''} />
@@ -156,17 +152,8 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
                 </button>
               </div>
             </div>
-          ) : (
-            <Button 
-              onClick={signInWithGoogle}
-              variant="outline" 
-              className="w-full gap-2 border-zinc-700 hover:bg-zinc-800"
-            >
-              <LogIn className="w-4 h-4" />
-              <span>Sign In with Google</span>
-            </Button>
-          )}
-        </div>
+          </div>
+        )}
       </aside>
 
       {/* Main Content Area */}

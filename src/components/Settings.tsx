@@ -48,10 +48,17 @@ import {
   setTtsPitch, 
   getTtsRate, 
   setTtsRate, 
+  resetTtsSlidersToDefault,
   getActiveIdentity, 
   getActivePersonaId, 
   UNIFIED_PERSONAS, 
   IDENTITIES,
+  OPEN_VOICE_POOL,
+  getLiveVoiceConfig,
+  getChatVoiceConfig,
+  isChatSpeechEnabled,
+  setChatSpeechEnabled,
+  migrateVoiceConfigs,
   getOpenRouterApiKey,
   setOpenRouterApiKey,
   OPENROUTER_TTS_MODEL,
@@ -173,10 +180,16 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
     toast.success("OpenRouter TTS API key saved securely on device!");
   };
 
-  // Text Chat Voice (TTS) controls state
+  // Persona, Live Voice, and Text Chat Voice (TTS) controls state
   const [ttsPitch, setTtsPitchState] = useState<number>(() => getTtsPitch());
   const [ttsRate, setTtsRateState] = useState<number>(() => getTtsRate());
-  const [isVoiceModalOpen, setIsVoiceModalOpen] = useState(false);
+  const [chatSpeechEnabled, setChatSpeechEnabledState] = useState<boolean>(() => isChatSpeechEnabled());
+  const [activeModalMode, setActiveModalMode] = useState<'persona' | 'live-voice' | 'chat-voice' | null>(null);
+  const [voiceSettingsTick, setVoiceSettingsTick] = useState<number>(0);
+
+  useEffect(() => {
+    migrateVoiceConfigs();
+  }, []);
 
   // Test status
   const [isTesting, setIsTesting] = useState(false);
@@ -336,7 +349,10 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   return (
     <div className="flex-1 flex flex-col h-full bg-zinc-950 overflow-y-auto">
       {/* Top Header */}
-      <div className="p-6 md:p-8 border-b border-zinc-800 bg-zinc-900/30 backdrop-blur-xl sticky top-0 z-10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+      <div
+        className="px-6 md:px-8 pb-6 md:pb-8 border-b border-zinc-800 bg-zinc-900/30 backdrop-blur-xl sticky top-0 z-10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
+        style={{ paddingTop: 'max(24px, env(safe-area-inset-top))' }}
+      >
         <div>
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-purple-500/20 border border-purple-500/30 flex items-center justify-center text-purple-400">
@@ -1030,51 +1046,168 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
             </Card>
           </div>
         ) : activeTab === 'voice' ? (
-          /* Live Voice & Audio Architecture Tab */
-          <div className="space-y-6">
-            {/* Unified Persona & Text Chat Voice (TTS) Settings */}
+          /* Live Voice & Audio Tab */
+          <div className="space-y-6" data-tick={voiceSettingsTick}>
+            {/* 1. Persona Card */}
             <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                    <Sparkles className="w-5 h-5 text-indigo-400" />
-                    Unified Persona &amp; Voice System
+                    <Sparkles className="w-5 h-5 text-purple-400" />
+                    Companion Identity &amp; Persona
                   </CardTitle>
                   <CardDescription className="text-xs text-zinc-400 mt-1">
-                    Companion identity (Sierra / Tyler), shared 5-persona lineup, and unified voice pool.
+                    Shared companion identity (Sierra / Tyler), 5-persona lineup, content mode (SFW / 18+ Mature), and custom directives. Voice is configured independently below.
                   </CardDescription>
+                  <div className="mt-3 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-zinc-300">
+                    <span>{IDENTITIES[getActiveIdentity()]?.avatar}</span>
+                    <span className="font-bold text-indigo-300">{IDENTITIES[getActiveIdentity()]?.name}</span>
+                    <span className="text-zinc-500">•</span>
+                    <span className="font-semibold text-purple-300">{UNIFIED_PERSONAS[getActivePersonaId()]?.name}</span>
+                  </div>
                 </div>
                 <Button
-                  onClick={() => setIsVoiceModalOpen(true)}
+                  onClick={() => setActiveModalMode('persona')}
+                  className="bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                >
+                  Manage Persona
+                </Button>
+              </div>
+            </Card>
+
+            {/* 2. Live Voice Section (Gemini Live only) */}
+            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
+                    <Radio className="w-5 h-5 text-indigo-400" />
+                    Live Voice
+                  </CardTitle>
+                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                    Gemini Live real-time audio session settings (prebuilt voice, accent, and vocal tone). Independent from Text Chat Voice.
+                  </CardDescription>
+                  {(() => {
+                    const liveCfg = getLiveVoiceConfig();
+                    return (
+                      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-indigo-300 font-semibold">
+                          Voice: {liveCfg.voiceId}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                          Accent: {liveCfg.accent || 'Default (Neutral)'}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                          Tone: {liveCfg.tone || 'Natural'}
+                        </span>
+                      </div>
+                    );
+                  })()}
+                </div>
+                <Button
+                  onClick={() => setActiveModalMode('live-voice')}
                   className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
                 >
-                  Manage Persona &amp; Voices
+                  Live Voice Settings
+                </Button>
+              </div>
+            </Card>
+
+            {/* 3. Text Chat Voice Section */}
+            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
+                    <Volume2 className="w-5 h-5 text-indigo-400" />
+                    Text Chat Voice
+                  </CardTitle>
+                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                    These only affect spoken replies in the Chat tab. Live voice uses its own settings.
+                  </CardDescription>
+                  {(() => {
+                    const chatCfg = getChatVoiceConfig();
+                    const vEntry = OPEN_VOICE_POOL.find((v) => v.id === chatCfg.voiceId);
+                    return (
+                      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-indigo-300 font-semibold">
+                          Provider: {chatCfg.provider === 'openrouter' ? 'OpenRouter Voice (HeyGen)' : 'Native Device TTS'}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                          Voice: {vEntry?.name || chatCfg.voiceId}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                          Accent: {chatCfg.accent || 'Default (Neutral)'}
+                        </span>
+                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                          Tone: {chatCfg.tone || 'Natural'}
+                        </span>
+                      </div>
+                    );
+                  })()}
+                </div>
+                <Button
+                  onClick={() => setActiveModalMode('chat-voice')}
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                >
+                  Chat Voice Settings
                 </Button>
               </div>
 
-              {/* Pitch & Speed Sliders for Text Chat Voice (TTS) */}
               <div className="mt-6 pt-5 border-t border-zinc-800 space-y-5">
-                <div className="flex items-center justify-between">
+                {/* Spoken-reply On/Off Toggle & Action Buttons */}
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
                   <div>
-                    <h4 className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
-                      <Volume2 className="w-4 h-4 text-indigo-400" />
-                      Text Chat Voice (TTS) Sliders
+                    <h4 className="text-xs font-bold text-zinc-100 uppercase tracking-wider">
+                      Spoken Replies in Chat Tab
                     </h4>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
-                      Adjust pitch and reading speed for spoken replies in the regular text chat interface. (Note: Gemini Live voices set their parameters directly at connection start).
+                      Automatically speak replies aloud in the Text Chat tab.
                     </p>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={async () => {
-                      const idName = getActiveIdentity() === 'tyler' ? 'Tyler' : 'Sierra';
-                      await speakTextChatReply(`Hello! This is ${idName} speaking with your current pitch of ${ttsPitch} and speed of ${ttsRate}.`);
-                    }}
-                    className="border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-200"
-                  >
-                    Test Voice
-                  </Button>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant={chatSpeechEnabled ? 'default' : 'outline'}
+                      onClick={() => {
+                        const next = !chatSpeechEnabled;
+                        setChatSpeechEnabledState(next);
+                        setChatSpeechEnabled(next);
+                        if (!next) {
+                          stopSpeaking('Disabled in Settings');
+                        }
+                        toast.success(next ? 'Text chat spoken replies enabled' : 'Text chat spoken replies muted');
+                      }}
+                      className={cn(
+                        'text-xs h-8 px-3 rounded-lg',
+                        chatSpeechEnabled ? 'bg-indigo-600 hover:bg-indigo-500 text-white' : 'border-zinc-700 text-zinc-300'
+                      )}
+                    >
+                      {chatSpeechEnabled ? 'Spoken Replies: ON' : 'Spoken Replies: OFF'}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={async () => {
+                        const idName = getActiveIdentity() === 'tyler' ? 'Tyler' : 'Sierra';
+                        await speakTextChatReply(`Hello! This is ${idName} speaking with your current pitch of ${ttsPitch} and speed of ${ttsRate}.`);
+                      }}
+                      className="border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-200 h-8"
+                    >
+                      Test Voice
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        const defaults = resetTtsSlidersToDefault();
+                        setTtsPitchState(defaults.pitch);
+                        setTtsRateState(defaults.rate);
+                        toast.success('Pitch and speed reset to default (1.0x)');
+                      }}
+                      className="border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-300 h-8"
+                    >
+                      Reset to default
+                    </Button>
+                  </div>
                 </div>
 
                 {/* Pitch Slider */}
@@ -1098,7 +1231,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                   />
                   <div className="flex justify-between text-[10px] text-zinc-500">
                     <span>Lower (0.5x)</span>
-                    <span>Standard (1.0x)</span>
+                    <span>Default (1.0x)</span>
                     <span>Higher (1.8x)</span>
                   </div>
                 </div>
@@ -1124,7 +1257,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                   />
                   <div className="flex justify-between text-[10px] text-zinc-500">
                     <span>Slower (0.6x)</span>
-                    <span>Normal (1.0x)</span>
+                    <span>Default (1.0x)</span>
                     <span>Faster (1.8x)</span>
                   </div>
                 </div>
@@ -1179,109 +1312,27 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                 </div>
               </div>
             </Card>
-
-            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
-              <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                <Volume2 className="w-5 h-5 text-purple-400" />
-                Live Voice &amp; Audio Loop Architecture
-              </CardTitle>
-              <CardDescription className="text-xs text-zinc-400 mt-1">
-                Audio echo cancellation, zero-feedback ScriptProcessor pipeline, and low-latency continuous conversation.
-              </CardDescription>
-
-              <div className="mt-6 space-y-4 text-xs text-zinc-300 leading-relaxed">
-                <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800">
-                  <h3 className="font-semibold text-white mb-1 flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-green-400" />
-                    Echo-Cancellation &amp; Feedback Loop Prevention
-                  </h3>
-                  <p className="text-zinc-400">
-                    Microphone capture routes through browser Hardware Acoustic Echo Cancellation (`echoCancellation: true`), Noise Suppression, and an isolated Zero-Gain node so spoken audio never plays through the speakers into the room.
-                  </p>
-                </div>
-
-                <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800">
-                  <h3 className="font-semibold text-white mb-1 flex items-center gap-2">
-                    <Zap className="w-4 h-4 text-purple-400" />
-                    AudioContext Memory Preservation
-                  </h3>
-                  <p className="text-zinc-400">
-                    A persistent 24,000 Hz AudioContext schedules PCM chunks along a monotonic time horizon (`currentTime`), eliminating the memory leak and freezing bug caused by recreating AudioContexts on incoming packets.
-                  </p>
-                </div>
-
-                <div className="p-4 rounded-xl bg-zinc-900 border border-zinc-800">
-                  <h3 className="font-semibold text-white mb-1 flex items-center gap-2">
-                    <Radio className="w-4 h-4 text-blue-400" />
-                    Server-Side Ephemeral Token Protocol
-                  </h3>
-                  <p className="text-zinc-400">
-                    Client connections to the Gemini Live WebSockets request short-lived ephemeral tokens from `/api/live/token`, ensuring the permanent `GEMINI_API_KEY` is never exposed to browser memory.
-                  </p>
-                </div>
-              </div>
-            </Card>
           </div>
         ) : (
-          /* Mobile PWA & Android Packaging Tab */
+          /* Android APK Packaging Tab */
           <div className="space-y-6">
             <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
               <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
                 <Smartphone className="w-5 h-5 text-purple-400" />
-                Android APK & Mobile PWA Readiness
+                Android APK Build
               </CardTitle>
               <CardDescription className="text-xs text-zinc-400 mt-1">
-                Verified configuration for installing Sierra directly on Android devices as a native-feeling application or compiling into a standalone APK.
+                Native Android application packaging powered by Capacitor.
               </CardDescription>
 
-              <div className="mt-6 grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="p-5 rounded-2xl bg-zinc-900 border border-zinc-800 space-y-3">
-                  <div className="flex items-center gap-2 text-green-400 font-bold text-sm">
-                    <Check className="w-4 h-4" /> Web App Manifest Configured
-                  </div>
-                  <p className="text-xs text-zinc-400">
-                    Full Web App Manifest with portrait orientation, standalone display mode, `#09090b` theme color, and 192x192 &amp; 512x512 maskable icon assets.
-                  </p>
+              <div className="mt-4 p-5 rounded-2xl bg-zinc-950 border border-zinc-800 space-y-2">
+                <div className="flex items-center gap-2 text-purple-300 font-bold text-sm">
+                  <Check className="w-4 h-4 text-emerald-400" />
+                  Built via GitHub Actions: &ldquo;Build Project Sierra Android APK&rdquo; (Capacitor)
                 </div>
-
-                <div className="p-5 rounded-2xl bg-zinc-900 border border-zinc-800 space-y-3">
-                  <div className="flex items-center gap-2 text-green-400 font-bold text-sm">
-                    <Check className="w-4 h-4" /> Service Worker &amp; Offline Precaching
-                  </div>
-                  <p className="text-xs text-zinc-400">
-                    Integrated `vite-plugin-pwa` with auto-updating background worker to cache shell assets and guarantee offline reliability on Android.
-                  </p>
-                </div>
-
-                <div className="p-5 rounded-2xl bg-zinc-900 border border-zinc-800 space-y-3">
-                  <div className="flex items-center gap-2 text-green-400 font-bold text-sm">
-                    <Check className="w-4 h-4" /> Android Viewport &amp; Safe Area Insets
-                  </div>
-                  <p className="text-xs text-zinc-400">
-                    `viewport-fit=cover` and touch-friendly controls ensure seamless navigation on mobile devices with camera notches and navigation bars.
-                  </p>
-                </div>
-
-                <div className="p-5 rounded-2xl bg-zinc-900 border border-zinc-800 space-y-3">
-                  <div className="flex items-center gap-2 text-purple-400 font-bold text-sm">
-                    <Smartphone className="w-4 h-4" /> Instant Android Installation
-                  </div>
-                  <p className="text-xs text-zinc-400">
-                    Open Sierra in Google Chrome on any Android phone and tap <strong>&ldquo;Add to Home Screen&rdquo;</strong> or <strong>&ldquo;Install App&rdquo;</strong> to launch as a full-screen native Android app.
-                  </p>
-                </div>
-              </div>
-
-              <div className="mt-6 p-5 rounded-2xl bg-purple-950/20 border border-purple-800/30 space-y-2">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-purple-300">
-                  Converting to APK via TWA (Trusted Web Activity)
-                </h4>
                 <p className="text-xs text-zinc-400 leading-relaxed">
-                  To produce an `.apk` file for sideloading or Google Play distribution, run Google&rsquo;s official Bubblewrap CLI against this URL:
+                  The Android APK is built automatically by the GitHub Actions workflow <strong>Build Project Sierra Android APK</strong> using Capacitor. Download the latest signed/debug APK artifact directly from the repository&rsquo;s Actions tab.
                 </p>
-                <div className="bg-zinc-950 p-3 rounded-xl border border-zinc-800 font-mono text-[11px] text-purple-300 select-all overflow-x-auto">
-                  npx @bubblewrap/cli init --manifest=https://[YOUR_APP_URL]/manifest.webmanifest
-                </div>
               </div>
             </Card>
           </div>
@@ -1289,8 +1340,15 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
       </div>
 
       <PersonaVoiceModal
-        isOpen={isVoiceModalOpen}
-        onClose={() => setIsVoiceModalOpen(false)}
+        isOpen={activeModalMode !== null}
+        mode={activeModalMode || 'persona'}
+        onClose={() => setActiveModalMode(null)}
+        onChanged={() => {
+          setTtsPitchState(getTtsPitch());
+          setTtsRateState(getTtsRate());
+          setChatSpeechEnabledState(isChatSpeechEnabled());
+          setVoiceSettingsTick((t) => t + 1);
+        }}
       />
     </div>
   );

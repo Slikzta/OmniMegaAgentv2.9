@@ -47,7 +47,8 @@ import {
   SIERRA_CORE_PERSONA,
   CONTENT_MODES,
   buildSierraSystemInstruction,
-  ContentMode
+  ContentMode,
+  isGeminiLiveModel
 } from '../lib/gemini';
 import { useContentMode } from '../lib/contentModeStore';
 import { 
@@ -59,6 +60,9 @@ import {
   setChatSpeechEnabled,
   UNIFIED_PERSONAS,
   IDENTITIES,
+  OPEN_VOICE_POOL,
+  getChatVoiceConfig,
+  migrateVoiceConfigs,
   getVoiceForPersona,
   logSessionStartSummary,
   type CompanionIdentity,
@@ -453,7 +457,16 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
   const [isChatSpeechActive, setIsChatSpeechActive] = useState<boolean>(() => {
     return isChatSpeechEnabled();
   });
-  const [isPersonaVoiceModalOpen, setIsPersonaVoiceModalOpen] = useState(false);
+  const [chatVoiceId, setChatVoiceId] = useState<string>(() => {
+    return getChatVoiceConfig().voiceId;
+  });
+  const [isPersonaModalOpen, setIsPersonaModalOpen] = useState(false);
+  const [isChatVoiceModalOpen, setIsChatVoiceModalOpen] = useState(false);
+
+  useEffect(() => {
+    migrateVoiceConfigs();
+    setChatVoiceId(getChatVoiceConfig().voiceId);
+  }, []);
 
   const handlePersonaChange = (id: string) => {
     setSelectedPersonaId(id);
@@ -472,28 +485,53 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     setModel: setActiveProviderModel,
   } = useActiveProviderConfig();
 
-  const [selectedModelId, setSelectedModelId] = useState<string>(activeProviderModel || MODELS.CHAT_FLASH);
+  const resolveSafeChatModel = (candidateModel?: string): string => {
+    if (!candidateModel || isGeminiLiveModel(candidateModel)) {
+      return MODELS.CHAT_FLASH;
+    }
+    return candidateModel;
+  };
+
+  const [selectedModelId, setSelectedModelId] = useState<string>(() => resolveSafeChatModel(activeProviderModel));
+  const [liveModelFallbackWarning, setLiveModelFallbackWarning] = useState<string | null>(null);
 
   useEffect(() => {
     if (activeProviderModel) {
-      setSelectedModelId(activeProviderModel);
+      if (isGeminiLiveModel(activeProviderModel)) {
+        setLiveModelFallbackWarning(`"${activeProviderModel}" is a Live Voice model. Text chat automatically uses ${MODELS.CHAT_FLASH}.`);
+        setSelectedModelId(MODELS.CHAT_FLASH);
+      } else {
+        setLiveModelFallbackWarning(null);
+        setSelectedModelId(activeProviderModel);
+      }
     }
   }, [activeProviderModel, activeProvider]);
 
   const handleModelChange = (modelId: string) => {
+    if (isGeminiLiveModel(modelId)) {
+      toast.warning(`"${modelId}" is a Live Voice model. Switching text chat to ${MODELS.CHAT_FLASH}.`);
+      setLiveModelFallbackWarning(`"${modelId}" is for Live Voice only. Using ${MODELS.CHAT_FLASH} for text chat.`);
+      setSelectedModelId(MODELS.CHAT_FLASH);
+      setActiveProviderModel(MODELS.CHAT_FLASH);
+      return;
+    }
+    setLiveModelFallbackWarning(null);
     setSelectedModelId(modelId);
     setActiveProviderModel(modelId);
   };
 
-  const availableChatModels = providerModels.length > 0 ? providerModels : CHAT_MODELS;
+  const availableChatModels = (providerModels.length > 0 ? providerModels : CHAT_MODELS).filter(
+    (m) => !isGeminiLiveModel(m.id)
+  );
   const [sessions, setSessions] = useState<{ id: string; title: string; timestamp: any }[]>([]);
 
   // Sierra Content Mode State (Shared Store: SFW vs. Mature / Adult 18+, persisted under 'sierra_content_mode')
   const [contentMode, setContentMode] = useContentMode();
 
   useEffect(() => {
-    const voiceId = getVoiceForPersona(selectedPersonaId as any, companionIdentity);
-    logSessionStartSummary('Chat', companionIdentity, selectedPersonaId, contentMode, voiceId);
+    const cfg = getChatVoiceConfig(selectedPersonaId as any, companionIdentity);
+    setChatVoiceId(cfg.voiceId);
+    logSessionStartSummary('Chat', companionIdentity, selectedPersonaId, contentMode, cfg.voiceId);
   }, [sessionId, companionIdentity, selectedPersonaId, contentMode]);
 
   const handleContentModeChange = (mode: ContentMode) => {
@@ -945,6 +983,10 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
 
   const handleDeleteSession = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      const confirmed = window.confirm('Are you sure you want to delete this chat session?');
+      if (!confirmed) return;
+    }
     if (!user || !db) {
       const nextId = deleteStoredSession(id);
       if (id === sessionId) {
@@ -1101,7 +1143,13 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
 
       const persona = PERSONAS.find(p => p.id === selectedPersonaId) || PERSONAS[0];
       const customDirectives = typeof localStorage !== 'undefined' ? localStorage.getItem('sierra_custom_directives') || undefined : undefined;
-      const effectiveInstruction = buildSierraSystemInstruction(selectedPersonaId, contentMode, customDirectives, undefined, companionIdentity);
+      const chatVoiceCfg = getChatVoiceConfig(selectedPersonaId as any, companionIdentity);
+      const effectiveInstruction = buildSierraSystemInstruction(selectedPersonaId, contentMode, customDirectives, undefined, companionIdentity, chatVoiceCfg.accent, chatVoiceCfg.tone);
+      const effectiveChatModel = isGeminiLiveModel(selectedModelId) ? MODELS.CHAT_FLASH : (selectedModelId || MODELS.CHAT_FLASH);
+      if (isGeminiLiveModel(selectedModelId)) {
+        toast.warning(`Live voice models cannot be used in text chat. Sending with ${MODELS.CHAT_FLASH}.`);
+        setSelectedModelId(MODELS.CHAT_FLASH);
+      }
       let fullContent = "";
       setStreamingContent("");
       setStreamingMetadata(null);
@@ -1113,7 +1161,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
             role: 'model',
             content: "",
             timestamp: Date.now(),
-            modelName: availableChatModels.find(m => m.id === selectedModelId)?.name || selectedModelId,
+            modelName: availableChatModels.find(m => m.id === effectiveChatModel)?.name || effectiveChatModel,
             contentMode,
           });
         } catch (error) {
@@ -1130,7 +1178,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
             messages: formattedMessages,
             systemInstruction: effectiveInstruction,
             provider: activeProvider,
-            model: selectedModelId,
+            model: effectiveChatModel,
             contentMode,
             temperature,
             topP,
@@ -1267,7 +1315,10 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                 "fixed md:relative inset-y-0 left-0 w-72 max-w-[85vw] md:w-[260px] md:translate-x-0 shadow-2xl md:shadow-none shrink-0"
               )}
             >
-              <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
+              <div
+                className="px-4 pb-4 border-b border-zinc-800 flex items-center justify-between"
+                style={{ paddingTop: 'max(24px, env(safe-area-inset-top))' }}
+              >
                 <Button 
                   onClick={handleCreateSession}
                   className="flex-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-zinc-700 rounded-xl gap-2 h-10 shadow-sm mr-2"
@@ -1469,16 +1520,27 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                 </button>
               </div>
 
-              {/* Persona & Voice Button */}
+              {/* Persona Button (Persona Modal only) */}
               <button
                 type="button"
-                onClick={() => setIsPersonaVoiceModalOpen(true)}
+                onClick={() => setIsPersonaModalOpen(true)}
                 className="h-8 px-2.5 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-xs text-zinc-200 flex items-center gap-1.5 transition"
-                title="Manage Companion Identity, Persona & Voice"
+                title="Manage Companion Identity & Persona"
               >
                 <span>{IDENTITIES[companionIdentity]?.avatar || '👩'}</span>
                 <span className="font-semibold text-indigo-300">{IDENTITIES[companionIdentity]?.name || 'Sierra'}</span>
                 <span className="text-zinc-500 text-[11px]">({UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || selectedPersonaId})</span>
+              </button>
+
+              {/* Chat Voice Button (Chat Voice Modal only) */}
+              <button
+                type="button"
+                onClick={() => setIsChatVoiceModalOpen(true)}
+                className="h-8 px-2.5 rounded-lg bg-zinc-900 border border-indigo-500/30 hover:border-indigo-500/60 text-xs text-indigo-300 flex items-center gap-1.5 transition"
+                title="Configure Text Chat Voice, Accent & Tone"
+              >
+                <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
+                <span>{OPEN_VOICE_POOL.find(v => v.id === chatVoiceId)?.name || chatVoiceId}</span>
               </button>
 
               {/* Spoken Replies (TTS) Speaker Toggle */}
@@ -1587,33 +1649,49 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
               )}
             </div>
 
-            {/* Mobile Actions: Compact Params & Settings on top row */}
+            {/* Mobile Actions: Labeled Params & Providers on top row */}
             <div className="flex md:hidden items-center gap-1 shrink-0">
               <Button 
                 variant="ghost" 
-                size="icon" 
+                size="sm" 
                 onClick={toggleParams}
-                className={cn("h-8 w-8", isParamsOpen ? "text-purple-400 bg-purple-400/10" : "text-zinc-400")}
-                title="Model Parameters"
+                className={cn("h-7 px-2 text-[10px] gap-1", isParamsOpen ? "text-purple-400 bg-purple-400/10" : "text-zinc-400")}
+                title="Model Parameters (Temperature, Top P, Top K)"
               >
-                <Settings className="w-4 h-4" />
+                <Settings className="w-3.5 h-3.5" />
+                <span>Params</span>
               </Button>
               {onOpenSettings && (
                 <Button
                   variant="ghost"
-                  size="icon"
+                  size="sm"
                   onClick={onOpenSettings}
-                  className="h-8 w-8 text-zinc-400 hover:text-purple-300"
-                  title="Providers"
+                  className="h-7 px-2 text-[10px] gap-1 text-zinc-400 hover:text-purple-300"
+                  title="Configure AI Providers & Keys"
                 >
-                  <Sparkles className="w-4 h-4 text-purple-400" />
+                  <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+                  <span>Providers</span>
                 </Button>
               )}
             </div>
           </div>
 
-          {/* Mobile Secondary Controls Bar (Horizontal scrolling, cleanly spaced, NO overlap) */}
-          <div className="flex md:hidden items-center gap-2 overflow-x-auto pb-1 pt-0.5 no-scrollbar w-full text-xs">
+          {liveModelFallbackWarning && (
+            <div className="px-2.5 py-1 rounded-lg bg-amber-950/40 border border-amber-500/30 text-[10px] text-amber-300 flex items-center justify-between gap-2">
+              <span>{liveModelFallbackWarning}</span>
+              <button
+                type="button"
+                onClick={() => setLiveModelFallbackWarning(null)}
+                className="text-amber-400 hover:text-amber-200"
+                title="Dismiss warning"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+
+          {/* Mobile Secondary Controls Bar (Horizontal scrolling so Maps chip is always reachable) */}
+          <div className="flex md:hidden items-center gap-2 overflow-x-auto flex-nowrap pb-1 pt-0.5 no-scrollbar w-full text-xs">
             {/* Mobile Content Mode Pill */}
             <div className="flex items-center p-0.5 rounded-lg bg-zinc-900 border border-zinc-800 shrink-0">
               <button
@@ -1645,16 +1723,27 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
               </button>
             </div>
 
-            {/* Mobile Persona & Voice Trigger */}
+            {/* Mobile Persona Trigger (Persona Modal only) */}
             <button
               type="button"
-              onClick={() => setIsPersonaVoiceModalOpen(true)}
+              onClick={() => setIsPersonaModalOpen(true)}
               className="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-200 flex items-center gap-1 shrink-0"
-              title="Manage Companion Identity, Persona & Voice"
+              title="Manage Companion Identity & Persona"
             >
               <span>{IDENTITIES[companionIdentity]?.avatar || '👩'}</span>
               <span className="font-semibold text-indigo-300">{IDENTITIES[companionIdentity]?.name || 'Sierra'}</span>
               <span className="text-zinc-500 text-[10px]">({UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || selectedPersonaId})</span>
+            </button>
+
+            {/* Mobile Chat Voice Trigger (Chat Voice Modal only) */}
+            <button
+              type="button"
+              onClick={() => setIsChatVoiceModalOpen(true)}
+              className="h-7 px-2 rounded-lg bg-zinc-900 border border-indigo-500/30 text-[11px] text-indigo-300 flex items-center gap-1 shrink-0"
+              title="Configure Text Chat Voice, Accent & Tone"
+            >
+              <Volume2 className="w-3 h-3 text-indigo-400" />
+              <span>Voice: {OPEN_VOICE_POOL.find(v => v.id === chatVoiceId)?.name || chatVoiceId}</span>
             </button>
 
             {/* Mobile Spoken Replies Toggle */}
@@ -1670,21 +1759,22 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                 toast.success(next ? "Voice enabled" : "Voice muted");
               }}
               className={cn(
-                "p-1.5 rounded-lg border text-xs flex items-center gap-1 shrink-0",
+                "px-2 h-7 rounded-lg border text-[10px] flex items-center gap-1 shrink-0",
                 isChatSpeechActive ? "text-indigo-400 bg-indigo-500/10 border-indigo-500/30" : "text-zinc-400 border-zinc-800"
               )}
-              title={isChatSpeechActive ? "Mute voice" : "Enable voice"}
+              title={isChatSpeechActive ? "Mute spoken replies" : "Enable spoken replies"}
             >
               {isChatSpeechActive ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              <span>{isChatSpeechActive ? "TTS On" : "TTS Off"}</span>
             </button>
 
-            <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-900/50 border border-zinc-800 shrink-0">
+            <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-900/50 border border-zinc-800 shrink-0" title="Toggle Google Search Grounding">
               <Search className={cn("w-3 h-3", useSearch ? "text-blue-400" : "text-zinc-500")} />
               <span className="text-[10px] text-zinc-400 font-medium">Search</span>
               <Switch size="sm" checked={useSearch} onCheckedChange={setUseSearch} className="scale-75 data-checked:bg-blue-500" />
             </div>
 
-            <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-900/50 border border-zinc-800 shrink-0">
+            <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-900/50 border border-zinc-800 shrink-0" title="Toggle Google Maps Grounding">
               <MapPin className={cn("w-3 h-3", useMaps ? "text-green-400" : "text-zinc-500")} />
               <span className="text-[10px] text-zinc-400 font-medium">Maps</span>
               <Switch size="sm" checked={useMaps} onCheckedChange={setUseMaps} className="scale-75 data-checked:bg-green-500" />
@@ -1695,7 +1785,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
               size="sm" 
               onClick={() => setIsMultiTurn(!isMultiTurn)}
               className={cn("h-7 px-2 text-[10px] font-medium shrink-0 gap-1 rounded-lg", isMultiTurn ? "text-purple-400 bg-purple-400/10" : "text-zinc-400")}
-              title={isMultiTurn ? "Multi-turn" : "Single-turn"}
+              title={isMultiTurn ? "Multi-turn conversation" : "Single-turn conversation"}
             >
               {isMultiTurn ? <MessagesSquare className="w-3 h-3" /> : <MessageSquare className="w-3 h-3" />}
               <span>{isMultiTurn ? "Multi" : "Single"}</span>
@@ -1706,7 +1796,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
               size="sm" 
               onClick={() => setIsClearDialogOpen(true)}
               className="h-7 px-2 text-[10px] font-medium text-zinc-500 hover:text-red-400 shrink-0 gap-1 rounded-lg"
-              title="Clear Chat"
+              title="Clear Chat History"
             >
               <Trash2 className="w-3 h-3" />
               <span>Clear</span>
@@ -1831,7 +1921,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       >
         <div className="space-y-6 pb-20">
           {messages.length === 0 && !isLoading && (
-            <div className="h-full flex flex-col items-center justify-center text-center space-y-8 py-12">
+            <div className="h-full flex flex-col items-center justify-center text-center space-y-6 py-12">
               <div className="space-y-4">
                 <div className="w-16 h-16 rounded-3xl bg-zinc-900 flex items-center justify-center border border-zinc-800 mx-auto shadow-2xl">
                   <Sparkles className="w-8 h-8 text-purple-400" />
@@ -1842,24 +1932,6 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                     The most powerful AI collective ever built. How can I assist your brilliance today?
                   </p>
                 </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full max-w-2xl px-4">
-                {[
-                  { title: "Code Architect", desc: "Build a React component with Tailwind", prompt: "Build a responsive React component for a pricing table using Tailwind CSS." },
-                  { title: "Creative Muse", desc: "Write a sci-fi short story", prompt: "Write a short story about a civilization living on a planet with three suns." },
-                  { title: "Data Analyst", desc: "Explain quantum computing", prompt: "Explain quantum computing in simple terms for a non-technical audience." },
-                  { title: "Image Synthesis", desc: "Generate a futuristic city", prompt: "Generate a high-fidelity image of a futuristic neon city in the style of cyberpunk." },
-                ].map((starter, i) => (
-                  <button
-                    key={i}
-                    onClick={() => setInput(starter.prompt)}
-                    className="flex flex-col items-start p-4 rounded-2xl bg-zinc-900 border border-zinc-800 hover:border-purple-500/50 hover:bg-zinc-800/50 transition-all text-left group"
-                  >
-                    <span className="text-sm font-bold text-zinc-200 group-hover:text-purple-400 transition-colors">{starter.title}</span>
-                    <span className="text-xs text-zinc-500 mt-1">{starter.desc}</span>
-                  </button>
-                ))}
               </div>
             </div>
           )}
@@ -2669,12 +2741,28 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
         </DialogContent>
       </Dialog>
 
+      {/* PERSONA MODAL (Identity, Persona, Content Mode, Custom Directives) */}
       <PersonaVoiceModal
-        isOpen={isPersonaVoiceModalOpen}
-        onClose={() => setIsPersonaVoiceModalOpen(false)}
+        isOpen={isPersonaModalOpen}
+        onClose={() => setIsPersonaModalOpen(false)}
+        mode="persona"
         onChanged={(newId, newPId) => {
           setCompanionIdentity(newId);
           setSelectedPersonaId(newPId);
+          const updatedChatCfg = getChatVoiceConfig(newPId, newId);
+          setChatVoiceId(updatedChatCfg.voiceId);
+        }}
+      />
+
+      {/* CHAT VOICE MODAL (Independent Text Chat Voice, Provider, Accent & Tone) */}
+      <PersonaVoiceModal
+        isOpen={isChatVoiceModalOpen}
+        onClose={() => setIsChatVoiceModalOpen(false)}
+        mode="chat-voice"
+        onChanged={(newId, newPId, newVId) => {
+          const updatedChatCfg = getChatVoiceConfig(newPId, newId);
+          setChatVoiceId(newVId || updatedChatCfg.voiceId);
+          setIsChatSpeechActive(isChatSpeechEnabled());
         }}
       />
     </>

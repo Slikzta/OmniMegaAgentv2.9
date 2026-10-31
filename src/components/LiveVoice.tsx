@@ -21,6 +21,7 @@ import {
   SIERRA_CORE_PERSONA, 
   CONTENT_MODES, 
   buildSierraSystemInstruction,
+  buildVoiceStyleDirective,
   SIERRA_PERSONAS,
   SUPPORTED_LIVE_VOICES,
   SUPPORTED_LIVE_LANGUAGES,
@@ -33,6 +34,8 @@ import {
   setActivePersonaId,
   getActiveVoiceForCurrentPersona,
   getVoiceForPersona,
+  getLiveVoiceConfig,
+  migrateVoiceConfigs,
   UNIFIED_PERSONAS,
   IDENTITIES,
   logSessionStartSummary,
@@ -45,6 +48,80 @@ import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
+
+/**
+ * Merges incoming user transcript chunks across short pauses and deduplicates
+ * overlapping repeated text at chunk boundaries or within repeated phrases
+ * (e.g. "Do you remember" + "Do you remember what we talked about").
+ */
+export function mergeAndDeduplicateTranscript(existing: string, incoming: string): string {
+  const cleanIncoming = (incoming || '').replace(/\s+/g, ' ').trim();
+  const cleanExisting = (existing || '').replace(/\s+/g, ' ').trim();
+  if (!cleanIncoming) return cleanExisting;
+  if (!cleanExisting) return deduplicateRepeatedPhrases(cleanIncoming);
+
+  const lowerExisting = cleanExisting.toLowerCase();
+  const lowerIncoming = cleanIncoming.toLowerCase();
+
+  // Case 1: incoming is already identical or a prefix/suffix duplicate of existing
+  if (lowerExisting === lowerIncoming) return cleanExisting;
+  if (lowerIncoming.startsWith(lowerExisting)) {
+    return deduplicateRepeatedPhrases(cleanIncoming);
+  }
+  if (lowerExisting.endsWith(lowerIncoming)) {
+    return deduplicateRepeatedPhrases(cleanExisting);
+  }
+
+  // Case 2: Word-level suffix-of-existing matching prefix-of-incoming overlap
+  const existingWords = cleanExisting.split(' ');
+  const incomingWords = cleanIncoming.split(' ');
+  const maxOverlap = Math.min(existingWords.length, incomingWords.length);
+  for (let k = maxOverlap; k >= 1; k--) {
+    const suffix = existingWords.slice(existingWords.length - k).join(' ').toLowerCase().replace(/[.,!?]+$/g, '');
+    const prefix = incomingWords.slice(0, k).join(' ').toLowerCase().replace(/[.,!?]+$/g, '');
+    if (suffix && suffix === prefix) {
+      const merged = [...existingWords, ...incomingWords.slice(k)].join(' ');
+      return deduplicateRepeatedPhrases(merged);
+    }
+  }
+
+  // Case 3: Character-level overlap when Gemini splits mid-word or without spaces
+  const rawExisting = existing || '';
+  const rawIncoming = incoming || '';
+  const needsSpace =
+    rawExisting.length > 0 &&
+    !rawExisting.endsWith(' ') &&
+    !rawIncoming.startsWith(' ') &&
+    !/^[.,!?;:]/.test(rawIncoming);
+
+  return deduplicateRepeatedPhrases(`${cleanExisting}${needsSpace ? ' ' : ' '}${cleanIncoming}`.replace(/\s+/g, ' ').trim());
+}
+
+function deduplicateRepeatedPhrases(text: string): string {
+  const words = text.trim().split(/\s+/);
+  if (words.length < 2) return text.trim();
+  // Remove immediate repeated n-grams (from 6 words down to 1 word)
+  let result = [...words];
+  for (let n = Math.min(8, Math.floor(result.length / 2)); n >= 1; n--) {
+    const filtered: string[] = [];
+    let i = 0;
+    while (i < result.length) {
+      if (i + 2 * n <= result.length) {
+        const firstChunk = result.slice(i, i + n).join(' ').toLowerCase().replace(/[.,!?]+$/g, '');
+        const secondChunk = result.slice(i + n, i + 2 * n).join(' ').toLowerCase().replace(/[.,!?]+$/g, '');
+        if (firstChunk.length >= 2 && firstChunk === secondChunk) {
+          filtered.push(...result.slice(i + n, i + 2 * n));
+          i += 2 * n;
+          continue;
+        }
+      }
+      filtered.push(result[i]);
+      i++;
+    }
+    result = filtered;
+  }
+  return result.join(' ');
+}
 
 interface ScreenCapturePluginType {
   isSupported(): Promise<{ supported: boolean }>;
@@ -99,6 +176,14 @@ export default function LiveVoice() {
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([]);
   const liveSessionIdRef = useRef<string>(`live-${Date.now()}`);
+  const lastLocalVoiceChunkTimeRef = useRef<number>(0);
+  const emptyServerMsgCountRef = useRef<number>(0);
+  const userPauseMergeTimerRef = useRef<any>(null);
+
+  useEffect(() => {
+    migrateVoiceConfigs();
+  }, []);
+
   useEffect(() => {
     if (transcripts.length > 0) {
       summarizeAndSaveConversation(
@@ -123,13 +208,16 @@ export default function LiveVoice() {
     return (typeof localStorage !== 'undefined' && (localStorage.getItem('sierra_bargein_sensitivity') as any)) || 'medium';
   });
   const [selectedVoice, setSelectedVoice] = useState<LiveVoiceName>(() => {
-    const rawVoice = getActiveVoiceForCurrentPersona();
-    if (SUPPORTED_LIVE_VOICES.includes(rawVoice as LiveVoiceName)) {
-      return rawVoice as LiveVoiceName;
+    const liveCfg = getLiveVoiceConfig();
+    if (SUPPORTED_LIVE_VOICES.includes(liveCfg.voiceId as LiveVoiceName)) {
+      return liveCfg.voiceId as LiveVoiceName;
     }
     return getActiveIdentity() === 'tyler' ? 'Charon' : 'Aoede';
   });
+  const [liveAccent, setLiveAccent] = useState<string>(() => getLiveVoiceConfig().accent);
+  const [liveTone, setLiveTone] = useState<string>(() => getLiveVoiceConfig().tone);
   const [isPersonaModalOpen, setIsPersonaModalOpen] = useState(false);
+  const [isVoiceModalOpen, setIsVoiceModalOpen] = useState(false);
   const [isLanguageModalOpen, setIsLanguageModalOpen] = useState(false);
   const [isCameraActive, setIsCameraActive] = useState(false);
   const [isScreenShareActive, setIsScreenShareActive] = useState(false);
@@ -467,9 +555,55 @@ export default function LiveVoice() {
     }
   }, [transcripts]);
 
-  // Clean up Web Audio, video streaming, and media streams on unmount
+  const flushAndSaveLiveMemorySummary = (reason: string) => {
+    const items: Array<{ role: string; content: string }> = transcriptsRef.current.map((t) => ({
+      role: t.sender === 'user' ? 'user' : 'model',
+      content: t.text,
+    }));
+    const pendingUser = userTranscriptBufferRef.current.trim();
+    if (pendingUser && pendingUser !== lastFinalizedUserTextRef.current) {
+      items.push({ role: 'user', content: pendingUser });
+    }
+    const pendingSierra = assistantTranscriptBufferRef.current.trim();
+    if (pendingSierra) {
+      items.push({ role: 'model', content: pendingSierra });
+    }
+    const hasUser = items.some((m) => m.role === 'user' && m.content.trim().length > 0);
+    const hasSierra = items.some((m) => m.role !== 'user' && m.content.trim().length > 0);
+    if (hasUser && hasSierra) {
+      summarizeAndSaveConversation(
+        liveSessionIdRef.current,
+        items,
+        'Live Voice Conversation',
+        'live'
+      );
+    }
+  };
+
+  // Clean up Web Audio, video streaming, media streams, and save memory summary on unmount or backgrounding
   useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        flushAndSaveLiveMemorySummary('app_background');
+      }
+    };
+    const handlePageHide = () => {
+      flushAndSaveLiveMemorySummary('pagehide');
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', handlePageHide);
+    }
     return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', handlePageHide);
+      }
+      flushAndSaveLiveMemorySummary('unmount');
       isNativeListeningRef.current = false;
       stopVideoStreaming();
       stopSession();
@@ -1419,10 +1553,12 @@ export default function LiveVoice() {
 
   const getLiveVoiceConfigFingerprint = (targetModel: string, endpoint: string): string => {
     const activeMode = getContentMode();
-    const activePersona = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) || 'sierra-companion';
+    const identity = getActiveIdentity();
+    const activePersona = getActivePersonaId() || ((typeof localStorage !== 'undefined' && localStorage.getItem('sierra_selected_persona')) as PersonaId) || 'classy';
+    const liveCfg = getLiveVoiceConfig(activePersona, identity);
     const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
     const lang = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
-    return `${targetModel}:${activeMode}:${activePersona}:${lang}:${customDirectives}:${endpoint}`;
+    return `${targetModel}:${activeMode}:${identity}:${activePersona}:${liveCfg.voiceId}:${liveCfg.accent}:${liveCfg.tone}:${lang}:${customDirectives}:${endpoint}`;
   };
 
   const ensureLiveWebSocket = async (model: string): Promise<any> => {
@@ -1498,12 +1634,10 @@ export default function LiveVoice() {
           const activePersonaId = getActivePersonaId();
           const activeLanguage = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
           
-          // Determine Live prebuilt voice name (Aoede, Charon, Fenrir, Kore, Puck)
-          const chosenVoice = getActiveVoiceForCurrentPersona();
-          let activeVoice: LiveVoiceName = 'Aoede';
-          if (SUPPORTED_LIVE_VOICES.includes(chosenVoice as LiveVoiceName)) {
-            activeVoice = chosenVoice as LiveVoiceName;
-          } else {
+          // Determine Live voice config (independent per identity + persona)
+          const liveCfg = getLiveVoiceConfig(activePersonaId, identity);
+          let activeVoice: LiveVoiceName = liveCfg.voiceId;
+          if (!SUPPORTED_LIVE_VOICES.includes(activeVoice as LiveVoiceName)) {
             const personaConfig = UNIFIED_PERSONAS[activePersonaId] || UNIFIED_PERSONAS.classy;
             activeVoice = identity === 'tyler' ? personaConfig.defaultVoiceMale : personaConfig.defaultVoiceFemale;
           }
@@ -1512,9 +1646,24 @@ export default function LiveVoice() {
           const identityName = identity === 'tyler' ? 'Tyler' : 'Sierra';
 
           logSessionStartSummary('Live', identity, activePersonaId, activeMode, activeVoice);
-          addDebugLog('LiveWS:VoiceConfig', `Setup voiceName sent to Gemini Live: "${activeVoice}" (Identity: ${identity}, Persona: ${activePersonaId})`);
+          addDebugLog(
+            'LiveWS:VoiceConfig',
+            `[LiveVoiceConfig] identity=${identity}, persona=${activePersonaId}, voice="${activeVoice}", accent="${liveCfg.accent || 'default'}", tone="${liveCfg.tone || 'natural'}"`
+          );
 
-          const baseInstruction = buildSierraSystemInstruction(activePersonaId, activeMode, customDirectives, activeLanguage, identity);
+          const voiceStyleDirective = buildVoiceStyleDirective(liveCfg.accent, liveCfg.tone, activeLanguage);
+          addDebugLog('VoiceStyle', `[VoiceStyle] ${voiceStyleDirective.replace(/\n+/g, ' ')}`);
+          console.log(`[VoiceStyle] ${voiceStyleDirective.replace(/\n+/g, ' ')}`);
+
+          const baseInstruction = buildSierraSystemInstruction(
+            activePersonaId,
+            activeMode,
+            customDirectives,
+            activeLanguage,
+            identity,
+            liveCfg.accent,
+            liveCfg.tone
+          );
           const voiceSystemInstruction = `${baseInstruction}
 
 ---
@@ -1570,6 +1719,26 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
           }
         };
 
+        const finalizePendingUserBubble = (reason: string) => {
+          if (userPauseMergeTimerRef.current) {
+            clearTimeout(userPauseMergeTimerRef.current);
+            userPauseMergeTimerRef.current = null;
+          }
+          const userText = userTranscriptBufferRef.current.trim();
+          if (userText && userText !== lastFinalizedUserTextRef.current) {
+            lastFinalizedUserTextRef.current = userText;
+            setTranscripts(prev => [...prev, {
+              id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              sender: 'user',
+              text: userText,
+              timestamp: Date.now()
+            }]);
+            persistVoiceMessage('user', userText);
+            addDebugLog('LiveWS:UserFinalized', `Finalized user bubble (${reason}): "${userText}"`);
+          }
+          userTranscriptBufferRef.current = '';
+        };
+
         ws.onmessage = async (event: any) => {
           let dataStr = '';
           try {
@@ -1587,8 +1756,16 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
 
             const parsed = JSON.parse(dataStr);
 
-            // [Diag] Top-level keys of every server message
+            // [Diag] Quiet empty server messages ({}) - count and log summary every 50
             const topKeys = Object.keys(parsed);
+            if (topKeys.length === 0) {
+              emptyServerMsgCountRef.current += 1;
+              if (emptyServerMsgCountRef.current % 50 === 0) {
+                addDebugLog('Diag', `[Diag] Empty server messages ({}) count: ${emptyServerMsgCountRef.current}`);
+              }
+              return;
+            }
+
             let serverSubKeys = '';
             if (parsed.serverContent) {
               serverSubKeys = ` (serverContent: [${Object.keys(parsed.serverContent).join(', ')}])`;
@@ -1637,32 +1814,29 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
               addDebugLog('Diag', `[Diag] Non-audio server message: ${truncatedJson}`);
             }
 
-            // Handle voiceActivity start/end for the UI "hearing" state & user bubble finalization
+            // Handle voiceActivity start/end for the UI "hearing" state & user bubble pause merging
             const va = parsed.voiceActivity || parsed.serverContent?.voiceActivity;
             if (va) {
               const actType = String(va.activityType || va.voiceActivityType || va.type || (va.startOfSpeech ? 'START' : (va.endOfSpeech ? 'END' : '')));
               addDebugLog('Diag', `[Diag] voiceActivity event: ${JSON.stringify(va)}`);
               if (actType.includes('START') || va.startOfSpeech === true || va.active === true) {
+                if (userPauseMergeTimerRef.current) {
+                  clearTimeout(userPauseMergeTimerRef.current);
+                  userPauseMergeTimerRef.current = null;
+                }
                 setUserSpeechDetected(true);
                 setIsThinking(false);
                 isThinkingRef.current = false;
               } else if (actType.includes('END') || va.endOfSpeech === true || va.active === false) {
                 setUserSpeechDetected(false);
                 userSpeechEndTimeRef.current = Date.now();
-                // Finalize accumulated user transcript on ACTIVITY_END
-                const userText = userTranscriptBufferRef.current.trim();
-                if (userText && userText !== lastFinalizedUserTextRef.current) {
-                  lastFinalizedUserTextRef.current = userText;
-                  setTranscripts(prev => [...prev, {
-                    id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                    sender: 'user',
-                    text: userText,
-                    timestamp: Date.now()
-                  }]);
-                  persistVoiceMessage('user', userText);
-                  addDebugLog('LiveWS:UserFinalized', `Finalized user bubble on ACTIVITY_END: "${userText}"`);
+                // Do not finalize immediately on ACTIVITY_END; wait 1.5s so short pauses merge into one bubble
+                if (userPauseMergeTimerRef.current) {
+                  clearTimeout(userPauseMergeTimerRef.current);
                 }
-                userTranscriptBufferRef.current = '';
+                userPauseMergeTimerRef.current = setTimeout(() => {
+                  finalizePendingUserBubble('pause_timeout');
+                }, 1500);
               }
             }
 
@@ -1747,27 +1921,26 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
                 isThinkingRef.current = true;
                 setUserSpeechDetected(false);
 
-                // Accumulate per user turn in ref
-                userTranscriptBufferRef.current += userTranscriptText;
-                liveWsUserTextAccumulatedRef.current += userTranscriptText;
-                addDebugLog('LiveWS:UserTranscription', `User transcribed chunk: "${userTranscriptText}"`);
+                // Merge & deduplicate per user turn across short pauses
+                userTranscriptBufferRef.current = mergeAndDeduplicateTranscript(
+                  userTranscriptBufferRef.current,
+                  userTranscriptText
+                );
+                liveWsUserTextAccumulatedRef.current = userTranscriptBufferRef.current;
+                addDebugLog('LiveWS:UserTranscription', `User transcribed chunk: "${userTranscriptText}" (merged: "${userTranscriptBufferRef.current}")`);
+
+                // Reset 1.5s pause merge timer while user chunks are still arriving before model turn
+                if (userPauseMergeTimerRef.current) {
+                  clearTimeout(userPauseMergeTimerRef.current);
+                  userPauseMergeTimerRef.current = setTimeout(() => {
+                    finalizePendingUserBubble('pause_timeout');
+                  }, 1500);
+                }
               }
 
-              // If modelTurn starts and userTranscriptBufferRef still has unfinalized text, finalize user bubble
+              // Finalize the user bubble when the model's reply starts
               if (parsed.serverContent.modelTurn || parsed.serverContent.outputTranscription?.text) {
-                const pendingUserText = userTranscriptBufferRef.current.trim();
-                if (pendingUserText && pendingUserText !== lastFinalizedUserTextRef.current) {
-                  lastFinalizedUserTextRef.current = pendingUserText;
-                  setTranscripts(prev => [...prev, {
-                    id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                    sender: 'user',
-                    text: pendingUserText,
-                    timestamp: Date.now()
-                  }]);
-                  persistVoiceMessage('user', pendingUserText);
-                  addDebugLog('LiveWS:UserFinalized', `Finalized user bubble before model turn: "${pendingUserText}"`);
-                }
-                userTranscriptBufferRef.current = '';
+                finalizePendingUserBubble('model_reply_started');
               }
 
               // Output Audio Transcription (Accumulate chunks per turn)
@@ -1793,11 +1966,15 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
                     if (!liveWsAudioReceivedRef.current) {
                       liveWsAudioReceivedRef.current = true;
                       firstAudioReceivedTimeRef.current = Date.now();
-                      const elapsedLatency = userSpeechEndTimeRef.current > 0
-                        ? (firstAudioReceivedTimeRef.current - userSpeechEndTimeRef.current)
-                        : (turnSentTimeRef.current > 0 ? (firstAudioReceivedTimeRef.current - turnSentTimeRef.current) : 0);
+                      // Measure from the last local mic chunk above the voice threshold to the first model audio chunk
+                      const localMicBaseline = lastLocalVoiceChunkTimeRef.current > 0
+                        ? lastLocalVoiceChunkTimeRef.current
+                        : (userSpeechEndTimeRef.current > 0 ? userSpeechEndTimeRef.current : turnSentTimeRef.current);
+                      const elapsedLatency = localMicBaseline > 0
+                        ? Math.max(0, firstAudioReceivedTimeRef.current - localMicBaseline)
+                        : 0;
                       addDebugLog('LiveWS:FirstAudio', `First audio chunk received (latency: ${elapsedLatency}ms)`);
-                      if (!firstAudioLoggedRef.current && userSpeechEndTimeRef.current > 0) {
+                      if (!firstAudioLoggedRef.current && localMicBaseline > 0) {
                         addDebugLog('Diag', `[Diag] Real latency mic-end to first model audio: ${elapsedLatency}ms`);
                         firstAudioLoggedRef.current = true;
                       }
@@ -1814,8 +1991,9 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
                 }
               }
 
-              // Turn complete - finalize ONE assistant message and reset buffer to ""
+              // Turn complete - finalize any remaining user bubble, finalize ONE assistant message, and reset buffer to ""
               if (parsed.serverContent.turnComplete) {
+                finalizePendingUserBubble('turn_complete');
                 liveWsTurnCompleteRef.current = true;
                 liveWsTurnIndexRef.current++;
                 const turnIndex = liveWsTurnIndexRef.current;
@@ -1864,6 +2042,9 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
                 liveWsCurrentSierraIdRef.current = null;
                 liveWsAudioReceivedRef.current = false;
                 userSpeechEndTimeRef.current = 0;
+                lastLocalVoiceChunkTimeRef.current = 0;
+                firstAudioLoggedRef.current = false;
+                firstTranscriptLoggedRef.current = false;
                 lastAudioActivityTimeRef.current = 0;
                 hadRecentAudioActivityRef.current = false;
 
@@ -2230,6 +2411,11 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
   };
 
   const stopSession = (reason: 'user' | 'recovery_failed' | 'error' = 'user') => {
+    flushAndSaveLiveMemorySummary(`stop_${reason}`);
+    if (userPauseMergeTimerRef.current) {
+      clearTimeout(userPauseMergeTimerRef.current);
+      userPauseMergeTimerRef.current = null;
+    }
     if (reason === 'user') {
       addDebugLog('Session', '[Session] Stopped by user');
     } else if (reason === 'recovery_failed') {
@@ -3181,6 +3367,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
         isVoiceActiveRef.current = true;
         setUserSpeechDetected(true);
       }
+      lastLocalVoiceChunkTimeRef.current = now;
       userSpeechEndTimeRef.current = now;
     } else {
       if (belowThresholdSinceRef.current === 0) {
@@ -3501,7 +3688,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
     <div 
       className="flex-1 flex flex-col h-full max-h-full w-full bg-zinc-950 text-zinc-100 relative overflow-hidden font-sans select-none"
       style={{
-        paddingTop: 'max(0.5rem, env(safe-area-inset-top))',
+        paddingTop: 'max(24px, env(safe-area-inset-top))',
         paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))',
         paddingLeft: 'max(0.5rem, env(safe-area-inset-left))',
         paddingRight: 'max(0.5rem, env(safe-area-inset-right))',
@@ -3588,16 +3775,27 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
           </div>
 
           <div className="flex items-center gap-1">
-            {/* Persona Picker Trigger */}
+            {/* Persona Picker Trigger (Persona Modal only) */}
             <button
               type="button"
               onClick={() => setIsPersonaModalOpen(true)}
-              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-purple-500/30 text-[10px] font-semibold text-purple-300 shadow-sm active:scale-95 transition-all"
-              title="Choose Voice Persona & Voice"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-purple-500/30 text-[10px] font-semibold text-purple-300 shadow-sm active:scale-95 transition-all"
+              title="Choose Companion Identity & Persona"
             >
               <span>{currentIdentityObj.avatar}</span>
               <span className="font-bold text-indigo-300">{currentIdentityObj.name}</span>
               <span className="text-zinc-400">({currentPersonaObj.name})</span>
+            </button>
+
+            {/* Live Voice Picker Trigger (Live Voice Modal only) */}
+            <button
+              type="button"
+              onClick={() => setIsVoiceModalOpen(true)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all"
+              title="Configure Live Voice, Accent & Tone"
+            >
+              <Volume2 className="w-3 h-3 text-indigo-400" />
+              <span>{selectedVoice}</span>
             </button>
 
             {/* Language Selector Trigger */}
@@ -3960,17 +4158,42 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
         </div>
       </div>
 
-      {/* UNIFIED PERSONA & VOICE MODAL */}
+      {/* PERSONA MODAL (Identity, Persona, Content Mode, Custom Directives) */}
       <PersonaVoiceModal
         isOpen={isPersonaModalOpen}
         onClose={() => setIsPersonaModalOpen(false)}
-        onChanged={(newId, newPId, newVId) => {
+        mode="persona"
+        onChanged={(newId, newPId) => {
           setCompanionIdentity(newId);
           setSelectedPersona(newPId);
+          const updatedLiveCfg = getLiveVoiceConfig(newPId, newId);
+          setSelectedVoice(updatedLiveCfg.voiceId);
+          setLiveAccent(updatedLiveCfg.accent);
+          setLiveTone(updatedLiveCfg.tone);
+          toast.success(`Switched to ${IDENTITIES[newId].name} (${UNIFIED_PERSONAS[newPId]?.name})`);
+          restartLiveSessionIfActive();
+        }}
+      />
+
+      {/* LIVE VOICE MODAL (Independent Live Voice, Accent, Tone) */}
+      <PersonaVoiceModal
+        isOpen={isVoiceModalOpen}
+        onClose={() => setIsVoiceModalOpen(false)}
+        mode="live-voice"
+        onChanged={(newId, newPId, newVId) => {
+          const updatedLiveCfg = getLiveVoiceConfig(newPId, newId);
           if (SUPPORTED_LIVE_VOICES.includes(newVId as LiveVoiceName)) {
             setSelectedVoice(newVId as LiveVoiceName);
+          } else {
+            setSelectedVoice(updatedLiveCfg.voiceId);
           }
-          toast.success(`Switched to ${IDENTITIES[newId].name} (${UNIFIED_PERSONAS[newPId]?.name})`);
+          setLiveAccent(updatedLiveCfg.accent);
+          setLiveTone(updatedLiveCfg.tone);
+          if (isActiveRef.current) {
+            toast.info(`Restarting Live session with ${updatedLiveCfg.voiceId} (${updatedLiveCfg.accent || 'Default accent'} • ${updatedLiveCfg.tone || 'Natural tone'})`);
+          } else {
+            toast.success(`Live voice updated: ${updatedLiveCfg.voiceId} (${updatedLiveCfg.accent || 'Default accent'} • ${updatedLiveCfg.tone || 'Natural tone'})`);
+          }
           restartLiveSessionIfActive();
         }}
       />

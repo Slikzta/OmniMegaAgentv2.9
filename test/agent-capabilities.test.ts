@@ -1537,6 +1537,211 @@ test("On-Device Conversation Memory (30-Entry Cap), Prompt Injection, Backup Exp
   assert.strictEqual(getConversationSummaries()[29].summary, "Discussed subject number 35 in detail.");
 });
 
+test("Sierra Local Memory: Summary Save on Live Session End (1 User + 1 Sierra Turn) & [Memory] Debug Logs", async () => {
+  const storageMap: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in storageMap ? storageMap[k] : null),
+    setItem: (k: string, v: string) => {
+      storageMap[k] = String(v);
+    },
+    removeItem: (k: string) => {
+      delete storageMap[k];
+    },
+    clear: () => {
+      for (const k of Object.keys(storageMap)) delete storageMap[k];
+    },
+  };
+
+  const {
+    clearConversationSummaries,
+    getConversationSummaries,
+    summarizeAndSaveConversation,
+    buildSierraSystemInstruction,
+  } = await import("../src/lib/persona");
+  const { clearDebugLogs, getDebugLogs } = await import("../src/lib/debugLogStore");
+
+  clearConversationSummaries();
+  clearDebugLogs();
+
+  // 1. Should NOT save if only user turns exist (no Sierra turn yet)
+  summarizeAndSaveConversation(
+    "live-partial-only-user",
+    [{ role: "user", content: "Hey Sierra, are you there?" }],
+    "Live Voice Conversation",
+    "live"
+  );
+  assert.strictEqual(getConversationSummaries().length, 0, "Must not save summary when no Sierra turn exists");
+
+  // 2. Should save when at least 1 user turn and 1 Sierra turn exist (e.g. when Live session ends via stop/tab switch/unmount)
+  summarizeAndSaveConversation(
+    "live-session-1",
+    [
+      { role: "user", content: "Do you remember my favorite coffee order?" },
+      { role: "model", content: "I remember you love an iced oat milk cortado with cinnamon." },
+    ],
+    "Live Voice Conversation",
+    "live"
+  );
+
+  const summaries = getConversationSummaries();
+  assert.strictEqual(summaries.length, 1, "Must save summary when 1 user turn and 1 Sierra turn exist");
+  assert.ok(summaries[0].summary.includes("iced oat milk cortado"), "Saved summary must include conversation content");
+
+  const logsAfterSave = getDebugLogs();
+  const savedLog = logsAfterSave.find((l) => l.detail.includes("[Memory] Saved summary #1"));
+  assert.ok(savedLog, "Must log '[Memory] Saved summary #1' on save");
+
+  // 3. Re-read from localStorage at new session start and log '[Memory] Injected N summaries, M chars'
+  const prompt = buildSierraSystemInstruction("classy", "sfw", undefined, "en-US", "sierra");
+  assert.ok(prompt.includes("Injected Conversation Summaries"), "Must inject summaries under 'Injected Conversation Summaries'");
+  assert.ok(prompt.includes("iced oat milk cortado"), "Prompt must contain the re-read summary from localStorage");
+
+  const logsAfterInject = getDebugLogs();
+  const injectedLog = logsAfterInject.find((l) => l.detail.includes("[Memory] Injected 1 summaries,"));
+  assert.ok(injectedLog, "Must log '[Memory] Injected N summaries, M chars' at session start");
+});
+
+test("Live Transcript Bubble Merge Across Short Pause & Boundary Deduplication", async () => {
+  const { mergeAndDeduplicateTranscript } = await import("../src/lib/persona");
+
+  // 1. Merge distinct consecutive chunks across a short pause into one bubble
+  const mergedPause = mergeAndDeduplicateTranscript("Hey Sierra,", "how was your afternoon?");
+  assert.strictEqual(mergedPause, "Hey Sierra, how was your afternoon?");
+
+  // 2. De-duplicate overlapping repeated prefix/suffix at chunk boundaries
+  const mergedOverlap1 = mergeAndDeduplicateTranscript(
+    "Do you remember",
+    "Do you remember what we talked about yesterday?"
+  );
+  assert.strictEqual(mergedOverlap1, "Do you remember what we talked about yesterday?");
+
+  // 3. De-duplicate partial word-phrase overlap at boundary
+  const mergedOverlap2 = mergeAndDeduplicateTranscript(
+    "I was thinking about our trip",
+    "about our trip to Kyoto"
+  );
+  assert.strictEqual(mergedOverlap2, "I was thinking about our trip to Kyoto");
+
+  // 4. De-duplicate repeated consecutive phrase inside a single chunk
+  const mergedInternalRepeat = mergeAndDeduplicateTranscript(
+    "",
+    "Do you remember Do you remember our conversation"
+  );
+  assert.strictEqual(mergedInternalRepeat, "Do you remember our conversation");
+});
+
+test("Independent Live and Chat Voice Configs, One-Time Migration, Voice Style Directive, and Slider Reset", async () => {
+  const storageMap: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in storageMap ? storageMap[k] : null),
+    setItem: (k: string, v: string) => {
+      storageMap[k] = String(v);
+    },
+    removeItem: (k: string) => {
+      delete storageMap[k];
+    },
+    clear: () => {
+      for (const k of Object.keys(storageMap)) delete storageMap[k];
+    },
+  };
+
+  const {
+    migrateVoiceConfigs,
+    getLiveVoiceConfig,
+    setLiveVoiceConfig,
+    getChatVoiceConfig,
+    setChatVoiceConfig,
+    buildVoiceStyleDirective,
+    buildSierraSystemInstruction,
+    getTtsPitch,
+    setTtsPitch,
+    getTtsRate,
+    setTtsRate,
+    resetTtsSlidersToDefault,
+    VOICE_CONFIG_MIGRATION_KEY,
+  } = await import("../src/lib/persona");
+
+  // 1. One-time migration from legacy single voice setting into both Live and Chat voice configs
+  storageMap["sierra_voice_sierra_classy"] = "Kore";
+  storageMap["sierra_voice_accent"] = "British (RP)";
+  storageMap["sierra_voice_tone"] = "Warm & Affectionate";
+  storageMap["sierra_voice_provider"] = "openrouter";
+
+  migrateVoiceConfigs();
+  assert.strictEqual(storageMap[VOICE_CONFIG_MIGRATION_KEY], "true", "Migration flag must be set");
+
+  const migratedLive = getLiveVoiceConfig("classy", "sierra");
+  const migratedChat = getChatVoiceConfig("classy", "sierra");
+  assert.strictEqual(migratedLive.voiceId, "Kore");
+  assert.strictEqual(migratedLive.accent, "British (RP)");
+  assert.strictEqual(migratedLive.tone, "Warm & Affectionate");
+  assert.strictEqual(migratedChat.voiceId, "Kore");
+  assert.strictEqual(migratedChat.provider, "openrouter");
+  assert.strictEqual(migratedChat.accent, "British (RP)");
+  assert.strictEqual(migratedChat.tone, "Warm & Affectionate");
+
+  // Re-running migration must NOT overwrite subsequent independent changes
+  setLiveVoiceConfig({ voiceId: "Aoede", accent: "Australian", tone: "Playful & Teasing" }, "classy", "sierra");
+  setChatVoiceConfig({ voiceId: "nadine", provider: "native", accent: "French", tone: "Sultry & Intimate" }, "classy", "sierra");
+
+  migrateVoiceConfigs(); // No-op after first run
+
+  const afterLive = getLiveVoiceConfig("classy", "sierra");
+  const afterChat = getChatVoiceConfig("classy", "sierra");
+
+  // 2. Verify Live and Chat voice configs stay completely independent
+  assert.strictEqual(afterLive.voiceId, "Aoede");
+  assert.strictEqual(afterLive.accent, "Australian");
+  assert.strictEqual(afterLive.tone, "Playful & Teasing");
+
+  assert.strictEqual(afterChat.voiceId, "nadine");
+  assert.strictEqual(afterChat.provider, "native");
+  assert.strictEqual(afterChat.accent, "French");
+  assert.strictEqual(afterChat.tone, "Sultry & Intimate");
+
+  // 3. Verify Voice Style Directive generation for accent, tone, anti-monotone line, and language guard
+  const directive = buildVoiceStyleDirective("British", "Sultry", "en-US");
+  assert.ok(directive.includes("Voice Style Directive:"), "Must include Voice Style Directive header");
+  assert.ok(directive.includes("authentic British accent"), "Must include specific British accent instructions");
+  assert.ok(directive.includes("low, smooth, sultry, and magnetic vocal texture"), "Must include specific Sultry tone instructions");
+  assert.ok(
+    directive.includes("Never sound flat or monotone. Vary your pitch and pace, and show genuine emotion in your voice."),
+    "Must include anti-monotone directive"
+  );
+  assert.ok(directive.includes("Stay in English."), "Must include language lock guard");
+
+  const fullInstruction = buildSierraSystemInstruction(
+    "classy",
+    "mature",
+    undefined,
+    "en-US",
+    "sierra",
+    "Southern US",
+    "Firm"
+  );
+  assert.ok(fullInstruction.includes("Southern US drawl"), "System instruction must embed accent directive");
+  assert.ok(fullInstruction.includes("firm, confident, grounded"), "System instruction must embed tone directive");
+  assert.ok(fullInstruction.includes("Never sound flat or monotone."), "System instruction must include anti-monotone line");
+
+  // 4. Verify slider defaults (1.0x) and Reset to default
+  delete storageMap["sierra_tts_pitch"];
+  delete storageMap["sierra_tts_rate"];
+  assert.strictEqual(getTtsPitch(), 1.0, "Default TTS pitch must be 1.0x");
+  assert.strictEqual(getTtsRate(), 1.0, "Default TTS speed/rate must be 1.0x");
+
+  setTtsPitch(1.45);
+  setTtsRate(1.35);
+  assert.strictEqual(getTtsPitch(), 1.45);
+  assert.strictEqual(getTtsRate(), 1.35);
+
+  const resetResult = resetTtsSlidersToDefault();
+  assert.strictEqual(resetResult.pitch, 1.0);
+  assert.strictEqual(resetResult.rate, 1.0);
+  assert.strictEqual(getTtsPitch(), 1.0, "Pitch must reset to 1.0x");
+  assert.strictEqual(getTtsRate(), 1.0, "Speed/rate must reset to 1.0x");
+});
+
+
 
 
 

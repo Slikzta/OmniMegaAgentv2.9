@@ -7,6 +7,7 @@ import {
   getActiveIdentity,
   getActivePersonaId,
   getVoiceForPersona,
+  getChatVoiceConfig,
   getTtsPitch,
   getTtsRate,
   isChatSpeechEnabled,
@@ -455,7 +456,8 @@ async function fetchOpenRouterChunkWav(
   chunkText: string,
   apiKey: string,
   voice: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  speed: number = 1.0
 ): Promise<{ ok: boolean; wavBlob?: Blob; error?: string; latencyMs: number; bytes: number }> {
   const startTime = Date.now();
   try {
@@ -471,6 +473,7 @@ async function fetchOpenRouterChunkWav(
         input: chunkText,
         voice,
         response_format: 'pcm',
+        speed,
       }),
       signal,
     });
@@ -566,6 +569,7 @@ async function playAudioBlob(wavBlob: Blob): Promise<void> {
 export async function playOpenRouterTts(options: {
   text: string;
   voice?: string;
+  speed?: number;
   source: 'chat' | 'test';
   replyReceivedTime?: number;
 }): Promise<{ ok: boolean; error?: string }> {
@@ -584,6 +588,7 @@ export async function playOpenRouterTts(options: {
   if (chunks.length === 0) return { ok: true };
 
   const voice = options.voice || OPENROUTER_TTS_DEFAULT_VOICE;
+  const speed = options.speed ?? getTtsRate();
 
   await stopSpeaking('New playback started');
   setSpeakingActiveState(true);
@@ -593,9 +598,14 @@ export async function playOpenRouterTts(options: {
 
   let firstAudioStarted = false;
 
+  addDebugLog(
+    'TTS:OpenRouter',
+    `[Config] model=${OPENROUTER_TTS_MODEL}, voice=${voice}, speed=${speed} (note: accent/tone chips are not supported by HeyGen TTS endpoint)`
+  );
+
   try {
     // Pipeline: start prefetching chunk 0
-    let nextChunkPromise = fetchOpenRouterChunkWav(chunks[0], apiKey, voice, controller.signal);
+    let nextChunkPromise = fetchOpenRouterChunkWav(chunks[0], apiKey, voice, controller.signal, speed);
 
     for (let i = 0; i < chunks.length; i++) {
       if (!isSpeakingActive || controller.signal.aborted) {
@@ -607,7 +617,7 @@ export async function playOpenRouterTts(options: {
 
       // Start prefetching next chunk immediately while current chunk plays
       if (i + 1 < chunks.length && isSpeakingActive && !controller.signal.aborted) {
-        nextChunkPromise = fetchOpenRouterChunkWav(chunks[i + 1], apiKey, voice, controller.signal);
+        nextChunkPromise = fetchOpenRouterChunkWav(chunks[i + 1], apiKey, voice, controller.signal, speed);
       }
 
       if (!isSpeakingActive || controller.signal.aborted) {
@@ -640,14 +650,15 @@ export async function playOpenRouterTts(options: {
             'TTS:OpenRouter',
             `status: playback_error, chunk: ${i + 1}/${chunks.length}, error: "${playErr?.message || playErr}", falling back to native TTS for chunk`
           );
+          const chatCfg = getChatVoiceConfig();
           // Per-chunk native fallback on playback error
           await executeSpeechCore({
             text: chunks[i],
-            voiceId: getVoiceForPersona(getActivePersonaId(), getActiveIdentity()),
+            voiceId: chatCfg.voiceId,
             identity: getActiveIdentity(),
             personaId: getActivePersonaId(),
-            pitch: getTtsPitch(),
-            rate: getTtsRate(),
+            pitch: chatCfg.pitch,
+            rate: chatCfg.speed,
             source: options.source,
             preserveQueue: true,
           });
@@ -667,13 +678,14 @@ export async function playOpenRouterTts(options: {
           );
         }
 
+        const chatCfg = getChatVoiceConfig();
         await executeSpeechCore({
           text: chunks[i],
-          voiceId: getVoiceForPersona(getActivePersonaId(), getActiveIdentity()),
+          voiceId: chatCfg.voiceId,
           identity: getActiveIdentity(),
           personaId: getActivePersonaId(),
-          pitch: getTtsPitch(),
-          rate: getTtsRate(),
+          pitch: chatCfg.pitch,
+          rate: chatCfg.speed,
           source: options.source,
           preserveQueue: true,
         });
@@ -839,22 +851,31 @@ async function executeSpeechCore(options: {
  * Speaks an assistant reply in text chat if speech is enabled.
  */
 export async function speakTextChatReply(text: string): Promise<void> {
-  if (!isChatSpeechEnabled()) {
+  const identity = getActiveIdentity();
+  const personaId = getActivePersonaId();
+  const chatCfg = getChatVoiceConfig(personaId, identity);
+
+  if (!chatCfg.enabled && !isChatSpeechEnabled()) {
     return;
   }
 
-  const identity = getActiveIdentity();
-  const personaId = getActivePersonaId();
-  const voiceId = getVoiceForPersona(personaId, identity);
-  const pitch = getTtsPitch();
-  const rate = getTtsRate();
-  const provider = getSelectedVoiceProvider();
+  const voiceId = chatCfg.voiceId || getVoiceForPersona(personaId, identity);
+  const pitch = chatCfg.pitch;
+  const rate = chatCfg.speed;
+  const provider = chatCfg.provider;
+
+  // Log active voice config on each spoken chat reply (no API keys)
+  addDebugLog(
+    'TTS:Config',
+    `[ChatVoice] identity=${identity}, persona=${personaId}, provider=${provider}, voice=${voiceId}, speed=${rate}, pitch=${pitch}, accent=${chatCfg.accent}, tone=${chatCfg.tone}`
+  );
 
   // Route to OpenRouter Voice if chosen
   if (provider === 'openrouter') {
     const res = await playOpenRouterTts({
       text,
       voice: OPENROUTER_TTS_DEFAULT_VOICE,
+      speed: rate,
       source: 'chat',
       replyReceivedTime: Date.now(),
     });
@@ -887,12 +908,18 @@ export async function testVoicePlayback(
   personaId: PersonaId = getActivePersonaId(),
   providerOverride?: 'native' | 'openrouter'
 ): Promise<{ ok: boolean; error?: string }> {
-  const pitch = getTtsPitch();
-  const rate = getTtsRate();
-  const provider = providerOverride || getSelectedVoiceProvider();
+  const chatCfg = getChatVoiceConfig(personaId, identity);
+  const pitch = chatCfg.pitch;
+  const rate = chatCfg.speed;
+  const provider = providerOverride || chatCfg.provider;
 
   if (provider === 'openrouter') {
-    const res = await playOpenRouterTts({ text, voice: OPENROUTER_TTS_DEFAULT_VOICE, source: 'test' });
+    const res = await playOpenRouterTts({
+      text,
+      voice: OPENROUTER_TTS_DEFAULT_VOICE,
+      speed: rate,
+      source: 'test',
+    });
     if (res.ok) {
       return { ok: true };
     }
