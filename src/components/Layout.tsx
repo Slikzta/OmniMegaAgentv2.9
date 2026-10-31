@@ -1,9 +1,14 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { auth, signInWithGoogle, logout, useSafeAuthState } from '../lib/firebase';
 import { Button } from './ui/button';
 import { Avatar, AvatarFallback, AvatarImage } from './ui/avatar';
-import { LogIn, LogOut, Sparkles, MessageSquare, Image as ImageIcon, Video, Mic, Settings, Share2, ArrowLeft } from 'lucide-react';
+import { LogIn, LogOut, Sparkles, MessageSquare, Image as ImageIcon, Video, Mic, Settings, Share2, ArrowLeft, Radio } from 'lucide-react';
 import { cn } from '../lib/utils';
+import {
+  subscribeBackgroundLiveStatus,
+  getBackgroundLiveSessionStatus,
+  getActiveWakeWordEngine,
+} from '../lib/backgroundVoiceService';
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -13,6 +18,11 @@ interface LayoutProps {
 
 export default function Layout({ children, activeTab, setActiveTab }: LayoutProps) {
   const [user] = useSafeAuthState();
+  const [bgStatus, setBgStatus] = useState(() => getBackgroundLiveSessionStatus());
+
+  useEffect(() => {
+    return subscribeBackgroundLiveStatus(setBgStatus);
+  }, []);
 
   const navItems = [
     { id: 'chat', icon: MessageSquare, label: 'Chat' },
@@ -158,6 +168,45 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
 
       {/* Main Content Area */}
       <main className="flex-1 flex flex-col relative overflow-hidden bg-zinc-950 min-w-0 min-h-0">
+        {bgStatus.isLiveSessionActive && activeTab !== 'live' && (
+          <div
+            data-testid="global-background-live-indicator"
+            className="w-full px-3 py-1.5 bg-emerald-950/90 border-b border-emerald-500/40 flex items-center justify-between gap-2 text-xs text-emerald-200 z-20 shrink-0"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
+              <Radio className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span className="font-semibold truncate">
+                Sierra Live is active in background (Mic On)
+              </span>
+            </div>
+            <button
+              onClick={() => handleTabChange('live')}
+              className="px-2.5 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] shrink-0"
+            >
+              Return to Live
+            </button>
+          </div>
+        )}
+        {!bgStatus.isLiveSessionActive && Boolean(getActiveWakeWordEngine()) && (
+          <div
+            data-testid="global-wake-word-indicator"
+            className="w-full px-3 py-1 bg-indigo-950/70 border-b border-indigo-500/30 flex items-center justify-between gap-2 text-[11px] text-indigo-200 z-20 shrink-0"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse shrink-0" />
+              <span className="truncate">
+                On-device wake word active ({bgStatus.identity === 'tyler' ? 'Tyler' : 'Sierra'}) — audio stays on phone until wake word
+              </span>
+            </div>
+            <button
+              onClick={() => handleTabChange('settings')}
+              className="text-[10px] text-indigo-300 underline hover:text-white shrink-0"
+            >
+              Settings
+            </button>
+          </div>
+        )}
         {children}
       </main>
 

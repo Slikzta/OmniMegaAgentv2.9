@@ -1986,6 +1986,181 @@ test("Part 5, Part 7 & Part 8: New Chat Auto-Title, Response Speed Selector, and
   );
 });
 
+test("Parts 0-4: Background Live Voice, Wake Word Engines, Default Android Assistant, and Capability Honesty", async () => {
+  const storageMap: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in storageMap ? storageMap[k] : null),
+    setItem: (k: string, v: string) => {
+      storageMap[k] = String(v);
+    },
+    removeItem: (k: string) => {
+      delete storageMap[k];
+    },
+    clear: () => {
+      for (const k of Object.keys(storageMap)) delete storageMap[k];
+    },
+  };
+
+  const fs = await import("node:fs");
+  const {
+    isBackgroundLiveEnabled,
+    setBackgroundLiveEnabled,
+    isWakeWordEnabled,
+    setWakeWordEnabled,
+    getWakeWordEngineType,
+    setWakeWordEngineType,
+    getWakeWordSensitivity,
+    setWakeWordSensitivity,
+    isAssistantModeEnabled,
+    setAssistantModeEnabled,
+    shouldSavePeriodicSummary,
+    buildCapabilityHonestyDirective,
+    buildSierraSystemInstruction,
+  } = await import("../src/lib/persona");
+
+  const {
+    PorcupineWakeWordEngine,
+    ExperimentalSpeechRecognizerWakeWordEngine,
+    getWakeWordEngineInstance,
+    getPicovoiceAccessKey,
+    setPicovoiceAccessKey,
+    getStoredPpnKeyword,
+    saveStoredPpnKeyword,
+    startWakeWordListener,
+    stopWakeWordListener,
+    triggerTestWakeWord,
+    subscribeWakeWordDetected,
+    getActiveWakeWordEngine,
+  } = await import("../src/lib/backgroundVoiceService");
+
+  // 1. Everything is OFF by default
+  assert.strictEqual(isBackgroundLiveEnabled(), false, "Background Live voice must default to OFF");
+  assert.strictEqual(isWakeWordEnabled(), false, "Wake word must default to OFF");
+  assert.strictEqual(isAssistantModeEnabled(), false, "Assistant mode must default to OFF");
+  assert.strictEqual(getWakeWordEngineType(), "porcupine", "Wake word engine must default to Porcupine");
+  assert.strictEqual(getWakeWordSensitivity(), 0.5, "Wake word sensitivity must default to 0.5");
+
+  // 2. Part 0: Verify Live tab controls wrap cleanly and include Cam, Screen, and Log on 360px screens
+  const liveVoiceCode = fs.readFileSync("src/components/LiveVoice.tsx", "utf8");
+  assert.ok(
+    liveVoiceCode.includes('data-testid="live-control-camera"') &&
+      liveVoiceCode.includes('data-testid="live-control-screenshare"') &&
+      liveVoiceCode.includes('data-testid="live-control-debuglog"'),
+    "Live tab top control bar must expose reachable camera, screen share, and debug log buttons"
+  );
+
+  // 3. Part 1: Verify Android Foreground Service, Manifest permissions, and periodic summary helper
+  const manifestXml = fs.readFileSync("android/app/src/main/AndroidManifest.xml", "utf8");
+  for (const perm of [
+    "android.permission.RECORD_AUDIO",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.WAKE_LOCK",
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+  ]) {
+    assert.ok(manifestXml.includes(perm), `AndroidManifest.xml must declare ${perm}`);
+  }
+  assert.ok(
+    manifestXml.includes('android:name=".SierraVoiceForegroundService"') &&
+      manifestXml.includes('android:foregroundServiceType="microphone"'),
+    "AndroidManifest.xml must register SierraVoiceForegroundService with foregroundServiceType='microphone'"
+  );
+
+  assert.strictEqual(shouldSavePeriodicSummary(0, true), false);
+  assert.strictEqual(shouldSavePeriodicSummary(1, true), false);
+  assert.strictEqual(shouldSavePeriodicSummary(2, true), true);
+  assert.strictEqual(shouldSavePeriodicSummary(4, true), true);
+  assert.strictEqual(shouldSavePeriodicSummary(2, false), false, "Must not periodic-save when background mode is off");
+
+  // 4. Part 2: WakeWordEngine — Porcupine requires both AccessKey and .ppn file per identity
+  const porcupineEngine = new PorcupineWakeWordEngine();
+  assert.strictEqual(porcupineEngine.isConfigured("sierra").ready, false, "Porcupine must be unconfigured when AccessKey and .ppn are missing");
+
+  // Attempting to start wake word when Porcupine is missing key/ppn fails gracefully with setup reason
+  const failedStart = await startWakeWordListener("sierra");
+  assert.strictEqual(failedStart.started, false);
+  assert.ok(failedStart.error?.includes("AccessKey"), "Missing AccessKey must return clear setup instructions");
+
+  setPicovoiceAccessKey("picovoice-secret-access-key-never-logged");
+  assert.strictEqual(getPicovoiceAccessKey(), "picovoice-secret-access-key-never-logged");
+  assert.strictEqual(
+    porcupineEngine.isConfigured("sierra").ready,
+    false,
+    "Porcupine must remain unconfigured when .ppn file for Sierra is still missing"
+  );
+
+  saveStoredPpnKeyword("sierra", "sierra_android.ppn", "UklGRg==");
+  assert.strictEqual(porcupineEngine.isConfigured("sierra").ready, true, "Porcupine must be ready for Sierra once AccessKey and Sierra .ppn are set");
+  assert.strictEqual(porcupineEngine.isConfigured("tyler").ready, false, "Tyler .ppn is separate and still unconfigured");
+
+  saveStoredPpnKeyword("tyler", "tyler_android.ppn", "UklGRg==");
+  assert.strictEqual(porcupineEngine.isConfigured("tyler").ready, true, "Porcupine must be ready for Tyler once Tyler .ppn is imported");
+  assert.strictEqual(getStoredPpnKeyword("sierra")?.fileName, "sierra_android.ppn");
+  assert.strictEqual(getStoredPpnKeyword("tyler")?.fileName, "tyler_android.ppn");
+
+  // Verify ExperimentalSpeechRecognizerWakeWordEngine
+  const expEngine = getWakeWordEngineInstance("speech_recognizer");
+  assert.ok(expEngine instanceof ExperimentalSpeechRecognizerWakeWordEngine);
+  assert.strictEqual(expEngine.isConfigured().ready, true);
+
+  // Verify one-tap Test Wake Word triggers detection callback with current identity
+  const detectedEvents: Array<{ identity: string; keywordLabel: string }> = [];
+  const unsubWake = subscribeWakeWordDetected((ev) => {
+    detectedEvents.push(ev);
+  });
+  await triggerTestWakeWord("tyler");
+  unsubWake();
+  assert.strictEqual(detectedEvents.length, 1);
+  assert.strictEqual(detectedEvents[0].identity, "tyler");
+  assert.strictEqual(detectedEvents[0].keywordLabel, "Tyler");
+
+  await stopWakeWordListener();
+  assert.strictEqual(getActiveWakeWordEngine(), null);
+
+  // 5. Part 3: Verify Default Android Assistant registration in AndroidManifest.xml
+  assert.ok(
+    manifestXml.includes('android:name=".SierraVoiceInteractionService"') &&
+      manifestXml.includes('android:name=".SierraVoiceInteractionSessionService"') &&
+      manifestXml.includes('android:name=".SierraRecognitionService"') &&
+      manifestXml.includes('android.intent.action.ASSIST'),
+    "AndroidManifest.xml must register VoiceInteractionService, VoiceInteractionSessionService, RecognitionService, and ASSIST intent-filter"
+  );
+
+  // 6. Part 4: Verify Honesty Directive dynamically reflects enabled vs disabled states
+  const allOffHonesty = buildCapabilityHonestyDirective({
+    wakeWordEnabled: false,
+    backgroundLiveEnabled: false,
+    assistantModeEnabled: false,
+  });
+  assert.ok(allOffHonesty.includes("Wake Word: CURRENTLY DISABLED (OFF) in Settings"));
+  assert.ok(allOffHonesty.includes("Background Live Listening: CURRENTLY DISABLED (OFF) in Settings"));
+  assert.ok(allOffHonesty.includes("Android Default Assistant Mode: CURRENTLY DISABLED (OFF) in Settings"));
+
+  const allOnHonesty = buildCapabilityHonestyDirective({
+    wakeWordEnabled: true,
+    backgroundLiveEnabled: true,
+    assistantModeEnabled: true,
+  });
+  assert.ok(allOnHonesty.includes("Wake Word: CURRENTLY ENABLED in Settings"));
+  assert.ok(allOnHonesty.includes("Background Live Listening: CURRENTLY ENABLED in Settings"));
+  assert.ok(allOnHonesty.includes("Android Default Assistant Mode: CURRENTLY ENABLED in Settings"));
+
+  // Verify system prompt integrates the dynamic honesty state when flags are toggled in Settings
+  setWakeWordEnabled(true);
+  setBackgroundLiveEnabled(true);
+  setAssistantModeEnabled(false);
+  const promptWithWakeAndBgOn = buildSierraSystemInstruction("classy", "sfw", undefined, "en-US", "sierra");
+  assert.ok(promptWithWakeAndBgOn.includes("Wake Word: CURRENTLY ENABLED in Settings"));
+  assert.ok(promptWithWakeAndBgOn.includes("Background Live Listening: CURRENTLY ENABLED in Settings"));
+  assert.ok(promptWithWakeAndBgOn.includes("Android Default Assistant Mode: CURRENTLY DISABLED (OFF) in Settings"));
+
+  // Reset back to defaults (all OFF)
+  setWakeWordEnabled(false);
+  setBackgroundLiveEnabled(false);
+  setAssistantModeEnabled(false);
+});
+
 
 
 

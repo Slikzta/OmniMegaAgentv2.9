@@ -43,8 +43,17 @@ import {
   type CompanionIdentity,
   type PersonaId,
   OPEN_VOICE_POOL,
-  summarizeAndSaveConversation
+  summarizeAndSaveConversation,
+  isBackgroundLiveEnabled,
+  isWakeWordEnabled,
+  shouldSavePeriodicSummary
 } from '../lib/persona';
+import {
+  SierraBackgroundVoice,
+  setBackgroundLiveSessionStatus,
+  startWakeWordListener,
+  stopWakeWordListener
+} from '../lib/backgroundVoiceService';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
@@ -151,9 +160,16 @@ interface TranscriptItem {
 import { formatDebugLogs, type DebugLogEvent } from '../lib/debugLogs';
 export { formatDebugLogs, type DebugLogEvent };
 
-export default function LiveVoice() {
+export interface LiveVoiceProps {
+  autoStartTrigger?: number;
+}
+
+export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const [user] = useSafeAuthState();
   const [isActive, setIsActive] = useState(false);
+  const [isBackgroundLiveMode, setIsBackgroundLiveMode] = useState<boolean>(() => isBackgroundLiveEnabled());
+  const nativePcmListenerRef = useRef<any>(null);
+  const notifStopListenerRef = useRef<any>(null);
   const [isConnecting, setIsConnecting] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
@@ -584,12 +600,38 @@ export default function LiveVoice() {
   // Clean up Web Audio, video streaming, media streams, and save memory summary on unmount or backgrounding
   useEffect(() => {
     const handleVisibilityChange = () => {
+      const bgEnabled = isBackgroundLiveEnabled();
+      setIsBackgroundLiveMode(bgEnabled);
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         flushAndSaveLiveMemorySummary('app_background');
+        if (isActiveRef.current) {
+          if (bgEnabled) {
+            addDebugLog(
+              'BackgroundLive',
+              '[BackgroundLive] App backgrounded with background mode ON — keeping Live session alive via foreground service & native PCM audio bridge'
+            );
+            if (Capacitor.isNativePlatform()) {
+              SierraBackgroundVoice.startNativeAudioStream().catch(() => {});
+            }
+          } else {
+            addDebugLog(
+              'BackgroundLive',
+              '[BackgroundLive] App backgrounded with background mode OFF — ending Live session'
+            );
+            stopSession('user');
+          }
+        }
+      } else if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        if (isActiveRef.current && bgEnabled) {
+          addDebugLog('BackgroundLive', '[BackgroundLive] App returned to foreground while Live session remained active');
+        }
       }
     };
     const handlePageHide = () => {
       flushAndSaveLiveMemorySummary('pagehide');
+      if (isActiveRef.current && !isBackgroundLiveEnabled()) {
+        stopSession('user');
+      }
     };
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -610,6 +652,29 @@ export default function LiveVoice() {
       stopSession();
     };
   }, []);
+
+  // Auto-start Live session when triggered by Wake Word or Android Assistant gesture
+  const lastHandledAutoStartRef = useRef<number>(0);
+  useEffect(() => {
+    if (autoStartTrigger && autoStartTrigger > 0 && autoStartTrigger !== lastHandledAutoStartRef.current) {
+      lastHandledAutoStartRef.current = autoStartTrigger;
+      const latestIdentity = getActiveIdentity();
+      const latestPersona = getActivePersonaId();
+      const latestLiveCfg = getLiveVoiceConfig(latestPersona, latestIdentity);
+      setCompanionIdentity(latestIdentity);
+      setSelectedPersona(latestPersona);
+      setSelectedVoice(latestLiveCfg.voiceId);
+      setLiveAccent(latestLiveCfg.accent);
+      setLiveTone(latestLiveCfg.tone);
+      addDebugLog(
+        'Session:AutoStart',
+        `[Session:AutoStart] Triggered Live session with identity=${latestIdentity}, persona=${latestPersona}, voice=${latestLiveCfg.voiceId}`
+      );
+      if (!isActiveRef.current) {
+        startSession();
+      }
+    }
+  }, [autoStartTrigger]);
 
   const sendVisualContextNotification = (isSharing: boolean, type: 'camera' | 'screen') => {
     const ws = liveWsRef.current;
@@ -2038,6 +2103,12 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
                 assistantTranscriptBufferRef.current = '';
                 const bufferLengthAfter = assistantTranscriptBufferRef.current.length;
 
+                // Periodic summary saving when Background Live mode is enabled (every few turns)
+                if (shouldSavePeriodicSummary(turnIndex, isBackgroundLiveEnabled())) {
+                  flushAndSaveLiveMemorySummary(`periodic_turn_${turnIndex}`);
+                  addDebugLog('Memory', `[Memory] Periodic background summary saved at turn #${turnIndex}`);
+                }
+
                 // Diagnostic log: buffer length before reset, turn index, and buffer length after reset (must be 0)
                 addDebugLog('Diag', `[Diag] turnComplete: turnIndex=${turnIndex}, bufferLengthBefore=${bufferLengthBefore}, bufferLengthAfter=${bufferLengthAfter}`);
                 console.log(`[LiveWS:TurnComplete] turnIndex=${turnIndex}, bufBefore=${bufferLengthBefore}, bufAfter=${bufferLengthAfter} (must be 0)`);
@@ -2350,6 +2421,81 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
         addDebugLog('Session', `Connecting to Gemini Live (${effectiveModel}) with direct mic streaming...`);
         await ensureLiveWebSocket(effectiveModel);
         await startAudioCapture();
+
+        const bgEnabled = isBackgroundLiveEnabled();
+        setIsBackgroundLiveMode(bgEnabled);
+        setBackgroundLiveSessionStatus(
+          {
+            isLiveSessionActive: true,
+            isBackgroundModeEnabled: bgEnabled,
+            isNativeAudioBridgeActive: bgEnabled && Capacitor.isNativePlatform(),
+            identity: companionIdentity,
+            personaId: selectedPersona,
+            voiceId: selectedVoice,
+          },
+          () => stopSession('user')
+        );
+
+        if (bgEnabled && Capacitor.isNativePlatform()) {
+          try {
+            await SierraBackgroundVoice.checkAndRequestPermissions();
+            await SierraBackgroundVoice.startBackgroundService({
+              mode: 'live',
+              startNativeAudio: true,
+            });
+            if (nativePcmListenerRef.current) {
+              try {
+                await nativePcmListenerRef.current.remove();
+              } catch {}
+            }
+            nativePcmListenerRef.current = await SierraBackgroundVoice.addListener('onNativePcmChunk', (chunk) => {
+              // When the app is in the background (document.hidden) or WebView AudioWorklet is throttled,
+              // forward native 16kHz PCM chunks from SierraVoiceForegroundService directly to Gemini Live WebSocket
+              if (!isActiveRef.current) return;
+              if (typeof document !== 'undefined' && document.hidden && chunk?.data) {
+                const ws = liveWsRef.current;
+                if (ws && ws.readyState === WebSocket.OPEN && liveWsReadyRef.current) {
+                  try {
+                    ws.send(
+                      JSON.stringify({
+                        realtimeInput: {
+                          audio: {
+                            mimeType: 'audio/pcm;rate=16000',
+                            data: chunk.data,
+                          },
+                        },
+                      })
+                    );
+                    chunksSentCountRef.current++;
+                    if (typeof chunk.rms === 'number' && chunk.rms >= 0.015) {
+                      lastLocalVoiceChunkTimeRef.current = Date.now();
+                      userSpeechEndTimeRef.current = Date.now();
+                    }
+                  } catch {}
+                }
+              }
+            });
+
+            if (notifStopListenerRef.current) {
+              try {
+                await notifStopListenerRef.current.remove();
+              } catch {}
+            }
+            notifStopListenerRef.current = await SierraBackgroundVoice.addListener('onNotificationStop', () => {
+              addDebugLog('BackgroundLive:NotificationStop', '[BackgroundLive] User tapped Stop in ongoing notification');
+              stopSession('user');
+              toast.info('Sierra Live stopped from notification');
+            });
+
+            addDebugLog(
+              'BackgroundLive:Start',
+              '[BackgroundLive] Started Android foreground service (microphone) + WakeLock + native 16kHz/24kHz PCM audio bridge'
+            );
+          } catch (bgErr: any) {
+            addDebugLog('BackgroundLive:Warn', `[BackgroundLive] Foreground service warning: ${bgErr?.message || String(bgErr)}`);
+          }
+        }
+
         setIsActive(true);
         isActiveRef.current = true;
         setIsConnecting(false);
@@ -2395,6 +2541,16 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
 
       setIsActive(true);
       isActiveRef.current = true;
+      setBackgroundLiveSessionStatus(
+        {
+          isLiveSessionActive: true,
+          isBackgroundModeEnabled: isBackgroundLiveEnabled(),
+          identity: companionIdentity,
+          personaId: selectedPersona,
+          voiceId: selectedVoice,
+        },
+        () => stopSession('user')
+      );
       setIsConnecting(false);
       setConnectionError(null);
       isPausedRef.current = false;
@@ -2436,6 +2592,10 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
     }
     setIsActive(false);
     isActiveRef.current = false;
+    setBackgroundLiveSessionStatus({
+      isLiveSessionActive: false,
+      isNativeAudioBridgeActive: false,
+    });
     isRespondingRef.current = false;
     setIsConnecting(false);
     setIsSpeaking(false);
@@ -2481,11 +2641,33 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
       liveWsConnectPromiseRef.current = null;
     }
 
+    if (nativePcmListenerRef.current) {
+      try {
+        nativePcmListenerRef.current.remove();
+      } catch {}
+      nativePcmListenerRef.current = null;
+    }
+    if (notifStopListenerRef.current) {
+      try {
+        notifStopListenerRef.current.remove();
+      } catch {}
+      notifStopListenerRef.current = null;
+    }
+    if (Capacitor.isNativePlatform()) {
+      SierraBackgroundVoice.stopNativeAudioStream().catch(() => {});
+      SierraBackgroundVoice.stopBackgroundService({ mode: 'live' }).catch(() => {});
+    }
+
     stopVideoStreaming();
     stopAudioCapture();
     stopSpeechToText();
     teardownNativeListeners();
     stopPlayback();
+
+    // If Wake Word is enabled in Settings, resume the on-device wake word listener once the Live session ends
+    if (isWakeWordEnabled()) {
+      startWakeWordListener().catch(() => {});
+    }
   };
 
   const handleMicTap = async () => {
@@ -3614,6 +3796,20 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
     setIsSpeaking(true);
     isSpeakingRef.current = true;
 
+    // When app is backgrounded on Android and Background Live mode is active, play 24kHz PCM via native AudioTrack
+    // so playback continues without WebView AudioContext suspension
+    if (
+      Capacitor.isNativePlatform() &&
+      isBackgroundLiveEnabled() &&
+      typeof document !== 'undefined' &&
+      document.hidden
+    ) {
+      try {
+        await SierraBackgroundVoice.playNativePcm24k({ data: base64Data });
+        return;
+      } catch {}
+    }
+
     try {
       const binaryString = atob(base64Data);
       const bytes = new Uint8Array(binaryString.length);
@@ -3673,6 +3869,9 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
   };
 
   const stopPlayback = () => {
+    if (Capacitor.isNativePlatform() && isBackgroundLiveEnabled()) {
+      SierraBackgroundVoice.flushNativePlayback().catch(() => {});
+    }
     if (typeof window !== 'undefined' && window.speechSynthesis) {
       try {
         window.speechSynthesis.cancel();
@@ -3766,104 +3965,135 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
         </div>
       )}
 
-      {/* TOP HEADER CONTROLS BAR (Wraps cleanly onto multiple lines on narrow phones so all 8 controls + Log are always reachable) */}
+      {/* TOP HEADER CONTROLS BAR (Wraps cleanly onto multiple lines on narrow 360px phones so all 8 controls + Log are always reachable) */}
       <div className="w-full max-w-lg mx-auto relative z-20 shrink-0 px-2 space-y-1.5 text-center">
-        {/* Top Badges & Actions (flex-wrap ensures nothing is pushed off-screen at 360px) */}
-        <div className="w-full flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex flex-wrap items-center gap-1">
-            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 border border-zinc-800 shadow-sm shrink-0">
-              <Sparkles className="w-3 h-3 text-purple-400" />
-              <span className="text-[9.5px] font-bold text-zinc-300 uppercase tracking-wider">{currentIdentityObj.name} Live</span>
+        {/* In-App Background Mic Live Indicator Banner */}
+        {isActive && isBackgroundLiveMode && (
+          <div
+            data-testid="background-mic-live-indicator"
+            className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-emerald-950/80 border border-emerald-500/50 text-emerald-200 text-[10.5px] shadow-md"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
+              <span className="font-semibold truncate">
+                Background Mic Live • Active while switching apps
+              </span>
             </div>
-            <span className={cn(
-              "text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border shrink-0",
-              contentMode === 'mature' 
-                ? "bg-rose-500/15 border-rose-500/40 text-rose-300" 
-                : "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
-            )}>
-              {contentMode === 'mature' ? '18+ Mature' : 'SFW'}
-            </span>
-
-            {/* Persona Picker Trigger (Persona Modal only) */}
             <button
               type="button"
-              onClick={() => setIsPersonaModalOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-purple-500/30 text-[10px] font-semibold text-purple-300 shadow-sm active:scale-95 transition-all shrink-0"
-              title="Choose Companion Identity & Persona"
+              onClick={() => stopSession('user')}
+              className="px-2 py-0.5 rounded-md bg-red-600/80 hover:bg-red-500 text-white font-bold text-[9.5px] uppercase tracking-wider shrink-0"
             >
-              <span>{currentIdentityObj.avatar}</span>
-              <span className="font-bold text-indigo-300">{currentIdentityObj.name}</span>
-              <span className="text-zinc-400">({currentPersonaObj.name})</span>
-            </button>
-
-            {/* Live Voice Picker Trigger (Live Voice Modal only) */}
-            <button
-              type="button"
-              onClick={() => setIsVoiceModalOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all shrink-0"
-              title="Configure Live Voice, Accent & Tone"
-            >
-              <Volume2 className="w-3 h-3 text-indigo-400" />
-              <span>{selectedVoice}</span>
-            </button>
-
-            {/* Language Selector Trigger */}
-            <button
-              type="button"
-              onClick={() => setIsLanguageModalOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all shrink-0"
-              title="Lock Spoken Language"
-            >
-              <span>{currentLangObj.flag}</span>
-              <span className="font-mono text-[9px]">{currentLangObj.code}</span>
-            </button>
-
-            {/* Camera Toggle */}
-            <button
-              type="button"
-              onClick={toggleCamera}
-              className={cn(
-                "p-1.5 rounded-full border text-[10px] transition-all shadow-sm active:scale-95 shrink-0",
-                isCameraActive 
-                  ? "bg-purple-600 border-purple-400 text-white animate-pulse" 
-                  : "bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-              )}
-              title={isCameraActive ? "Turn off Camera" : "Turn on Camera (~1 fps)"}
-            >
-              {isCameraActive ? <Camera className="w-3.5 h-3.5" /> : <CameraOff className="w-3.5 h-3.5" />}
-            </button>
-
-            {/* Screen Share Toggle */}
-            <button
-              type="button"
-              onClick={toggleScreenShare}
-              className={cn(
-                "p-1.5 rounded-full border text-[10px] transition-all shadow-sm active:scale-95 shrink-0",
-                isScreenShareActive 
-                  ? "bg-indigo-600 border-indigo-400 text-white animate-pulse" 
-                  : "bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-              )}
-              title={isScreenShareActive ? "Stop Screen Share" : "Share Screen (~1 fps)"}
-            >
-              {isScreenShareActive ? <Monitor className="w-3.5 h-3.5" /> : <MonitorOff className="w-3.5 h-3.5" />}
-            </button>
-
-            {/* Debug Log Trigger (Always visible and reachable) */}
-            <button
-              type="button"
-              onClick={() => setIsDebugLogOpen(true)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-amber-500/30 text-[10px] font-semibold text-amber-300 transition-all shadow-sm active:scale-95 shrink-0 ml-auto"
-              title="Open Diagnostic Pipeline Logs"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-              <span>Log</span>
-              {debugLogs.length > 0 && (
-                <span className="px-1 rounded-full bg-amber-500/20 text-[8.5px] font-mono text-amber-300">
-                  {debugLogs.length}
-                </span>
-              )}
+              Stop
             </button>
           </div>
+        )}
+
+        {/* Top Badges & Actions (w-full flex-wrap ensures all 8 controls are visible and reachable at 360px width) */}
+        <div
+          data-testid="live-top-controls-row"
+          className="w-full flex flex-wrap items-center gap-1.5"
+        >
+          <div className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-zinc-900/90 border border-zinc-800 shadow-sm shrink-0">
+            <Sparkles className="w-3 h-3 text-purple-400" />
+            <span className="text-[9.5px] font-bold text-zinc-300 uppercase tracking-wider">{currentIdentityObj.name} Live</span>
+          </div>
+          <span className={cn(
+            "text-[9px] font-bold uppercase tracking-wider px-2 py-1 rounded-full border shrink-0",
+            contentMode === 'mature' 
+              ? "bg-rose-500/15 border-rose-500/40 text-rose-300" 
+              : "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+          )}>
+            {contentMode === 'mature' ? '18+ Mature' : 'SFW'}
+          </span>
+
+          {/* Persona Picker Trigger (Persona Modal only) */}
+          <button
+            type="button"
+            data-testid="live-control-persona"
+            onClick={() => setIsPersonaModalOpen(true)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-purple-500/30 text-[10px] font-semibold text-purple-300 shadow-sm active:scale-95 transition-all shrink-0"
+            title="Choose Companion Identity & Persona"
+          >
+            <span>{currentIdentityObj.avatar}</span>
+            <span className="font-bold text-indigo-300">{currentIdentityObj.name}</span>
+            <span className="text-zinc-400">({currentPersonaObj.name})</span>
+          </button>
+
+          {/* Live Voice Picker Trigger (Live Voice Modal only) */}
+          <button
+            type="button"
+            data-testid="live-control-voice"
+            onClick={() => setIsVoiceModalOpen(true)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all shrink-0"
+            title="Configure Live Voice, Accent & Tone"
+          >
+            <Volume2 className="w-3 h-3 text-indigo-400" />
+            <span>{selectedVoice}</span>
+          </button>
+
+          {/* Language Selector Trigger */}
+          <button
+            type="button"
+            data-testid="live-control-language"
+            onClick={() => setIsLanguageModalOpen(true)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all shrink-0"
+            title="Lock Spoken Language"
+          >
+            <span>{currentLangObj.flag}</span>
+            <span className="font-mono text-[9px]">{currentLangObj.code}</span>
+          </button>
+
+          {/* Camera Toggle */}
+          <button
+            type="button"
+            data-testid="live-control-camera"
+            onClick={toggleCamera}
+            className={cn(
+              "inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10px] font-semibold transition-all shadow-sm active:scale-95 shrink-0",
+              isCameraActive 
+                ? "bg-purple-600 border-purple-400 text-white animate-pulse" 
+                : "bg-zinc-900/90 border-zinc-800 text-zinc-300 hover:text-white"
+            )}
+            title={isCameraActive ? "Turn off Camera" : "Turn on Camera (~1 fps)"}
+          >
+            {isCameraActive ? <Camera className="w-3.5 h-3.5" /> : <CameraOff className="w-3.5 h-3.5" />}
+            <span>Cam</span>
+          </button>
+
+          {/* Screen Share Toggle */}
+          <button
+            type="button"
+            data-testid="live-control-screenshare"
+            onClick={toggleScreenShare}
+            className={cn(
+              "inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10px] font-semibold transition-all shadow-sm active:scale-95 shrink-0",
+              isScreenShareActive 
+                ? "bg-indigo-600 border-indigo-400 text-white animate-pulse" 
+                : "bg-zinc-900/90 border-zinc-800 text-zinc-300 hover:text-white"
+            )}
+            title={isScreenShareActive ? "Stop Screen Share" : "Share Screen (~1 fps)"}
+          >
+            {isScreenShareActive ? <Monitor className="w-3.5 h-3.5" /> : <MonitorOff className="w-3.5 h-3.5" />}
+            <span>Screen</span>
+          </button>
+
+          {/* Debug Log Trigger (Always visible and reachable) */}
+          <button
+            type="button"
+            data-testid="live-control-debuglog"
+            onClick={() => setIsDebugLogOpen(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-amber-500/30 text-[10px] font-semibold text-amber-300 transition-all shadow-sm active:scale-95 shrink-0 ml-auto"
+            title="Open Diagnostic Pipeline Logs"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+            <span>Log</span>
+            {debugLogs.length > 0 && (
+              <span className="px-1 rounded-full bg-amber-500/20 text-[8.5px] font-mono text-amber-300">
+                {debugLogs.length}
+              </span>
+            )}
+          </button>
         </div>
 
         {/* Collapsible Model & Endpoint Config */}

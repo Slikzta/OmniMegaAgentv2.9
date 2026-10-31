@@ -13,7 +13,11 @@ let content = fs.readFileSync(manifestPath, 'utf8');
 const permissionsToAdd = [
   '    <uses-permission android:name="android.permission.INTERNET" />',
   '    <uses-permission android:name="android.permission.RECORD_AUDIO" />',
-  '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />'
+  '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
+  '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+  '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />',
+  '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+  '    <uses-permission android:name="android.permission.WAKE_LOCK" />'
 ];
 
 for (const perm of permissionsToAdd) {

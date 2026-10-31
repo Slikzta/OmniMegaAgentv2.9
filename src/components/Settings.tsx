@@ -63,8 +63,30 @@ import {
   setOpenRouterApiKey,
   OPENROUTER_TTS_MODEL,
   getConversationSummaries,
-  MAX_CONVERSATION_SUMMARIES
+  MAX_CONVERSATION_SUMMARIES,
+  isBackgroundLiveEnabled,
+  setBackgroundLiveEnabled,
+  isWakeWordEnabled,
+  setWakeWordEnabled,
+  getWakeWordEngineType,
+  setWakeWordEngineType,
+  getWakeWordSensitivity,
+  setWakeWordSensitivity,
+  isAssistantModeEnabled,
+  setAssistantModeEnabled,
+  WakeWordEngineType,
+  CompanionIdentity
 } from '../lib/persona';
+import {
+  SierraBackgroundVoice,
+  getPicovoiceAccessKey,
+  setPicovoiceAccessKey,
+  getStoredPpnKeyword,
+  saveStoredPpnKeyword,
+  startWakeWordListener,
+  stopWakeWordListener,
+  triggerTestWakeWord,
+} from '../lib/backgroundVoiceService';
 import { exportLocalBackupData, importLocalBackupData } from '../lib/chatStore';
 import { speakTextChatReply, stopSpeaking } from '../lib/ttsService';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
@@ -187,9 +209,127 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   const [activeModalMode, setActiveModalMode] = useState<'persona' | 'live-voice' | 'chat-voice' | null>(null);
   const [voiceSettingsTick, setVoiceSettingsTick] = useState<number>(0);
 
+  // Background Live Voice, Wake Word & Default Assistant states (all OFF by default)
+  const [bgLiveEnabled, setBgLiveEnabledState] = useState<boolean>(() => isBackgroundLiveEnabled());
+  const [ignoringBatteryOpt, setIgnoringBatteryOpt] = useState<boolean>(false);
+  const [wakeWordEnabled, setWakeWordEnabledState] = useState<boolean>(() => isWakeWordEnabled());
+  const [wakeWordEngine, setWakeWordEngineState] = useState<WakeWordEngineType>(() => getWakeWordEngineType());
+  const [wakeWordSensitivity, setWakeWordSensitivityState] = useState<number>(() => getWakeWordSensitivity());
+  const [porcupineKey, setPorcupineKeyState] = useState<string>(() => getPicovoiceAccessKey());
+  const [showPorcupineKey, setShowPorcupineKey] = useState<boolean>(false);
+  const [sierraPpnFile, setSierraPpnFileState] = useState<{ fileName: string; base64Data: string } | null>(() => getStoredPpnKeyword('sierra'));
+  const [tylerPpnFile, setTylerPpnFileState] = useState<{ fileName: string; base64Data: string } | null>(() => getStoredPpnKeyword('tyler'));
+  const [assistantModeEnabled, setAssistantModeEnabledState] = useState<boolean>(() => isAssistantModeEnabled());
+  const [defaultAssistantStatus, setDefaultAssistantStatus] = useState<{
+    isDefault: boolean;
+    canRead: boolean;
+    currentAssistant: string;
+  } | null>(null);
+
+  const sierraPpnInputRef = React.useRef<HTMLInputElement | null>(null);
+  const tylerPpnInputRef = React.useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     migrateVoiceConfigs();
+    SierraBackgroundVoice.checkBatteryOptimization()
+      .then((res) => setIgnoringBatteryOpt(Boolean(res?.isIgnoringBatteryOptimizations)))
+      .catch(() => {});
+    SierraBackgroundVoice.checkDefaultAssistantStatus()
+      .then((res) => {
+        if (res) {
+          setDefaultAssistantStatus(res);
+          if (res.isDefault && !isAssistantModeEnabled()) {
+            setAssistantModeEnabled(true);
+            setAssistantModeEnabledState(true);
+          }
+        }
+      })
+      .catch(() => {});
   }, []);
+
+  const handleToggleBackgroundLive = async () => {
+    const next = !bgLiveEnabled;
+    if (next) {
+      try {
+        await SierraBackgroundVoice.checkAndRequestPermissions();
+      } catch (_) {}
+    }
+    setBackgroundLiveEnabled(next);
+    setBgLiveEnabledState(next);
+    toast.success(
+      next
+        ? 'Background Live voice enabled — sessions will stay active when switching apps or locking screen.'
+        : 'Background Live voice disabled — sessions will end when leaving the app.'
+    );
+  };
+
+  const handleRequestBatteryExemption = async () => {
+    try {
+      await SierraBackgroundVoice.requestBatteryOptimizationExemption();
+      const check = await SierraBackgroundVoice.checkBatteryOptimization();
+      setIgnoringBatteryOpt(Boolean(check?.isIgnoringBatteryOptimizations));
+      toast.info('Opened Android battery optimization prompt for OmniAgent.');
+    } catch (err: any) {
+      toast.error(`Could not open battery exemption settings: ${err?.message || 'Unknown error'}`);
+    }
+  };
+
+  const handleImportPpnFile = (identity: CompanionIdentity, e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.ppn')) {
+      toast.error('Please select a valid Picovoice Porcupine (.ppn) keyword file.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const result = String(reader.result || '');
+        const base64 = result.includes(',') ? result.split(',')[1] : result;
+        saveStoredPpnKeyword(identity, file.name, base64);
+        if (identity === 'sierra') {
+          setSierraPpnFileState({ fileName: file.name, base64Data: base64 });
+        } else {
+          setTylerPpnFileState({ fileName: file.name, base64Data: base64 });
+        }
+        toast.success(`Imported ${file.name} for ${identity === 'tyler' ? 'Tyler' : 'Sierra'}!`);
+        if (wakeWordEnabled) {
+          await startWakeWordListener(getActiveIdentity());
+        }
+      } catch (err: any) {
+        toast.error(`Failed to import .ppn file: ${err?.message || 'Invalid file'}`);
+      } finally {
+        if (sierraPpnInputRef.current) sierraPpnInputRef.current.value = '';
+        if (tylerPpnInputRef.current) tylerPpnInputRef.current.value = '';
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleToggleWakeWord = async () => {
+    const next = !wakeWordEnabled;
+    const activeId = getActiveIdentity();
+    if (next) {
+      try {
+        await SierraBackgroundVoice.checkAndRequestPermissions();
+      } catch (_) {}
+      setWakeWordEnabled(true);
+      setWakeWordEnabledState(true);
+      const res = await startWakeWordListener(activeId);
+      if (!res.started) {
+        setWakeWordEnabled(false);
+        setWakeWordEnabledState(false);
+        toast.error(res.error || 'Wake word could not start — check setup instructions below.');
+        return;
+      }
+      toast.success(`Wake word listener active for ${activeId === 'tyler' ? 'Tyler' : 'Sierra'}`);
+    } else {
+      setWakeWordEnabled(false);
+      setWakeWordEnabledState(false);
+      await stopWakeWordListener();
+      toast.info('Wake word listener stopped and microphone released.');
+    }
+  };
 
   // Test status
   const [isTesting, setIsTesting] = useState(false);
@@ -1317,6 +1457,454 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                 </div>
               </div>
             </Card>
+
+            {/* 4. Background Live Voice Section (Part 1 - Opt-in, Default OFF) */}
+            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
+                    <Smartphone className="w-5 h-5 text-emerald-400" />
+                    Keep Live voice running in the background
+                  </CardTitle>
+                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                    Keep talking with Sierra or Tyler while you switch tabs, open other Android apps, or turn off your screen. Uses an Android foreground service with an ongoing &quot;Sierra Live is active&quot; notification and Stop button.
+                  </CardDescription>
+                </div>
+                <Button
+                  data-testid="toggle-background-live-btn"
+                  onClick={handleToggleBackgroundLive}
+                  variant={bgLiveEnabled ? 'default' : 'outline'}
+                  className={cn(
+                    'text-xs font-semibold px-4 py-2 rounded-xl h-9',
+                    bgLiveEnabled
+                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                      : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                  )}
+                >
+                  {bgLiveEnabled ? 'Background Live: ON' : 'Background Live: OFF (Default)'}
+                </Button>
+              </div>
+
+              <div className="p-4 rounded-xl bg-zinc-950/60 border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1 max-w-xl">
+                  <div className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+                    <span>Android Battery Optimization Exemption</span>
+                    <span
+                      className={cn(
+                        'text-[10px] px-2 py-0.5 rounded-full border font-medium',
+                        ignoringBatteryOpt
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                      )}
+                    >
+                      {ignoringBatteryOpt ? 'Unrestricted (Active)' : 'Optimized (May Throttle)'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                    Android aggressively suspends background network sockets and microphone streams after a few minutes to save battery. Allowing OmniAgent to run unrestricted prevents Android from cutting off your Live conversation while the screen is off.
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleRequestBatteryExemption}
+                  className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-9 px-3.5 rounded-xl shrink-0"
+                >
+                  {ignoringBatteryOpt ? 'Re-check Battery Settings' : 'Allow Unrestricted Battery'}
+                </Button>
+              </div>
+            </Card>
+
+            {/* 5. Wake Word Section (Part 2 - Opt-in, Default OFF) */}
+            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
+                    <Zap className="w-5 h-5 text-amber-400" />
+                    Wake word
+                  </CardTitle>
+                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                    Lightweight on-device wake word listener inside the foreground service (&quot;Listening for wake word&quot;). Audio is processed locally and never leaves your phone until the wake word is detected. Only one identity listener runs at a time (currently <strong className="text-indigo-300">{getActiveIdentity() === 'tyler' ? 'Tyler' : 'Sierra'}</strong>).
+                  </CardDescription>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    data-testid="test-wake-word-btn"
+                    size="sm"
+                    variant="outline"
+                    onClick={async () => {
+                      await triggerTestWakeWord(getActiveIdentity());
+                    }}
+                    className="border-amber-500/40 bg-amber-950/30 hover:bg-amber-900/40 text-amber-200 text-xs h-9 px-3.5 rounded-xl"
+                  >
+                    Test wake word
+                  </Button>
+                  <Button
+                    data-testid="toggle-wake-word-btn"
+                    onClick={handleToggleWakeWord}
+                    variant={wakeWordEnabled ? 'default' : 'outline'}
+                    className={cn(
+                      'text-xs font-semibold px-4 py-2 rounded-xl h-9',
+                      wakeWordEnabled
+                        ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                        : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                    )}
+                  >
+                    {wakeWordEnabled ? 'Wake Word: ON' : 'Wake Word: OFF (Default)'}
+                  </Button>
+                </div>
+              </div>
+
+              {/* Engine Selection */}
+              <div className="space-y-2 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
+                <label className="text-xs font-bold text-zinc-300 uppercase tracking-wider block">
+                  Wake Word Engine
+                </label>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-2">
+                  <div
+                    onClick={async () => {
+                      setWakeWordEngineType('porcupine');
+                      setWakeWordEngineState('porcupine');
+                      if (wakeWordEnabled) {
+                        const res = await startWakeWordListener(getActiveIdentity());
+                        if (!res.started) {
+                          setWakeWordEnabled(false);
+                          setWakeWordEnabledState(false);
+                          toast.error(res.error || 'Porcupine requires AccessKey and .ppn file.');
+                        }
+                      }
+                    }}
+                    className={cn(
+                      'p-3.5 rounded-xl border cursor-pointer transition-all',
+                      wakeWordEngine === 'porcupine'
+                        ? 'bg-indigo-950/30 border-indigo-500/50 text-white'
+                        : 'bg-zinc-900/50 border-zinc-800 text-zinc-400 hover:border-zinc-700'
+                    )}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-white">Picovoice Porcupine (.ppn)</span>
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">
+                        Default • Low Battery
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-1">
+                      Dedicated on-device neural wake-word engine using your Picovoice AccessKey and custom &quot;Sierra&quot; or &quot;Tyler&quot; .ppn keyword models.
+                    </p>
+                  </div>
+
+                  <div
+                    onClick={async () => {
+                      setWakeWordEngineType('speech_recognizer');
+                      setWakeWordEngineState('speech_recognizer');
+                      if (wakeWordEnabled) {
+                        await startWakeWordListener(getActiveIdentity());
+                      }
+                    }}
+                    className={cn(
+                      'p-3.5 rounded-xl border cursor-pointer transition-all',
+                      wakeWordEngine === 'speech_recognizer'
+                        ? 'bg-amber-950/30 border-amber-500/50 text-white'
+                        : 'bg-zinc-900/50 border-zinc-800 text-zinc-400 hover:border-zinc-700'
+                    )}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-white">Android SpeechRecognizer Fallback</span>
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 font-semibold">
+                        experimental, uses more battery
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-1">
+                      Matches &quot;Sierra&quot; / &quot;Hey Sierra&quot; or &quot;Tyler&quot; / &quot;Hey Tyler&quot; without a .ppn file. Experimental, uses more battery.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Picovoice Porcupine Configuration (AccessKey + .ppn per Identity) */}
+              {wakeWordEngine === 'porcupine' && (
+                <div className="space-y-4 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+                        <Key className="w-3.5 h-3.5 text-indigo-400" />
+                        Picovoice AccessKey (Stored Locally, Never Logged)
+                      </label>
+                      {porcupineKey.trim() ? (
+                        <span className="text-[10px] text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full">
+                          AccessKey Saved
+                        </span>
+                      ) : (
+                        <span className="text-[10px] text-amber-400 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded-full">
+                          Required for Porcupine
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex gap-2">
+                      <div className="relative flex-1">
+                        <Input
+                          type={showPorcupineKey ? 'text' : 'password'}
+                          value={porcupineKey}
+                          onChange={(e) => setPorcupineKeyState(e.target.value)}
+                          placeholder="Paste your Picovoice Console AccessKey..."
+                          className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 pr-10 font-mono text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPorcupineKey(!showPorcupineKey)}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300"
+                        >
+                          {showPorcupineKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          setPicovoiceAccessKey(porcupineKey);
+                          toast.success('Picovoice AccessKey saved locally on device.');
+                        }}
+                        className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs h-10 px-4 rounded-xl"
+                      >
+                        Save AccessKey
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Per-identity .ppn keyword file imports */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-zinc-800/80">
+                    {/* Sierra .ppn */}
+                    <div className="p-3 rounded-xl bg-zinc-900/70 border border-zinc-800 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                          <span>✨ Sierra Keyword (.ppn)</span>
+                          {getActiveIdentity() === 'sierra' && (
+                            <span className="text-[9px] px-1.5 py-0.2 bg-indigo-500/20 text-indigo-300 rounded">Active Identity</span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                          {sierraPpnFile ? `Loaded: ${sierraPpnFile.fileName}` : 'No .ppn file imported'}
+                        </div>
+                      </div>
+                      <input
+                        ref={sierraPpnInputRef}
+                        type="file"
+                        accept=".ppn"
+                        onChange={(e) => handleImportPpnFile('sierra', e)}
+                        className="hidden"
+                      />
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => sierraPpnInputRef.current?.click()}
+                        className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-8 px-3 rounded-lg shrink-0"
+                      >
+                        <Upload className="w-3 h-3 mr-1.5 text-indigo-400" />
+                        Import .ppn
+                      </Button>
+                    </div>
+
+                    {/* Tyler .ppn */}
+                    <div className="p-3 rounded-xl bg-zinc-900/70 border border-zinc-800 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                          <span>⚡ Tyler Keyword (.ppn)</span>
+                          {getActiveIdentity() === 'tyler' && (
+                            <span className="text-[9px] px-1.5 py-0.2 bg-indigo-500/20 text-indigo-300 rounded">Active Identity</span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                          {tylerPpnFile ? `Loaded: ${tylerPpnFile.fileName}` : 'No .ppn file imported'}
+                        </div>
+                      </div>
+                      <input
+                        ref={tylerPpnInputRef}
+                        type="file"
+                        accept=".ppn"
+                        onChange={(e) => handleImportPpnFile('tyler', e)}
+                        className="hidden"
+                      />
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => tylerPpnInputRef.current?.click()}
+                        className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-8 px-3 rounded-lg shrink-0"
+                      >
+                        <Upload className="w-3 h-3 mr-1.5 text-indigo-400" />
+                        Import .ppn
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Setup instructions when key or .ppn is missing */}
+                  {(!porcupineKey.trim() || !(getActiveIdentity() === 'tyler' ? tylerPpnFile : sierraPpnFile)) && (
+                    <div
+                      data-testid="porcupine-setup-instructions"
+                      className="p-3 rounded-xl bg-amber-950/25 border border-amber-500/30 text-[11px] text-amber-200 space-y-1 leading-relaxed"
+                    >
+                      <div className="font-bold flex items-center gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        Setup required before enabling Porcupine Wake Word:
+                      </div>
+                      <ol className="list-decimal list-inside space-y-0.5 text-amber-200/90">
+                        <li>Create a free account at <strong>console.picovoice.ai</strong> and copy your <strong>AccessKey</strong> above.</li>
+                        <li>Train a custom wake word (&quot;Sierra&quot; or &quot;Tyler&quot;) for Web (WASM) or Android and download the <strong>.ppn</strong> file.</li>
+                        <li>Tap <strong>Import .ppn</strong> for your active identity above, then toggle Wake Word ON.</li>
+                      </ol>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Sensitivity Slider */}
+              <div className="space-y-2 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
+                <div className="flex justify-between text-xs">
+                  <span className="font-medium text-zinc-300">Wake Word Sensitivity</span>
+                  <span className="font-mono text-amber-400">{Math.round(wakeWordSensitivity * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="0.1"
+                  max="1.0"
+                  step="0.05"
+                  value={wakeWordSensitivity}
+                  onChange={async (e) => {
+                    const val = parseFloat(e.target.value);
+                    setWakeWordSensitivityState(val);
+                    setWakeWordSensitivity(val);
+                    if (wakeWordEnabled) {
+                      await startWakeWordListener(getActiveIdentity());
+                    }
+                  }}
+                  className="w-full accent-amber-500 cursor-pointer"
+                />
+                <div className="flex justify-between text-[10px] text-zinc-500">
+                  <span>Fewer false alarms (10%)</span>
+                  <span>Balanced (50%)</span>
+                  <span>More responsive (100%)</span>
+                </div>
+              </div>
+            </Card>
+
+            {/* 6. Default Android Assistant Section (Part 3 - Opt-in, Default OFF) */}
+            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
+                    <Cpu className="w-5 h-5 text-purple-400" />
+                    Default Android Assistant
+                  </CardTitle>
+                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                    Launch Sierra or Tyler hands-free with your phone&apos;s system assistant gesture (long-press power button or corner swipe). Opens the Live tab and immediately starts a Live voice session with your saved identity, persona, and voice.
+                  </CardDescription>
+                </div>
+                <div className="flex items-center gap-2">
+                  {defaultAssistantStatus?.canRead && (
+                    <span
+                      data-testid="default-assistant-status-badge"
+                      className={cn(
+                        'text-[10px] px-2.5 py-1 rounded-full border font-semibold',
+                        defaultAssistantStatus.isDefault
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                      )}
+                    >
+                      {defaultAssistantStatus.isDefault
+                        ? 'Current Default Assistant'
+                        : 'Not Default Assistant'}
+                    </span>
+                  )}
+                  <Button
+                    data-testid="toggle-assistant-mode-btn"
+                    variant={assistantModeEnabled ? 'default' : 'outline'}
+                    onClick={() => {
+                      const next = !assistantModeEnabled;
+                      setAssistantModeEnabled(next);
+                      setAssistantModeEnabledState(next);
+                      toast.success(
+                        next
+                          ? 'Android Assistant mode enabled in Sierra.'
+                          : 'Android Assistant mode disabled.'
+                      );
+                    }}
+                    className={cn(
+                      'text-xs font-semibold px-3.5 py-2 rounded-xl h-9',
+                      assistantModeEnabled
+                        ? 'bg-purple-600 hover:bg-purple-500 text-white'
+                        : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                    )}
+                  >
+                    {assistantModeEnabled ? 'Assistant Mode: ON' : 'Assistant Mode: OFF'}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-zinc-950/60 border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1 max-w-xl">
+                  <div className="text-xs font-semibold text-zinc-200">
+                    Choose OmniAgent / Sierra in Android System Settings
+                  </div>
+                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                    Tap the button to open Android&apos;s <strong>Default digital assistant app</strong> screen, then select <strong>OmniAgent</strong>. Once selected, holding the power button or swiping from the bottom corner will launch Sierra Live immediately.
+                  </p>
+                </div>
+                <Button
+                  data-testid="set-default-assistant-btn"
+                  size="sm"
+                  onClick={async () => {
+                    try {
+                      setAssistantModeEnabled(true);
+                      setAssistantModeEnabledState(true);
+                      await SierraBackgroundVoice.openDefaultAssistantSettings();
+                      setTimeout(() => {
+                        SierraBackgroundVoice.checkDefaultAssistantStatus()
+                          .then((res) => {
+                            if (res) setDefaultAssistantStatus(res);
+                          })
+                          .catch(() => {});
+                      }, 1500);
+                    } catch (err: any) {
+                      toast.error(`Could not open Android Assistant settings: ${err?.message || 'Unknown error'}`);
+                    }
+                  }}
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold h-9 px-4 rounded-xl shrink-0"
+                >
+                  Set Sierra as default assistant
+                </Button>
+              </div>
+            </Card>
+
+            {/* 7. Plain-Language Privacy & Listening Explanation (Part 4) */}
+            <Card
+              data-testid="voice-privacy-explanation-card"
+              className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0 text-emerald-400 mt-0.5">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div className="space-y-2 text-xs text-zinc-300 leading-relaxed">
+                  <h4 className="text-sm font-bold text-white">
+                    How Listening &amp; Privacy Work (Plain Summary)
+                  </h4>
+                  <ul className="list-disc list-inside space-y-1.5 text-[11px] text-zinc-400">
+                    <li>
+                      <strong className="text-zinc-200">Everything is OFF by default:</strong> Background Live voice, Wake word, and Android Assistant mode are strictly opt-in.
+                    </li>
+                    <li>
+                      <strong className="text-zinc-200">Wake word mode (&quot;Listening for wake word&quot;):</strong> Only listens locally on your device for the wake word (&quot;Sierra&quot; or &quot;Tyler&quot;). <strong>No audio leaves your phone</strong> during wake-word listening until the wake word is detected and a Live session starts.
+                    </li>
+                    <li>
+                      <strong className="text-zinc-200">Active Live session (&quot;Sierra Live is active&quot;):</strong> Audio is streamed to the Gemini Live API only while a Live session is running. When Background Live is enabled, an ongoing notification with a one-tap <strong>Stop</strong> button is always shown whenever the microphone is live.
+                    </li>
+                    <li>
+                      <strong className="text-zinc-200">Default Android Assistant:</strong> Never listens in the background on its own — it only starts a Live session when you invoke the Android system assistant gesture.
+                    </li>
+                    <li>
+                      <strong className="text-zinc-200">How to turn each off:</strong> Toggle off <em>Keep Live voice running in the background</em> or <em>Wake word</em> above, tap <strong>Stop</strong> in the Android notification at any time, or change your Default digital assistant in Android Settings.
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            </Card>
           </div>
         )}
       </div>
@@ -1330,8 +1918,12 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
           setTtsRateState(getTtsRate());
           setChatSpeechEnabledState(isChatSpeechEnabled());
           setVoiceSettingsTick((t) => t + 1);
+          if (isWakeWordEnabled()) {
+            startWakeWordListener(getActiveIdentity()).catch(() => {});
+          }
         }}
       />
     </div>
   );
 }
+

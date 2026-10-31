@@ -1498,6 +1498,164 @@ export function summarizeAndSaveConversation(
   return updatedList[updatedList.length - 1] || null;
 }
 
+export const STORAGE_KEY_BACKGROUND_LIVE = 'sierra_background_live_enabled';
+export const STORAGE_KEY_WAKE_WORD_ENABLED = 'sierra_wake_word_enabled';
+export const STORAGE_KEY_WAKE_WORD_ENGINE = 'sierra_wake_word_engine';
+export const STORAGE_KEY_WAKE_WORD_SENSITIVITY = 'sierra_wake_word_sensitivity';
+export const STORAGE_KEY_ASSISTANT_MODE_ENABLED = 'sierra_assistant_mode_enabled';
+
+export type WakeWordEngineType = 'porcupine' | 'speech_recognizer';
+
+export interface SierraVoiceCapabilitiesState {
+  backgroundLiveEnabled: boolean;
+  wakeWordEnabled: boolean;
+  wakeWordEngine: WakeWordEngineType;
+  assistantModeEnabled: boolean;
+}
+
+/**
+ * Background Live Voice toggle (OFF by default, opt-in in Settings)
+ */
+export function isBackgroundLiveEnabled(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  return localStorage.getItem(STORAGE_KEY_BACKGROUND_LIVE) === 'true';
+}
+
+export function setBackgroundLiveEnabled(enabled: boolean): void {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(STORAGE_KEY_BACKGROUND_LIVE, enabled ? 'true' : 'false');
+  }
+  addDebugLog('BackgroundLive:Config', `[BackgroundLive] Keep Live voice running in background: ${enabled ? 'ON' : 'OFF'}`);
+}
+
+/**
+ * Wake Word toggle (OFF by default, opt-in in Settings)
+ */
+export function isWakeWordEnabled(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  return localStorage.getItem(STORAGE_KEY_WAKE_WORD_ENABLED) === 'true';
+}
+
+export function setWakeWordEnabled(enabled: boolean): void {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(STORAGE_KEY_WAKE_WORD_ENABLED, enabled ? 'true' : 'false');
+  }
+  addDebugLog('WakeWord:Config', `[WakeWord] Wake word listener: ${enabled ? 'ON' : 'OFF'}`);
+}
+
+/**
+ * Wake Word Engine selection ('porcupine' default, 'speech_recognizer' experimental fallback)
+ */
+export function getWakeWordEngineType(): WakeWordEngineType {
+  if (typeof localStorage === 'undefined') return 'porcupine';
+  const saved = localStorage.getItem(STORAGE_KEY_WAKE_WORD_ENGINE);
+  return saved === 'speech_recognizer' ? 'speech_recognizer' : 'porcupine';
+}
+
+export function setWakeWordEngineType(engine: WakeWordEngineType): void {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(STORAGE_KEY_WAKE_WORD_ENGINE, engine);
+  }
+  addDebugLog('WakeWord:Config', `[WakeWord] Engine set to: ${engine}`);
+}
+
+/**
+ * Wake Word Sensitivity (0.1 to 1.0, default 0.5)
+ */
+export function getWakeWordSensitivity(): number {
+  if (typeof localStorage === 'undefined') return 0.5;
+  const val = parseFloat(localStorage.getItem(STORAGE_KEY_WAKE_WORD_SENSITIVITY) || '0.5');
+  return isNaN(val) ? 0.5 : Math.max(0.1, Math.min(1.0, val));
+}
+
+export function setWakeWordSensitivity(sensitivity: number): void {
+  const clamped = Math.max(0.1, Math.min(1.0, isNaN(sensitivity) ? 0.5 : sensitivity));
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(STORAGE_KEY_WAKE_WORD_SENSITIVITY, clamped.toFixed(2));
+  }
+  addDebugLog('WakeWord:Config', `[WakeWord] Sensitivity set to: ${clamped.toFixed(2)}`);
+}
+
+/**
+ * Default Android Assistant mode flag (OFF by default, opt-in in Settings)
+ */
+export function isAssistantModeEnabled(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  return localStorage.getItem(STORAGE_KEY_ASSISTANT_MODE_ENABLED) === 'true';
+}
+
+export function setAssistantModeEnabled(enabled: boolean): void {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(STORAGE_KEY_ASSISTANT_MODE_ENABLED, enabled ? 'true' : 'false');
+  }
+  addDebugLog('AssistantMode:Config', `[AssistantMode] Default Android assistant mode: ${enabled ? 'ON' : 'OFF'}`);
+}
+
+export function getVoiceCapabilitiesState(): SierraVoiceCapabilitiesState {
+  return {
+    backgroundLiveEnabled: isBackgroundLiveEnabled(),
+    wakeWordEnabled: isWakeWordEnabled(),
+    wakeWordEngine: getWakeWordEngineType(),
+    assistantModeEnabled: isAssistantModeEnabled(),
+  };
+}
+
+/**
+ * Periodic summary saving interval when Background Live mode is active (every 2 completed turns).
+ */
+export const PERIODIC_SUMMARY_TURN_INTERVAL = 2;
+
+export function shouldSavePeriodicSummary(
+  completedTurnCount: number,
+  backgroundModeEnabled: boolean = isBackgroundLiveEnabled()
+): boolean {
+  if (!backgroundModeEnabled) return false;
+  if (completedTurnCount <= 0) return false;
+  return completedTurnCount % PERIODIC_SUMMARY_TURN_INTERVAL === 0;
+}
+
+/**
+ * Builds the capability & memory honesty directive based on the actual enabled/disabled state
+ * of Wake Word, Background Live Voice, and Default Android Assistant mode in Settings.
+ */
+export function buildCapabilityHonestyDirective(
+  capabilitiesOverride?: Partial<SierraVoiceCapabilitiesState>
+): string {
+  const current = getVoiceCapabilitiesState();
+  const bgEnabled =
+    capabilitiesOverride?.backgroundLiveEnabled !== undefined
+      ? capabilitiesOverride.backgroundLiveEnabled
+      : current.backgroundLiveEnabled;
+  const wakeEnabled =
+    capabilitiesOverride?.wakeWordEnabled !== undefined
+      ? capabilitiesOverride.wakeWordEnabled
+      : current.wakeWordEnabled;
+  const assistantEnabled =
+    capabilitiesOverride?.assistantModeEnabled !== undefined
+      ? capabilitiesOverride.assistantModeEnabled
+      : current.assistantModeEnabled;
+
+  const wakeLine = wakeEnabled
+    ? '- Wake Word: CURRENTLY ENABLED in Settings. You MAY truthfully confirm that you are listening on-device for your wake word to start a Live session.'
+    : '- Wake Word: CURRENTLY DISABLED (OFF) in Settings. You must NOT claim to have an active wake word; if asked, state plainly that you cannot respond to a wake word right now because wake word detection is turned off in Settings.';
+
+  const bgLine = bgEnabled
+    ? '- Background Live Listening: CURRENTLY ENABLED in Settings. You MAY truthfully confirm that an active Live voice session can keep running in the background while the user switches apps.'
+    : '- Background Live Listening: CURRENTLY DISABLED (OFF) in Settings. You must NOT claim to listen in the background when the app is backgrounded or closed; if asked, state plainly that background listening is turned off in Settings.';
+
+  const assistantLine = assistantEnabled
+    ? '- Android Default Assistant Mode: CURRENTLY ENABLED in Settings. You MAY truthfully confirm that you can be launched as the device assistant via the Android assistant gesture.'
+    : '- Android Default Assistant Mode: CURRENTLY DISABLED (OFF) in Settings. You must NOT claim to act as the default Android system assistant; if asked, state plainly that assistant mode is turned off in Settings.';
+
+  return `Memory & Capability Honesty Directives:
+- You only know what is in the injected summaries and current chat.
+- You must NOT claim to remember everything or invent past conversations that are not in the injected summaries or current chat.
+- You must NOT claim abilities you lack (for example, a wake word, background listening, or assistant mode when they are disabled in Settings, or access to external device data not shared here).
+${wakeLine}
+${bgLine}
+${assistantLine}`;
+}
+
 /**
  * Clears all stored conversation summaries.
  */
@@ -1518,7 +1676,8 @@ export function buildSierraSystemInstruction(
   languageCode?: string,
   identityParam?: CompanionIdentity,
   accentOverride?: string,
-  toneOverride?: string
+  toneOverride?: string,
+  capabilitiesOverride?: Partial<SierraVoiceCapabilitiesState>
 ): string {
   const activeIdentity = identityParam || getActiveIdentity();
   const safePersona: PersonaId = personaId in UNIFIED_PERSONAS ? (personaId as PersonaId) : getActivePersonaId();
@@ -1542,12 +1701,13 @@ export function buildSierraSystemInstruction(
 
   const modeConfig = CONTENT_MODES[contentMode] || CONTENT_MODES.sfw;
   const voiceStyleDirective = buildVoiceStyleDirective(effectiveAccent, effectiveTone, languageCode || 'en-US');
+  const honestyDirective = buildCapabilityHonestyDirective(capabilitiesOverride);
 
   const sections: string[] = [
     instruction,
     `\n---\n${modeConfig.directives}`,
     `\n---\n${voiceStyleDirective}`,
-    `\n---\nMemory & Capability Honesty Directives:\n- You only know what is in the injected summaries and current chat.\n- You must NOT claim to remember everything or invent past conversations that are not in the injected summaries or current chat.\n- You must NOT claim abilities you lack (for example, a wake word, background always-on listening when the session is closed, or access to external device data not shared here).`,
+    `\n---\n${honestyDirective}`,
   ];
 
   // Re-read summaries fresh from localStorage at each session start
