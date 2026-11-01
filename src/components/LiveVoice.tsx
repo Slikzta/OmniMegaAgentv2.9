@@ -48,7 +48,12 @@ import {
   isWakeWordEnabled,
   shouldSavePeriodicSummary,
   deriveLanguageCodeFromAccent,
-  isMostlyLatinScript
+  isMostlyLatinScript,
+  type AudioOutputMode,
+  getAudioOutputMode,
+  setAudioOutputMode,
+  detectConnectedHeadphones,
+  STORAGE_KEY_AUDIO_OUTPUT_MODE
 } from '../lib/persona';
 import {
   SierraBackgroundVoice,
@@ -60,6 +65,108 @@ import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
+
+// Tunable constants for Client-Side Adaptive Barge-In
+export const SPEAKER_BARGE_IN_MULTIPLE = 2.5;
+export const SPEAKER_BARGE_IN_FLOOR_RMS = 0.2; // Tuned to 0.20 to exceed phone speaker echo peaks (0.157 - 0.180)
+export const SPEAKER_BARGE_IN_SUSTAINED_MS = 600;
+export const SPEAKER_BARGE_IN_TURN_GRACE_MS = 400;
+
+export const HEADPHONES_BARGE_IN_RMS = 0.01;
+export const HEADPHONES_BARGE_IN_SUSTAINED_MS = 150;
+
+/**
+ * Pure evaluation function for client-side barge-in decision.
+ */
+export function evaluateBargeInDecision(options: {
+  micRms: number;
+  playbackRms: number;
+  isPlaying: boolean;
+  sustainedMs: number;
+  timeSinceTurnStartMs: number;
+  mode: AudioOutputMode;
+  floorRms?: number;
+  multiple?: number;
+  sustainedThresholdMs?: number;
+  graceMs?: number;
+}): {
+  shouldTrigger: boolean;
+  decision: 'trigger' | 'ignored';
+  reason: 'within_grace' | 'below_threshold' | 'accumulating' | 'triggered' | 'not_playing';
+  requiredRms: number;
+  isWithinGrace: boolean;
+} {
+  const {
+    micRms,
+    playbackRms,
+    isPlaying,
+    sustainedMs,
+    timeSinceTurnStartMs,
+    mode,
+    floorRms = SPEAKER_BARGE_IN_FLOOR_RMS,
+    multiple = SPEAKER_BARGE_IN_MULTIPLE,
+    graceMs = SPEAKER_BARGE_IN_TURN_GRACE_MS,
+  } = options;
+
+  if (!isPlaying) {
+    return {
+      shouldTrigger: false,
+      decision: 'ignored',
+      reason: 'not_playing',
+      requiredRms: 0,
+      isWithinGrace: false,
+    };
+  }
+
+  const isSpeaker = mode === 'speaker';
+  const isWithinGrace = isSpeaker && timeSinceTurnStartMs >= 0 && timeSinceTurnStartMs < graceMs;
+
+  if (isWithinGrace) {
+    return {
+      shouldTrigger: false,
+      decision: 'ignored',
+      reason: 'within_grace',
+      requiredRms: Math.max(floorRms, multiple * playbackRms),
+      isWithinGrace: true,
+    };
+  }
+
+  const requiredRms = isSpeaker
+    ? Math.max(floorRms, multiple * playbackRms)
+    : (options.floorRms !== undefined ? options.floorRms : HEADPHONES_BARGE_IN_RMS);
+
+  const targetSustained = isSpeaker
+    ? (options.sustainedThresholdMs !== undefined ? options.sustainedThresholdMs : SPEAKER_BARGE_IN_SUSTAINED_MS)
+    : (options.sustainedThresholdMs !== undefined ? options.sustainedThresholdMs : HEADPHONES_BARGE_IN_SUSTAINED_MS);
+
+  if (micRms < requiredRms) {
+    return {
+      shouldTrigger: false,
+      decision: 'ignored',
+      reason: 'below_threshold',
+      requiredRms,
+      isWithinGrace: false,
+    };
+  }
+
+  if (sustainedMs < targetSustained) {
+    return {
+      shouldTrigger: false,
+      decision: 'ignored',
+      reason: 'accumulating',
+      requiredRms,
+      isWithinGrace: false,
+    };
+  }
+
+  return {
+    shouldTrigger: true,
+    decision: 'trigger',
+    reason: 'triggered',
+    requiredRms,
+    isWithinGrace: false,
+  };
+}
 
 /**
  * Merges incoming user transcript chunks across short pauses and deduplicates

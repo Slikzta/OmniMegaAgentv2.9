@@ -242,16 +242,24 @@ export interface LocalBackupPayload {
   summaries: ConversationSummary[];
   sessions: ChatSessionMeta[];
   messagesBySession: Record<string, ChatMessage[]>;
+  liveVoiceConfigs?: Record<string, any>;
+  chatVoiceConfigs?: Record<string, any>;
+  audioOutputMode?: string;
   preferences?: {
     companionIdentity?: string | null;
     selectedPersona?: string | null;
     contentMode?: string | null;
     customDirectives?: string | null;
+    liveVoiceModel?: string | null;
+    liveLanguage?: string | null;
+    voiceProvider?: string | null;
+    bargeInSensitivity?: string | null;
+    [key: string]: any;
   };
 }
 
 /**
- * Exports all local on-device conversation summaries, chat history, and non-secret preferences as a JSON string.
+ * Exports all local on-device conversation summaries, chat history, voice configs, and non-secret preferences as a JSON string.
  */
 export function exportLocalBackupData(): string {
   const summaries = getConversationSummaries();
@@ -261,17 +269,57 @@ export function exportLocalBackupData(): string {
     messagesBySession[s.id] = getStoredMessages(s.id);
   }
 
+  const liveVoiceConfigs: Record<string, any> = {};
+  const chatVoiceConfigs: Record<string, any> = {};
+  let audioOutputMode = 'speaker';
+
+  if (typeof localStorage !== 'undefined') {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      // Strictly omit any API keys, credentials, or secrets
+      if (
+        key.toLowerCase().includes('key') ||
+        key.toLowerCase().includes('secret') ||
+        key.toLowerCase().includes('token')
+      ) {
+        continue;
+      }
+      if (key.startsWith('sierra_live_voice_config_')) {
+        try {
+          liveVoiceConfigs[key] = JSON.parse(localStorage.getItem(key) || '{}');
+        } catch {
+          liveVoiceConfigs[key] = localStorage.getItem(key);
+        }
+      } else if (key.startsWith('sierra_chat_voice_config_')) {
+        try {
+          chatVoiceConfigs[key] = JSON.parse(localStorage.getItem(key) || '{}');
+        } catch {
+          chatVoiceConfigs[key] = localStorage.getItem(key);
+        }
+      }
+    }
+    audioOutputMode = localStorage.getItem('sierra_audio_output_mode') || 'speaker';
+  }
+
   const payload: LocalBackupPayload = {
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     summaries,
     sessions,
     messagesBySession,
+    liveVoiceConfigs,
+    chatVoiceConfigs,
+    audioOutputMode,
     preferences: typeof localStorage !== 'undefined' ? {
-      companionIdentity: localStorage.getItem('sierra_companion_identity'),
+      companionIdentity: localStorage.getItem('sierra_companion_identity') || localStorage.getItem('sierra_identity'),
       selectedPersona: localStorage.getItem('sierra_selected_persona'),
       contentMode: localStorage.getItem('sierra_content_mode'),
       customDirectives: localStorage.getItem('sierra_custom_directives'),
+      liveVoiceModel: localStorage.getItem('sierra_live_voice_model'),
+      liveLanguage: localStorage.getItem('sierra_live_language'),
+      voiceProvider: localStorage.getItem('sierra_voice_provider'),
+      bargeInSensitivity: localStorage.getItem('sierra_bargein_sensitivity'),
     } : undefined,
   };
 
@@ -279,9 +327,9 @@ export function exportLocalBackupData(): string {
 }
 
 /**
- * Imports and restores local on-device conversation summaries, chat history, and preferences from a JSON backup string.
+ * Imports and restores local on-device conversation summaries, chat history, voice configs, and preferences from a JSON backup string.
  */
-export function importLocalBackupData(jsonText: string): { summariesCount: number; sessionsCount: number } {
+export function importLocalBackupData(jsonText: string): { summariesCount: number; sessionsCount: number; configsCount: number } {
   const parsed = JSON.parse(jsonText);
   if (!parsed || typeof parsed !== 'object') {
     throw new Error('Invalid backup JSON format');
@@ -289,6 +337,7 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
 
   let summariesCount = 0;
   let sessionsCount = 0;
+  let configsCount = 0;
 
   if (typeof localStorage !== 'undefined') {
     if (Array.isArray(parsed.summaries)) {
@@ -330,23 +379,68 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
       }
     }
 
+    // Restore Live & Chat voice configs (Version 2)
+    if (parsed.liveVoiceConfigs && typeof parsed.liveVoiceConfigs === 'object') {
+      for (const [k, v] of Object.entries(parsed.liveVoiceConfigs)) {
+        if (k.startsWith('sierra_live_voice_config_') && !k.toLowerCase().includes('key') && !k.toLowerCase().includes('token')) {
+          localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v));
+          configsCount++;
+        }
+      }
+    }
+
+    if (parsed.chatVoiceConfigs && typeof parsed.chatVoiceConfigs === 'object') {
+      for (const [k, v] of Object.entries(parsed.chatVoiceConfigs)) {
+        if (k.startsWith('sierra_chat_voice_config_') && !k.toLowerCase().includes('key') && !k.toLowerCase().includes('token')) {
+          localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v));
+          configsCount++;
+        }
+      }
+    }
+
+    if (typeof parsed.audioOutputMode === 'string' && (parsed.audioOutputMode === 'speaker' || parsed.audioOutputMode === 'headphones')) {
+      localStorage.setItem('sierra_audio_output_mode', parsed.audioOutputMode);
+      configsCount++;
+    }
+
     if (parsed.preferences && typeof parsed.preferences === 'object') {
       const prefs = parsed.preferences;
       if (typeof prefs.companionIdentity === 'string') {
         localStorage.setItem('sierra_companion_identity', prefs.companionIdentity);
+        localStorage.setItem('sierra_identity', prefs.companionIdentity);
+        configsCount++;
       }
       if (typeof prefs.selectedPersona === 'string') {
         localStorage.setItem('sierra_selected_persona', prefs.selectedPersona);
+        configsCount++;
       }
       if (typeof prefs.contentMode === 'string') {
         localStorage.setItem('sierra_content_mode', prefs.contentMode);
+        configsCount++;
       }
       if (typeof prefs.customDirectives === 'string') {
         localStorage.setItem('sierra_custom_directives', prefs.customDirectives);
+        configsCount++;
+      }
+      if (typeof prefs.liveVoiceModel === 'string') {
+        localStorage.setItem('sierra_live_voice_model', prefs.liveVoiceModel);
+        configsCount++;
+      }
+      if (typeof prefs.liveLanguage === 'string') {
+        localStorage.setItem('sierra_live_language', prefs.liveLanguage);
+        configsCount++;
+      }
+      if (typeof prefs.voiceProvider === 'string') {
+        localStorage.setItem('sierra_voice_provider', prefs.voiceProvider);
+        configsCount++;
+      }
+      if (typeof prefs.bargeInSensitivity === 'string') {
+        localStorage.setItem('sierra_bargein_sensitivity', prefs.bargeInSensitivity);
+        configsCount++;
       }
     }
   }
 
   notifyListeners();
-  return { summariesCount, sessionsCount };
+  return { summariesCount, sessionsCount, configsCount };
 }

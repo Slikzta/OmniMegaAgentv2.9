@@ -2313,6 +2313,218 @@ test("Accent/Language Resolution, Voice Style Directive Placement, Non-Latin Tra
   clearConversationSummaries();
 });
 
+test("Adaptive Barge-In Gate: Echo Rejection, Grace Period, and Headphone Mode", async () => {
+  const {
+    evaluateBargeInDecision,
+    SPEAKER_BARGE_IN_FLOOR_RMS,
+    SPEAKER_BARGE_IN_MULTIPLE,
+    SPEAKER_BARGE_IN_SUSTAINED_MS,
+    SPEAKER_BARGE_IN_TURN_GRACE_MS,
+  } = await import("../src/components/LiveVoice");
+
+  // Constant verification: SPEAKER_BARGE_IN_FLOOR_RMS must be 0.20
+  assert.strictEqual(SPEAKER_BARGE_IN_FLOOR_RMS, 0.2, "SPEAKER_BARGE_IN_FLOOR_RMS must be set to 0.20");
+  assert.strictEqual(SPEAKER_BARGE_IN_MULTIPLE, 2.5);
+  assert.strictEqual(SPEAKER_BARGE_IN_SUSTAINED_MS, 600);
+  assert.strictEqual(SPEAKER_BARGE_IN_TURN_GRACE_MS, 400);
+
+  // 1. Not playing: no barge-in
+  const notPlaying = evaluateBargeInDecision({
+    micRms: 0.50,
+    playbackRms: 0,
+    isPlaying: false,
+    sustainedMs: 1000,
+    timeSinceTurnStartMs: 2000,
+    mode: "speaker",
+  });
+  assert.strictEqual(notPlaying.shouldTrigger, false);
+  assert.strictEqual(notPlaying.reason, "not_playing");
+
+  // 2. Speaker mode: echo below floor (0.157 - 0.18 RMS observed echo) ignored
+  const echoPeak = evaluateBargeInDecision({
+    micRms: 0.175,
+    playbackRms: 0.05,
+    isPlaying: true,
+    sustainedMs: 700,
+    timeSinceTurnStartMs: 1000,
+    mode: "speaker",
+  });
+  assert.strictEqual(echoPeak.shouldTrigger, false);
+  assert.strictEqual(echoPeak.decision, "ignored");
+  assert.strictEqual(echoPeak.reason, "below_threshold");
+  assert.strictEqual(echoPeak.requiredRms, 0.2);
+
+  // 3. Speaker mode: echo when model is loud (playback RMS 0.10 -> required 0.25)
+  const loudModelEcho = evaluateBargeInDecision({
+    micRms: 0.22,
+    playbackRms: 0.10,
+    isPlaying: true,
+    sustainedMs: 800,
+    timeSinceTurnStartMs: 1200,
+    mode: "speaker",
+  });
+  assert.strictEqual(loudModelEcho.shouldTrigger, false);
+  assert.strictEqual(loudModelEcho.reason, "below_threshold");
+  assert.strictEqual(loudModelEcho.requiredRms, 0.25);
+
+  // 4. Speaker mode: within 400ms turn grace period ignored
+  const withinGrace = evaluateBargeInDecision({
+    micRms: 0.45,
+    playbackRms: 0.05,
+    isPlaying: true,
+    sustainedMs: 700,
+    timeSinceTurnStartMs: 250,
+    mode: "speaker",
+  });
+  assert.strictEqual(withinGrace.shouldTrigger, false);
+  assert.strictEqual(withinGrace.decision, "ignored");
+  assert.strictEqual(withinGrace.reason, "within_grace");
+  assert.strictEqual(withinGrace.isWithinGrace, true);
+
+  // 5. Speaker mode: loud voice accumulating (<600ms)
+  const accumulating = evaluateBargeInDecision({
+    micRms: 0.40,
+    playbackRms: 0.05,
+    isPlaying: true,
+    sustainedMs: 350,
+    timeSinceTurnStartMs: 800,
+    mode: "speaker",
+  });
+  assert.strictEqual(accumulating.shouldTrigger, false);
+  assert.strictEqual(accumulating.reason, "accumulating");
+
+  // 6. Speaker mode: genuine sustained user speech (>=600ms, >required RMS, outside grace) -> triggers!
+  const genuineSpeakerBargeIn = evaluateBargeInDecision({
+    micRms: 0.40,
+    playbackRms: 0.05,
+    isPlaying: true,
+    sustainedMs: 650,
+    timeSinceTurnStartMs: 800,
+    mode: "speaker",
+  });
+  assert.strictEqual(genuineSpeakerBargeIn.shouldTrigger, true);
+  assert.strictEqual(genuineSpeakerBargeIn.decision, "trigger");
+  assert.strictEqual(genuineSpeakerBargeIn.reason, "triggered");
+
+  // 7. Headphones mode: sensitive low floor (0.01) and fast window (150ms)
+  const headphonesBargeIn = evaluateBargeInDecision({
+    micRms: 0.02,
+    playbackRms: 0.15,
+    isPlaying: true,
+    sustainedMs: 160,
+    timeSinceTurnStartMs: 200,
+    mode: "headphones",
+  });
+  assert.strictEqual(headphonesBargeIn.shouldTrigger, true);
+  assert.strictEqual(headphonesBargeIn.decision, "trigger");
+  assert.strictEqual(headphonesBargeIn.reason, "triggered");
+});
+
+test("Settings Backup Export and Import: Voice and Persona Coverage (Version 2)", async () => {
+  const { exportLocalBackupData, importLocalBackupData } = await import("../src/lib/chatStore");
+  const { resolveAndBuildLiveSetupPayload } = await import("../src/lib/persona");
+
+  // Mock localStorage
+  const storageMap: Record<string, string> = {};
+  globalThis.localStorage = {
+    getItem: (key: string) => storageMap[key] || null,
+    setItem: (key: string, val: string) => {
+      storageMap[key] = String(val);
+    },
+    removeItem: (key: string) => {
+      delete storageMap[key];
+    },
+    clear: () => {
+      for (const k of Object.keys(storageMap)) {
+        delete storageMap[k];
+      }
+    },
+    key: (i: number) => Object.keys(storageMap)[i] || null,
+    get length() {
+      return Object.keys(storageMap).length;
+    },
+  } as any;
+
+  // Set up persona and voice configs in localStorage
+  storageMap["sierra_live_voice_config_sierra_classy"] = JSON.stringify({
+    voiceId: "Aoede",
+    accent: "Australian",
+    tone: "Playful",
+    userSelectedVoice: true,
+  });
+  storageMap["sierra_chat_voice_config_tyler_confident"] = JSON.stringify({
+    provider: "openrouter",
+    voiceId: "en-US-Standard-B",
+    speed: 1.1,
+    pitch: 1.0,
+    accent: "American",
+    tone: "Confident",
+    enabled: true,
+    userSelectedVoice: true,
+  });
+  storageMap["sierra_audio_output_mode"] = "speaker";
+  storageMap["sierra_openrouter_api_key"] = "sk-secret-token-do-not-export";
+  storageMap["sierra_picovoice_access_key"] = "pv-secret-token-do-not-export";
+
+  const exportedJson = exportLocalBackupData();
+  const parsed = JSON.parse(exportedJson);
+
+  assert.strictEqual(parsed.version, 2, "Exported backup must be version 2");
+  assert.strictEqual(parsed.audioOutputMode, "speaker");
+  assert.ok(parsed.liveVoiceConfigs["sierra_live_voice_config_sierra_classy"]);
+  assert.strictEqual(parsed.liveVoiceConfigs["sierra_live_voice_config_sierra_classy"].voiceId, "Aoede");
+  assert.ok(parsed.chatVoiceConfigs["sierra_chat_voice_config_tyler_confident"]);
+  assert.strictEqual(parsed.chatVoiceConfigs["sierra_chat_voice_config_tyler_confident"].provider, "openrouter");
+
+  // Secrets MUST NOT be exported
+  assert.strictEqual(parsed.sierra_openrouter_api_key, undefined, "Secrets must never be exported in backup");
+  assert.strictEqual(parsed.sierra_picovoice_access_key, undefined, "Secrets must never be exported in backup");
+  assert.ok(!exportedJson.includes("sk-secret-token"), "Secret token text must not appear in exported JSON");
+
+  // Clear storage and test import
+  for (const k of Object.keys(storageMap)) {
+    delete storageMap[k];
+  }
+
+  const importResult = importLocalBackupData(exportedJson);
+  assert.ok(importResult.configsCount > 0, "Configs count must be reported");
+  assert.strictEqual(storageMap["sierra_live_voice_config_sierra_classy"], JSON.stringify({
+    voiceId: "Aoede",
+    accent: "Australian",
+    tone: "Playful",
+    userSelectedVoice: true,
+  }));
+  assert.strictEqual(storageMap["sierra_audio_output_mode"], "speaker");
+
+  // Verify resolveAndBuildLiveSetupPayload in speaker mode
+  const payloadSpeaker = resolveAndBuildLiveSetupPayload({
+    audioOutputMode: "speaker",
+  });
+  assert.strictEqual(
+    payloadSpeaker.setupMessage.setup.realtimeInputConfig.automaticActivityDetection.disabled,
+    false,
+    "automaticActivityDetection.disabled must NOT be true"
+  );
+  assert.strictEqual(
+    payloadSpeaker.setupMessage.setup.realtimeInputConfig.activityHandling,
+    "NO_INTERRUPTION",
+    "activityHandling must be NO_INTERRUPTION in speaker mode"
+  );
+
+  // Verify resolveAndBuildLiveSetupPayload in headphones mode
+  const payloadHeadphones = resolveAndBuildLiveSetupPayload({
+    audioOutputMode: "headphones",
+  });
+  assert.strictEqual(
+    payloadHeadphones.setupMessage.setup.realtimeInputConfig.automaticActivityDetection.disabled,
+    false
+  );
+  assert.strictEqual(
+    payloadHeadphones.setupMessage.setup.realtimeInputConfig.activityHandling,
+    "START_OF_ACTIVITY_INTERRUPTS"
+  );
+});
+
 
 
 

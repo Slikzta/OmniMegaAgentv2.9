@@ -75,7 +75,10 @@ import {
   isAssistantModeEnabled,
   setAssistantModeEnabled,
   WakeWordEngineType,
-  CompanionIdentity
+  CompanionIdentity,
+  AudioOutputMode,
+  getAudioOutputMode,
+  setAudioOutputMode
 } from '../lib/persona';
 import {
   SierraBackgroundVoice,
@@ -167,8 +170,9 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
         if (typeof localStorage !== 'undefined') {
           setCustomDirectives(localStorage.getItem('sierra_custom_directives') || '');
         }
+        const configsMsg = result.configsCount ? `, ${result.configsCount} voice/persona configs` : '';
         toast.success(
-          `Backup restored (${result.summariesCount} memory summaries, ${result.sessionsCount} chat sessions)!`
+          `Backup restored (${result.summariesCount} memory summaries, ${result.sessionsCount} chat sessions${configsMsg})!`
         );
       } catch (err: any) {
         toast.error(`Failed to import backup JSON: ${err?.message || 'Invalid file'}`);
@@ -208,6 +212,12 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   const [chatSpeechEnabled, setChatSpeechEnabledState] = useState<boolean>(() => isChatSpeechEnabled());
   const [activeModalMode, setActiveModalMode] = useState<'persona' | 'live-voice' | 'chat-voice' | null>(null);
   const [voiceSettingsTick, setVoiceSettingsTick] = useState<number>(0);
+  const [audioOutputMode, setAudioOutputModeState] = useState<AudioOutputMode>(() => getAudioOutputMode());
+  const handleSaveAudioOutputMode = (mode: AudioOutputMode) => {
+    setAudioOutputMode(mode);
+    setAudioOutputModeState(mode);
+    toast.success(`Audio output set to ${mode === 'headphones' ? 'Headphones' : 'Speaker'}`);
+  };
 
   // Background Live Voice, Wake Word & Default Assistant states (all OFF by default)
   const [bgLiveEnabled, setBgLiveEnabledState] = useState<boolean>(() => isBackgroundLiveEnabled());
@@ -1238,6 +1248,45 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                 >
                   Live Voice Settings
                 </Button>
+              </div>
+
+              {/* Audio Output Mode Toggle (Speaker vs Headphones) */}
+              <div className="mt-4 pt-4 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+                    <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
+                    Audio Output Mode
+                  </div>
+                  <p className="text-[11px] text-zinc-400 mt-0.5">
+                    Speaker mode protects against self-voice echo interruptions. Switch to Headphones for ultra-fast barge-in.
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 p-1 bg-zinc-950 border border-zinc-800 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => handleSaveAudioOutputMode('speaker')}
+                    className={cn(
+                      "px-3 py-1 text-xs font-medium rounded-lg transition-all",
+                      audioOutputMode === 'speaker'
+                        ? "bg-purple-600 text-white shadow-sm"
+                        : "text-zinc-400 hover:text-white"
+                    )}
+                  >
+                    Speaker (Default)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSaveAudioOutputMode('headphones')}
+                    className={cn(
+                      "px-3 py-1 text-xs font-medium rounded-lg transition-all",
+                      audioOutputMode === 'headphones'
+                        ? "bg-purple-600 text-white shadow-sm"
+                        : "text-zinc-400 hover:text-white"
+                    )}
+                  >
+                    Headphones
+                  </button>
+                </div>
               </div>
             </Card>
 

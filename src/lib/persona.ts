@@ -986,6 +986,45 @@ export function isMostlyLatinScript(text: string): boolean {
   return latinCount / letters.length >= 0.75;
 }
 
+export type AudioOutputMode = 'speaker' | 'headphones';
+
+export const STORAGE_KEY_AUDIO_OUTPUT_MODE = 'sierra_audio_output_mode';
+
+export function getAudioOutputMode(): AudioOutputMode {
+  if (typeof localStorage === 'undefined') return 'speaker';
+  const val = localStorage.getItem(STORAGE_KEY_AUDIO_OUTPUT_MODE);
+  return val === 'headphones' ? 'headphones' : 'speaker';
+}
+
+export function setAudioOutputMode(mode: AudioOutputMode): void {
+  if (typeof localStorage === 'undefined') return;
+  localStorage.setItem(STORAGE_KEY_AUDIO_OUTPUT_MODE, mode);
+  addDebugLog('Diag', `[Diag] AudioOutputMode changed to: ${mode}`);
+}
+
+export async function detectConnectedHeadphones(): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+    return false;
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const hasHeadphones = devices.some((d) => {
+      const label = (d.label || '').toLowerCase();
+      return (
+        label.includes('headphone') ||
+        label.includes('headset') ||
+        label.includes('earphone') ||
+        label.includes('airpods') ||
+        label.includes('buds') ||
+        label.includes('bluetooth')
+      );
+    });
+    return hasHeadphones;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveAndBuildLiveSetupPayload(options?: {
   model?: string;
   identity?: CompanionIdentity;
@@ -994,6 +1033,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   languageCode?: string;
   customDirectives?: string;
   systemInstruction?: string;
+  audioOutputMode?: AudioOutputMode;
 }): {
   setupMessage: {
     setup: {
@@ -1023,6 +1063,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   selectedGender: 'female' | 'male';
   resolvedVoiceGender: 'female' | 'male';
   liveConfig: LiveVoiceConfig;
+  audioOutputMode: AudioOutputMode;
 } {
   const identity = options?.identity || getActiveIdentity();
   const rawPersona = options?.personaId || getActivePersonaId();
@@ -1042,6 +1083,8 @@ export function resolveAndBuildLiveSetupPayload(options?: {
       : (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
   const targetModel = options?.model || 'gemini-3.8-live';
   const formattedModel = targetModel.startsWith('models/') ? targetModel : `models/${targetModel}`;
+
+  const audioOutputMode = options?.audioOutputMode || getAudioOutputMode();
 
   const liveKey = `sierra_live_voice_config_${identity}_${safePersona}`;
   let savedConfigVoice = '(not saved yet)';
@@ -1068,7 +1111,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   const resolvedVoiceGender: 'female' | 'male' = voiceMeta?.gender || selectedGender;
 
   // Log saved config value and voiceName actually sent, side by side, at session start
-  const sideBySideLog = `[LiveVoice:SessionStart] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${sentVoiceName}" (key=${liveKey}, identity=${identity}, persona=${safePersona}, accent="${liveCfg.accent || 'Default'}", tone="${liveCfg.tone || 'Default'}", languageCode="${resolvedLanguageCode}")`;
+  const sideBySideLog = `[LiveVoice:SessionStart] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${sentVoiceName}" (key=${liveKey}, identity=${identity}, persona=${safePersona}, accent="${liveCfg.accent || 'Default'}", tone="${liveCfg.tone || 'Default'}", languageCode="${resolvedLanguageCode}", audioMode="${audioOutputMode}")`;
   addDebugLog('LiveVoice:SessionStart', sideBySideLog);
   addDebugLog('LiveWS:VoiceConfig', sideBySideLog);
   console.log(sideBySideLog);
@@ -1131,6 +1174,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
           prefixPaddingMs: 500,
           silenceDurationMs: 800,
         },
+        activityHandling: audioOutputMode === 'speaker' ? "NO_INTERRUPTION" : "START_OF_ACTIVITY_INTERRUPTS",
       },
       systemInstruction: {
         parts: [
@@ -1150,6 +1194,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
     selectedGender,
     resolvedVoiceGender,
     liveConfig: liveCfg,
+    audioOutputMode,
   };
 }
 
