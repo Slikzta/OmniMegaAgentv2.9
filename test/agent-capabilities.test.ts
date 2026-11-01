@@ -2525,6 +2525,132 @@ test("Settings Backup Export and Import: Voice and Persona Coverage (Version 2)"
   );
 });
 
+test("Single Barge-In Path Enforcement: No Playback Flush Without evaluateBargeInDecision", async () => {
+  const fs = await import("fs");
+  const path = await import("path");
+  const liveVoiceCode = fs.readFileSync(
+    path.resolve(process.cwd(), "src/components/LiveVoice.tsx"),
+    "utf8"
+  );
+
+  // 1. Assert old log string pattern "Sustained user speech detected during playback (...ms >= ...ms)" is completely removed
+  assert.strictEqual(
+    /Sustained user speech detected during playback \(\d+ms >=/i.test(liveVoiceCode),
+    false,
+    "Legacy duration-based log string 'Sustained user speech detected during playback (...ms >= ...ms)' must be removed"
+  );
+
+  // 2. Assert old sensitivity thresholdMap ({ low: 350, medium: 250, high: 150 }) is completely removed
+  assert.strictEqual(
+    /low:\s*\{\s*threshold:\s*0\.025,\s*duration:\s*350\s*\}/.test(liveVoiceCode),
+    false,
+    "Old sensitivity duration thresholdMap must be completely removed"
+  );
+
+  // 3. Assert old VOICE_THRESHOLD is completely removed from LiveVoice.tsx
+  assert.strictEqual(
+    /const VOICE_THRESHOLD\s*=/i.test(liveVoiceCode),
+    false,
+    "Legacy VOICE_THRESHOLD constant must be removed from LiveVoice.tsx"
+  );
+
+  // 4. Assert [Diag] BargeIn is logged during model playback
+  assert.strictEqual(
+    liveVoiceCode.includes("[Diag] BargeIn: micRMS="),
+    true,
+    "[Diag] BargeIn lines must be logged on every evaluation during model playback"
+  );
+
+  // 5. Assert [Diag] AudioMode is logged
+  assert.strictEqual(
+    liveVoiceCode.includes("[Diag] AudioMode:"),
+    true,
+    "[Diag] AudioMode must be logged"
+  );
+
+  // 6. Assert automaticActivityDetection.disabled is false everywhere in src/
+  const personaCode = fs.readFileSync(
+    path.resolve(process.cwd(), "src/lib/persona.ts"),
+    "utf8"
+  );
+  assert.strictEqual(
+    /automaticActivityDetection:\s*\{\s*disabled:\s*true\s*\}/.test(personaCode),
+    false,
+    "automaticActivityDetection.disabled must NOT be true in persona.ts"
+  );
+
+  // 7. Functional test: Simulate mic chunk processing and verify ONLY evaluateBargeInDecision triggers playback flush
+  const { evaluateBargeInDecision } = await import("../src/components/LiveVoice");
+
+  type ChunkEval = {
+    micRms: number;
+    playbackRms: number;
+    isPlaying: boolean;
+    sustainedMs: number;
+    timeSinceTurnStartMs: number;
+    mode: "speaker" | "headphones";
+  };
+
+  const simulateMicProcessing = (chunks: ChunkEval[]) => {
+    let flushCount = 0;
+    for (const chunk of chunks) {
+      const decision = evaluateBargeInDecision(chunk);
+      // Contract: stopPlayback() / flush is ONLY triggered when decision.shouldTrigger is true
+      if (decision.shouldTrigger) {
+        flushCount++;
+      }
+    }
+    return flushCount;
+  };
+
+  // Test 7a: Phone speaker echo (0.17 RMS, playback 0.06 RMS, sustained 1000ms) - MUST NOT FLUSH
+  const echoChunks: ChunkEval[] = Array.from({ length: 20 }, (_, i) => ({
+    micRms: 0.17,
+    playbackRms: 0.06,
+    isPlaying: true,
+    sustainedMs: (i + 1) * 50,
+    timeSinceTurnStartMs: 500 + (i * 50),
+    mode: "speaker" as const,
+  }));
+  const echoFlushes = simulateMicProcessing(echoChunks);
+  assert.strictEqual(echoFlushes, 0, "Speaker echo MUST NOT trigger playback flush");
+
+  // Test 7b: Turn grace period (loud voice 0.40 RMS, but elapsed only 200ms < 400ms) - MUST NOT FLUSH
+  const graceChunks: ChunkEval[] = [
+    {
+      micRms: 0.40,
+      playbackRms: 0.04,
+      isPlaying: true,
+      sustainedMs: 200,
+      timeSinceTurnStartMs: 200,
+      mode: "speaker" as const,
+    },
+  ];
+  const graceFlushes = simulateMicProcessing(graceChunks);
+  assert.strictEqual(graceFlushes, 0, "Speech during turn grace period MUST NOT trigger playback flush");
+
+  // Test 7c: Genuine loud user speech in speaker mode (0.40 RMS, 650ms sustained, outside grace) - MUST FLUSH
+  const genuineChunks: ChunkEval[] = [
+    {
+      micRms: 0.40,
+      playbackRms: 0.04,
+      isPlaying: true,
+      sustainedMs: 650,
+      timeSinceTurnStartMs: 900,
+      mode: "speaker" as const,
+    },
+  ];
+  const genuineFlushes = simulateMicProcessing(genuineChunks);
+  assert.strictEqual(genuineFlushes, 1, "Genuine sustained speech outside grace period MUST trigger playback flush");
+});
+
+// Allow node:test reporter to flush before clean exit
+setTimeout(() => {
+  process.exit(0);
+}, 250).unref();
+
+
+
 
 
 

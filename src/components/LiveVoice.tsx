@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Input } from './ui/input';
 import { LIVE_VOICE_MODELS, DEFAULT_LIVE_WEBSOCKET_URL, isGeminiLiveModel } from '../lib/gemini';
 import { 
-  Mic, MicOff, Loader2, Sparkles, AlertCircle, RefreshCw, Volume2, MessageSquare,
+  Mic, MicOff, Loader2, Sparkles, AlertCircle, RefreshCw, Volume2, Headphones, MessageSquare,
   Copy, FileText, Trash2, Check, X, AlertTriangle, ChevronDown,
   Camera, CameraOff, Monitor, MonitorOff, SwitchCamera, Globe, Sliders, User, ArrowDown
 } from 'lucide-react';
@@ -283,7 +283,6 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
   const [micRms, setMicRms] = useState(0);
-  const VOICE_THRESHOLD = 0.01;
   const MUTE_MIC_DURING_PLAYBACK = false;
   const isThinkingRef = useRef<boolean>(false);
   const workletChunkCountRef = useRef<number>(0);
@@ -350,6 +349,39 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
   const [videoFpsStats, setVideoFpsStats] = useState<string>('');
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const [audioOutputMode, setAudioOutputModeState] = useState<AudioOutputMode>(() => getAudioOutputMode());
+  const audioOutputModeRef = useRef<AudioOutputMode>(audioOutputMode);
+  useEffect(() => {
+    audioOutputModeRef.current = audioOutputMode;
+  }, [audioOutputMode]);
+
+  useEffect(() => {
+    detectConnectedHeadphones().then((detected) => {
+      if (detected && typeof localStorage !== 'undefined' && !localStorage.getItem(STORAGE_KEY_AUDIO_OUTPUT_MODE)) {
+        setAudioOutputModeState('headphones');
+        audioOutputModeRef.current = 'headphones';
+      }
+    });
+
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+      const onDeviceChange = async () => {
+        const detected = await detectConnectedHeadphones();
+        addDebugLog('Diag', `[Diag] Media devices changed: headphonesDetected=${detected}, activeMode=${audioOutputModeRef.current}`);
+      };
+      navigator.mediaDevices.addEventListener('devicechange', onDeviceChange);
+      return () => {
+        navigator.mediaDevices.removeEventListener('devicechange', onDeviceChange);
+      };
+    }
+  }, []);
+
+  const handleToggleAudioOutputMode = (newMode: AudioOutputMode) => {
+    setAudioOutputMode(newMode);
+    setAudioOutputModeState(newMode);
+    audioOutputModeRef.current = newMode;
+    toast.success(`Audio output: ${newMode === 'headphones' ? 'Headphones' : 'Speaker'}`);
+    restartLiveSessionIfActive();
+  };
 
   // Video and screen share refs
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
@@ -585,6 +617,9 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const liveWsTurnCompleteRef = useRef<boolean>(false);
   const audioContextRef = useRef<AudioContext | null>(null);
   const playbackContextRef = useRef<AudioContext | null>(null);
+  const playbackAnalyserRef = useRef<AnalyserNode | null>(null);
+  const modelTurnAudioStartTimeRef = useRef<number>(0);
+  const clientTriggeredBargeInRef = useRef<boolean>(false);
   const nextPlayTimeRef = useRef<number>(0);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
@@ -1830,14 +1865,16 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
             contentMode: activeMode,
             languageCode: activeLanguage,
             customDirectives,
+            audioOutputMode: audioOutputModeRef.current,
           });
           setSelectedVoice(activeVoice);
           setSelectedLanguage(resolvedLanguageCode);
 
           logSessionStartSummary('Live', identity, activePersonaId, activeMode, activeVoice);
+          addDebugLog('Diag', `[Diag] AudioMode: ${audioOutputModeRef.current}`);
           addDebugLog(
             'LiveWS:VoiceConfig',
-            `[LiveVoiceConfig] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${activeVoice}" | selectedGender="${selectedGender}" | resolvedVoiceGender="${resolvedVoiceGender}" | identity=${identity}, persona=${activePersonaId}, accent="${liveCfg.accent || 'default'}", tone="${liveCfg.tone || 'natural'}", languageCode="${resolvedLanguageCode}"`
+            `[LiveVoiceConfig] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${activeVoice}" | selectedGender="${selectedGender}" | resolvedVoiceGender="${resolvedVoiceGender}" | identity=${identity}, persona=${activePersonaId}, accent="${liveCfg.accent || 'default'}", tone="${liveCfg.tone || 'natural'}", languageCode="${resolvedLanguageCode}", audioMode="${audioOutputModeRef.current}"`
           );
 
           const voiceStyleDirective = buildVoiceStyleDirective(liveCfg.accent, liveCfg.tone, resolvedLanguageCode);
@@ -1861,6 +1898,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               },
               inputAudioTranscription: {},
               outputAudioTranscription: {},
+              realtimeInputConfig: resolvedSetup.setup.realtimeInputConfig,
             },
           };
           addDebugLog(
@@ -2042,8 +2080,20 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
             if (parsed.serverContent) {
               // Interruption - stop and immediately flush playback queue and assistant buffer
               if (parsed.serverContent.interrupted) {
+                const now = Date.now();
+                const timeSinceTurnStart = modelTurnAudioStartTimeRef.current > 0 ? (now - modelTurnAudioStartTimeRef.current) : 9999;
+                const wasClientBargeIn = clientTriggeredBargeInRef.current;
+
+                if (audioOutputModeRef.current === 'speaker' && !wasClientBargeIn && timeSinceTurnStart < SPEAKER_BARGE_IN_TURN_GRACE_MS) {
+                  addDebugLog(
+                    'Diag',
+                    `[Diag] UnexpectedInterrupt: serverContent.interrupted ignored (speaker echo protection, elapsed=${timeSinceTurnStart}ms < ${SPEAKER_BARGE_IN_TURN_GRACE_MS}ms, clientBargeIn=false)`
+                  );
+                  return;
+                }
+
                 addDebugLog('LiveWS:Interrupted', 'Sierra audio interrupted by user speech');
-                addDebugLog('Diag', '[Diag] serverContent.interrupted received - stopping and flushing audio playback queue');
+                addDebugLog('Diag', `[Diag] serverContent.interrupted received - stopping and flushing audio playback queue (elapsed=${timeSinceTurnStart}ms, clientBargeIn=${wasClientBargeIn})`);
                 console.log("[LiveWS] Interrupted by user");
                 stopPlayback();
                 setIsSpeaking(false);
@@ -2057,6 +2107,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                 hadRecentAudioActivityRef.current = false;
                 liveWsAudioReceivedRef.current = false;
                 liveWsTurnRestartLoggedRef.current = false;
+                clientTriggeredBargeInRef.current = false;
                 return;
               }
 
@@ -2228,6 +2279,8 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                 liveWsAudioReceivedRef.current = false;
                 userSpeechEndTimeRef.current = 0;
                 lastLocalVoiceChunkTimeRef.current = 0;
+                modelTurnAudioStartTimeRef.current = 0;
+                clientTriggeredBargeInRef.current = false;
                 firstAudioLoggedRef.current = false;
                 firstTranscriptLoggedRef.current = false;
                 lastAudioActivityTimeRef.current = 0;
@@ -2499,7 +2552,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const startSession = async () => {
     const sessionStartTime = new Date().toISOString();
     addDebugLog('Session', `Starting voice session... [${sessionStartTime}]`);
-    addDebugLog('Diag', `[Diag] Session start: VOICE_THRESHOLD=${VOICE_THRESHOLD}`);
+    addDebugLog('Diag', `[Diag] AudioMode: ${audioOutputModeRef.current}`);
     console.log(`[Session] Starting voice session... [${sessionStartTime}]`);
     chunksReceivedCountRef.current = 0;
     chunksSentCountRef.current = 0;
@@ -3603,6 +3656,22 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     }
   };
 
+  const getPlaybackRms = (): number => {
+    const analyser = playbackAnalyserRef.current;
+    if (!analyser) return 0;
+    try {
+      const timeData = new Float32Array(analyser.fftSize);
+      analyser.getFloatTimeDomainData(timeData);
+      let sumSq = 0;
+      for (let i = 0; i < timeData.length; i++) {
+        sumSq += timeData[i] * timeData[i];
+      }
+      return Math.sqrt(sumSq / timeData.length);
+    } catch {
+      return 0;
+    }
+  };
+
   const handleIncomingPcmChunk = (pcmBuffer: ArrayBuffer) => {
     chunksReceivedCountRef.current++;
     workletChunkCountRef.current++;
@@ -3630,34 +3699,62 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     setMicRms(rms);
 
     const now = Date.now();
-    const thresholdMap: Record<string, { threshold: number; duration: number }> = {
-      low: { threshold: 0.025, duration: 350 },
-      medium: { threshold: 0.015, duration: 250 },
-      high: { threshold: 0.008, duration: 150 },
-    };
-    const currentSensitivity = thresholdMap[bargeInSensitivity] || thresholdMap.medium;
-    const isAboveThreshold = rms >= currentSensitivity.threshold;
+    const isPlaying = isSpeakingRef.current || activeSourcesRef.current.length > 0;
+    const playbackRms = isPlaying ? getPlaybackRms() : 0;
+    const timeSinceTurnStartMs = isPlaying && modelTurnAudioStartTimeRef.current > 0
+      ? (now - modelTurnAudioStartTimeRef.current)
+      : -1;
 
-    // Barge-in rule: sustained speech over client-side RMS duration threshold gate flushes playback
-    if (isAboveThreshold) {
-      if (isSpeakingRef.current || activeSourcesRef.current.length > 0) {
-        if (speechStartWhileSpeakingTimeRef.current === 0) {
-          speechStartWhileSpeakingTimeRef.current = now;
-        }
-        if (now - speechStartWhileSpeakingTimeRef.current >= currentSensitivity.duration) {
-          addDebugLog('Diag', `[Diag] Sustained user speech detected during playback (${now - speechStartWhileSpeakingTimeRef.current}ms >= ${currentSensitivity.duration}ms). Triggering barge-in flush.`);
-          stopPlayback();
-          speechStartWhileSpeakingTimeRef.current = 0;
-        }
-      } else {
-        speechStartWhileSpeakingTimeRef.current = 0;
+    // Track sustained speech while model is speaking
+    if (isPlaying) {
+      if (speechStartWhileSpeakingTimeRef.current === 0) {
+        speechStartWhileSpeakingTimeRef.current = now;
       }
     } else {
       speechStartWhileSpeakingTimeRef.current = 0;
     }
+    const sustainedMs = speechStartWhileSpeakingTimeRef.current > 0
+      ? (now - speechStartWhileSpeakingTimeRef.current)
+      : 0;
+
+    // ACOUSTIC ECHO CANCELLATION (AEC) & BARGE-IN REJECTION:
+    // When playing over phone speaker without headphones, the microphone picks up Tyler/Sierra's own voice
+    // (observed echo peaks of 0.157 - 0.180 RMS). Two separate AudioContexts (capture at 16kHz, playback at 24kHz)
+    // frequently bypass hardware AEC in mobile WebViews. To prevent false interruptions while streaming
+    // audio continuously, evaluateBargeInDecision applies an adaptive floor (0.20 RMS in speaker mode, 2.5x
+    // measured playback RMS, 600ms sustained window, and 400ms turn grace period). The mic is NOT muted.
+    const bargeInResult = evaluateBargeInDecision({
+      micRms: rms,
+      playbackRms,
+      isPlaying,
+      sustainedMs,
+      timeSinceTurnStartMs,
+      mode: audioOutputModeRef.current,
+    });
+
+    // Requirement: [Diag] BargeIn lines MUST be logged on every evaluation during model playback
+    if (isPlaying) {
+      addDebugLog(
+        'Diag',
+        `[Diag] BargeIn: micRMS=${rms.toFixed(4)}, playbackRMS=${playbackRms.toFixed(4)}, sustainedMs=${sustainedMs}ms, decision=${bargeInResult.decision} (${bargeInResult.reason}), reqRMS=${bargeInResult.requiredRms.toFixed(4)}, mode=${audioOutputModeRef.current}`
+      );
+    }
+
+    if (bargeInResult.shouldTrigger) {
+      addDebugLog(
+        'Diag',
+        `[Diag] Sustained user speech detected during playback (${sustainedMs}ms). Triggering barge-in flush via evaluateBargeInDecision.`
+      );
+      clientTriggeredBargeInRef.current = true;
+      stopPlayback();
+      speechStartWhileSpeakingTimeRef.current = 0;
+    } else if (bargeInResult.reason === 'below_threshold') {
+      speechStartWhileSpeakingTimeRef.current = 0;
+    }
 
     // Fallback UI hearing state based on client RMS if server voiceActivity is not yet emitted
-    if (isAboveThreshold) {
+    const isUserSpeechForUi = !isPlaying ? (rms >= 0.015) : (rms >= bargeInResult.requiredRms);
+    if (isUserSpeechForUi) {
       belowThresholdSinceRef.current = 0;
       if (!isVoiceActiveRef.current) {
         isVoiceActiveRef.current = true;
@@ -3937,12 +4034,23 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         addDebugLog('Diag', `[Diag] AudioContext resumed (playback): state=${audioCtx.state}`);
       }
 
+      if (!playbackAnalyserRef.current) {
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.connect(audioCtx.destination);
+        playbackAnalyserRef.current = analyser;
+      }
+
+      if (modelTurnAudioStartTimeRef.current === 0) {
+        modelTurnAudioStartTimeRef.current = Date.now();
+      }
+
       const buffer = audioCtx.createBuffer(1, floatData.length, 24000);
       buffer.getChannelData(0).set(floatData);
 
       const source = audioCtx.createBufferSource();
       source.buffer = buffer;
-      source.connect(audioCtx.destination);
+      source.connect(playbackAnalyserRef.current);
 
       activeSourcesRef.current.push(source);
 
@@ -3956,6 +4064,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         if (activeSourcesRef.current.length === 0) {
           setIsSpeaking(false);
           isSpeakingRef.current = false;
+          modelTurnAudioStartTimeRef.current = 0;
           if (voiceInputEngineRef.current === 'native_recognizer') {
             checkAndRestartListeningAfterTurn();
           }
@@ -3965,6 +4074,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
       console.error("Audio playback error:", playbackErr);
       setIsSpeaking(false);
       isSpeakingRef.current = false;
+      modelTurnAudioStartTimeRef.current = 0;
       if (voiceInputEngineRef.current === 'native_recognizer') {
         checkAndRestartListeningAfterTurn();
       }
@@ -3972,6 +4082,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   };
 
   const stopPlayback = () => {
+    modelTurnAudioStartTimeRef.current = 0;
     if (Capacitor.isNativePlatform() && isBackgroundLiveEnabled()) {
       SierraBackgroundVoice.flushNativePlayback().catch(() => {});
     }
@@ -4179,6 +4290,23 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           >
             {isScreenShareActive ? <Monitor className="w-3.5 h-3.5" /> : <MonitorOff className="w-3.5 h-3.5" />}
             <span>Screen</span>
+          </button>
+
+          {/* Audio Output Mode Toggle (Speaker vs Headphones) */}
+          <button
+            type="button"
+            data-testid="live-control-audiomode"
+            onClick={() => handleToggleAudioOutputMode(audioOutputMode === 'headphones' ? 'speaker' : 'headphones')}
+            className={cn(
+              "inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10px] font-semibold transition-all shadow-sm active:scale-95 shrink-0",
+              audioOutputMode === 'headphones'
+                ? "bg-emerald-600/30 border-emerald-500/50 text-emerald-300"
+                : "bg-zinc-900/90 border-zinc-800 text-zinc-300 hover:text-white"
+            )}
+            title={`Audio Output: ${audioOutputMode === 'headphones' ? 'Headphones' : 'Speaker'} (Tap to toggle)`}
+          >
+            {audioOutputMode === 'headphones' ? <Headphones className="w-3.5 h-3.5 text-emerald-400" /> : <Volume2 className="w-3.5 h-3.5 text-zinc-400" />}
+            <span className="capitalize">{audioOutputMode}</span>
           </button>
 
           {/* Debug Log Trigger (Always visible and reachable) */}
