@@ -56,6 +56,10 @@ import {
   STORAGE_KEY_AUDIO_OUTPUT_MODE
 } from '../lib/persona';
 import {
+  detectTranscriptLanguageMismatch,
+  cleanCorruptedConversationSummaries
+} from '../lib/languageGuard';
+import {
   SierraBackgroundVoice,
   setBackgroundLiveSessionStatus,
   startWakeWordListener,
@@ -307,7 +311,17 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
   useEffect(() => {
     migrateVoiceConfigs();
+    cleanCorruptedConversationSummaries();
   }, []);
+
+  const [selectedLanguage, setSelectedLanguage] = useState<string>(() => {
+    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
+  });
+  const selectedLanguageRef = useRef<string>(selectedLanguage);
+  const modelTurnHasDriftRef = useRef<boolean>(false);
+  useEffect(() => {
+    selectedLanguageRef.current = selectedLanguage;
+  }, [selectedLanguage]);
 
   useEffect(() => {
     if (transcripts.length > 0) {
@@ -315,7 +329,8 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         liveSessionIdRef.current,
         transcripts.map((t) => ({ role: t.sender === 'user' ? 'user' : 'model', content: t.text })),
         'Live Voice Conversation',
-        'live'
+        'live',
+        selectedLanguageRef.current
       );
     }
   }, [transcripts]);
@@ -325,9 +340,6 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   });
   const [companionIdentity, setCompanionIdentity] = useState<CompanionIdentity>(() => {
     return getActiveIdentity();
-  });
-  const [selectedLanguage, setSelectedLanguage] = useState<string>(() => {
-    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
   });
   const [bargeInSensitivity, setBargeInSensitivity] = useState<'low' | 'medium' | 'high'>(() => {
     return (typeof localStorage !== 'undefined' && (localStorage.getItem('sierra_bargein_sensitivity') as any)) || 'medium';
@@ -736,7 +748,8 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         liveSessionIdRef.current,
         items,
         'Live Voice Conversation',
-        'live'
+        'live',
+        selectedLanguageRef.current
       );
     }
   };
@@ -1872,6 +1885,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
           logSessionStartSummary('Live', identity, activePersonaId, activeMode, activeVoice);
           addDebugLog('Diag', `[Diag] AudioMode: ${audioOutputModeRef.current}`);
+          addDebugLog('Diag', `[Diag] SelectedLanguage: ${resolvedLanguageCode} (appliedToTranscription: false)`);
           addDebugLog(
             'LiveWS:VoiceConfig',
             `[LiveVoiceConfig] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${activeVoice}" | selectedGender="${selectedGender}" | resolvedVoiceGender="${resolvedVoiceGender}" | identity=${identity}, persona=${activePersonaId}, accent="${liveCfg.accent || 'default'}", tone="${liveCfg.tone || 'natural'}", languageCode="${resolvedLanguageCode}", audioMode="${audioOutputModeRef.current}"`
@@ -2242,7 +2256,17 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
                 const bufferLengthBefore = assistantTranscriptBufferRef.current.length;
                 const assistantText = assistantTranscriptBufferRef.current.trim();
+                let hasDriftThisTurn = false;
                 if (assistantText) {
+                  const driftResult = detectTranscriptLanguageMismatch(assistantText, selectedLanguageRef.current);
+                  if (driftResult.isMismatch) {
+                    addDebugLog('Diag', `[Diag] LanguageDrift: model replied in ${driftResult.detectedLanguage || 'foreign language'}`);
+                    hasDriftThisTurn = true;
+                    modelTurnHasDriftRef.current = true;
+                  } else {
+                    modelTurnHasDriftRef.current = false;
+                  }
+
                   setTranscripts(prev => [...prev, {
                     id: `sierra-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                     sender: 'sierra',
@@ -2258,7 +2282,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                 const bufferLengthAfter = assistantTranscriptBufferRef.current.length;
 
                 // Periodic summary saving when Background Live mode is enabled (every few turns)
-                if (shouldSavePeriodicSummary(turnIndex, isBackgroundLiveEnabled())) {
+                if (!hasDriftThisTurn && shouldSavePeriodicSummary(turnIndex, isBackgroundLiveEnabled())) {
                   flushAndSaveLiveMemorySummary(`periodic_turn_${turnIndex}`);
                   addDebugLog('Memory', `[Memory] Periodic background summary saved at turn #${turnIndex}`);
                 }
@@ -2553,6 +2577,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     const sessionStartTime = new Date().toISOString();
     addDebugLog('Session', `Starting voice session... [${sessionStartTime}]`);
     addDebugLog('Diag', `[Diag] AudioMode: ${audioOutputModeRef.current}`);
+    addDebugLog('Diag', `[Diag] SelectedLanguage: ${selectedLanguageRef.current} (appliedToTranscription: false)`);
     console.log(`[Session] Starting voice session... [${sessionStartTime}]`);
     chunksReceivedCountRef.current = 0;
     chunksSentCountRef.current = 0;

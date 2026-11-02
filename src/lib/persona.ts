@@ -1,5 +1,10 @@
 import { HarmCategory, HarmBlockThreshold, SafetySetting } from "@google/genai";
 import { addDebugLog } from './debugLogStore';
+import {
+  cleanCorruptedConversationSummaries,
+  isTranscriptGarbledOrForeign,
+  detectTranscriptLanguageMismatch,
+} from './languageGuard';
 
 export type ContentMode = 'sfw' | 'mature';
 
@@ -1518,6 +1523,7 @@ export interface ConversationSummary {
  */
 export function getConversationSummaries(): ConversationSummary[] {
   if (typeof localStorage === 'undefined') return [];
+  cleanCorruptedConversationSummaries();
   try {
     const raw = localStorage.getItem(STORAGE_KEY_CONVERSATION_SUMMARIES);
     if (!raw) return [];
@@ -1587,15 +1593,22 @@ export function saveConversationSummary(entry: {
 /**
  * Generates and stores a concise summary from a conversation's messages.
  * Requires at least one user turn AND at least one Sierra/model turn.
- * Filters out turns containing non-Latin script.
+ * Filters out turns containing non-Latin script or foreign/garbled language drift.
  */
 export function summarizeAndSaveConversation(
   id: string,
   messages: Array<{ role: string; content: string }>,
   title?: string,
-  source: 'chat' | 'live' = 'chat'
+  source: 'chat' | 'live' = 'chat',
+  selectedLanguageCode?: string
 ): ConversationSummary | null {
   if (!id || !Array.isArray(messages) || messages.length === 0) return null;
+
+  const targetLang =
+    selectedLanguageCode ||
+    (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) ||
+    'en-US';
+
   const nonEmpty = messages.filter(
     (m) =>
       m &&
@@ -1619,6 +1632,25 @@ export function summarizeAndSaveConversation(
     return null;
   }
 
+  // Language & Garble Guard: Check user turns against selected language
+  for (const userText of userTurns) {
+    const userCheck = isTranscriptGarbledOrForeign(userText, targetLang);
+    if (userCheck.isGarbledOrForeign) {
+      addDebugLog('Memory', `[Memory] skipped summary: ${userCheck.reason || 'garbled or language mismatch'}`);
+      return null;
+    }
+  }
+
+  // Language Drift Guard: Check model turn against selected language
+  for (const modelText of modelTurns) {
+    const modelDrift = detectTranscriptLanguageMismatch(modelText, targetLang);
+    if (modelDrift.isMismatch) {
+      addDebugLog('Diag', `[Diag] LanguageDrift: model replied in ${modelDrift.detectedLanguage || 'foreign language'}`);
+      addDebugLog('Memory', `[Memory] skipped summary: model replied in ${modelDrift.detectedLanguage || 'foreign language'}`);
+      return null;
+    }
+  }
+
   const parts: string[] = [
     `User: ${userTurns.join(' / ')}`,
     `Reply: ${modelTurns.join(' / ')}`,
@@ -1636,6 +1668,8 @@ export function summarizeAndSaveConversation(
   });
   return updatedList.find((item) => item.id === id) || null;
 }
+
+export { cleanCorruptedConversationSummaries } from './languageGuard';
 
 export const STORAGE_KEY_BACKGROUND_LIVE = 'sierra_background_live_enabled';
 export const STORAGE_KEY_WAKE_WORD_ENABLED = 'sierra_wake_word_enabled';
@@ -1892,13 +1926,13 @@ export function buildSierraSystemInstruction(
   if (!languageCode || resolvedLocale.toLowerCase().startsWith('en')) {
     const englishAccentPhrase = `English with a ${cleanAccent} accent (${resolvedLocale})`;
     sections.push(
-      `\n---\nLanguage Lock Directives:\n- You MUST respond exclusively in ${englishAccentPhrase}.\n- Maintain your ${cleanAccent} accent in every sentence (${resolvedLocale}) as required by the Voice Style Directive.\n- Never announce, describe, or claim an accent—just speak that way.\n- Do NOT auto-detect other languages or switch away from ${englishAccentPhrase} unless the user explicitly tells you to change your language.`
+      `\n---\nLanguage Lock Directives:\n- You MUST respond exclusively in ${englishAccentPhrase}.\n- Maintain your ${cleanAccent} accent in every sentence (${resolvedLocale}) as required by the Voice Style Directive.\n- Never announce, describe, or claim an accent—just speak that way.\n- Do NOT auto-detect other languages or switch away from ${englishAccentPhrase} unless the user explicitly tells you to change your language.\n- Strict Anti-Drift Rule: If what the user said looks garbled, non-English, appears in another language, or does not make sense in context, do NOT guess or answer in another language. Keep your reply strictly locked to ${englishAccentPhrase} and ask them to repeat it in a short, natural line (for example saying you didn't catch that and asking them to say it again).`
     );
   } else {
     const langObj = SUPPORTED_LIVE_LANGUAGES.find((l) => l.code.toLowerCase() === resolvedLocale.toLowerCase());
     const langLabel = langObj ? `${langObj.name} (${langObj.code})` : resolvedLocale;
     sections.push(
-      `\n---\nLanguage Lock Directives:\n- You MUST respond exclusively in ${langLabel}.\n- Do NOT auto-detect other languages or switch away from ${langLabel} unless the user explicitly tells you to change your language.`
+      `\n---\nLanguage Lock Directives:\n- You MUST respond exclusively in ${langLabel}.\n- Do NOT auto-detect other languages or switch away from ${langLabel} unless the user explicitly tells you to change your language.\n- Strict Anti-Drift Rule: If what the user said looks garbled, appears in another language, or does not make sense in context, do NOT guess or answer in another language. Keep your reply strictly locked to ${langLabel} and ask them to repeat it in a short, natural line in ${langLabel} (for example saying you didn't catch that and asking them to say it again).`
     );
   }
 

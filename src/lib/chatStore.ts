@@ -256,6 +256,8 @@ export interface LocalBackupPayload {
     bargeInSensitivity?: string | null;
     [key: string]: any;
   };
+  removedSummariesBackup?: any[];
+  summariesDriftCleaned?: boolean;
 }
 
 /**
@@ -302,6 +304,20 @@ export function exportLocalBackupData(): string {
     audioOutputMode = localStorage.getItem('sierra_audio_output_mode') || 'speaker';
   }
 
+  let removedSummariesBackup: any[] | undefined = undefined;
+  let summariesDriftCleaned = false;
+  if (typeof localStorage !== 'undefined') {
+    const rawBackup = localStorage.getItem('sierra_conversation_summaries_removed_backup');
+    if (rawBackup) {
+      try {
+        removedSummariesBackup = JSON.parse(rawBackup);
+      } catch {
+        removedSummariesBackup = undefined;
+      }
+    }
+    summariesDriftCleaned = localStorage.getItem('sierra_summaries_drift_cleaned_v1') === 'true';
+  }
+
   const payload: LocalBackupPayload = {
     version: 2,
     exportedAt: new Date().toISOString(),
@@ -311,6 +327,8 @@ export function exportLocalBackupData(): string {
     liveVoiceConfigs,
     chatVoiceConfigs,
     audioOutputMode,
+    removedSummariesBackup,
+    summariesDriftCleaned,
     preferences: typeof localStorage !== 'undefined' ? {
       companionIdentity: localStorage.getItem('sierra_companion_identity') || localStorage.getItem('sierra_identity'),
       selectedPersona: localStorage.getItem('sierra_selected_persona'),
@@ -438,6 +456,20 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
         localStorage.setItem('sierra_bargein_sensitivity', prefs.bargeInSensitivity);
         configsCount++;
       }
+    }
+
+    if (Array.isArray(parsed.removedSummariesBackup)) {
+      localStorage.setItem(
+        'sierra_conversation_summaries_removed_backup',
+        JSON.stringify(parsed.removedSummariesBackup)
+      );
+      configsCount++;
+    }
+    if (typeof parsed.summariesDriftCleaned === 'boolean') {
+      localStorage.setItem(
+        'sierra_summaries_drift_cleaned_v1',
+        parsed.summariesDriftCleaned ? 'true' : 'false'
+      );
     }
   }
 

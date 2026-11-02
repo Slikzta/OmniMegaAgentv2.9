@@ -2644,10 +2644,287 @@ test("Single Barge-In Path Enforcement: No Playback Flush Without evaluateBargeI
   assert.strictEqual(genuineFlushes, 1, "Genuine sustained speech outside grace period MUST trigger playback flush");
 });
 
-// Allow node:test reporter to flush before clean exit
-setTimeout(() => {
-  process.exit(0);
-}, 250).unref();
+test("Language Guard: Conservative Mismatch and Garble Detection Relative to Selected Language", async () => {
+  const { detectTranscriptLanguageMismatch, isTranscriptGarbledOrForeign } = await import("../src/lib/languageGuard");
+
+  // 1. Guardrail 1: English mode - clearly foreign Spanish utterances MUST be flagged
+  const spanishPunct = isTranscriptGarbledOrForeign("¿Qué", "en-US");
+  assert.strictEqual(spanishPunct.isGarbledOrForeign, true, "¿Qué must be flagged as foreign in en-US mode");
+  assert.strictEqual(spanishPunct.detectedLanguage, "Spanish");
+
+  const spanishSentence = isTranscriptGarbledOrForeign("Mi taladro es cono", "en-US");
+  assert.strictEqual(spanishSentence.isGarbledOrForeign, true, "'Mi taladro es cono' must be flagged as foreign in en-US mode");
+  assert.strictEqual(spanishSentence.detectedLanguage, "Spanish");
+
+  const spanishQuestion = isTranscriptGarbledOrForeign("¿Cómo estás amigo?", "en-US");
+  assert.strictEqual(spanishQuestion.isGarbledOrForeign, true);
+  assert.strictEqual(spanishQuestion.detectedLanguage, "Spanish");
+
+  // 2. Non-Latin scripts when English is selected
+  const russian = isTranscriptGarbledOrForeign("Привет, как дела?", "en-US");
+  assert.strictEqual(russian.isGarbledOrForeign, true);
+  assert.strictEqual(russian.detectedLanguage, "Russian/Cyrillic");
+
+  const japanese = isTranscriptGarbledOrForeign("こんにちは、元気ですか", "en-US");
+  assert.strictEqual(japanese.isGarbledOrForeign, true);
+  assert.strictEqual(japanese.detectedLanguage, "Japanese");
+
+  // 3. Guardrail 1: Short / ambiguous / informal English utterances MUST NOT be flagged
+  const short1 = isTranscriptGarbledOrForeign("So", "en-US");
+  assert.strictEqual(short1.isGarbledOrForeign, false, "'So' must NEVER be flagged");
+
+  const short2 = isTranscriptGarbledOrForeign("Hey Tyler", "en-US");
+  assert.strictEqual(short2.isGarbledOrForeign, false, "'Hey Tyler' must NEVER be flagged");
+
+  const short3 = isTranscriptGarbledOrForeign("Yeah, sounds good to me", "en-US");
+  assert.strictEqual(short3.isGarbledOrForeign, false, "Colloquial English must NEVER be flagged");
+
+  const short4 = isTranscriptGarbledOrForeign("Okay", "en-US");
+  assert.strictEqual(short4.isGarbledOrForeign, false, "'Okay' must NEVER be flagged");
+
+  const short5 = isTranscriptGarbledOrForeign("Sierra", "en-US");
+  assert.strictEqual(short5.isGarbledOrForeign, false, "'Sierra' must NEVER be flagged");
+
+  // 4. Guardrail 2: Works relative to selected language (Spanish mode)
+  const spanishInSpanishMode = isTranscriptGarbledOrForeign("Hola, ¿cómo estás hoy?", "es-ES");
+  assert.strictEqual(spanishInSpanishMode.isGarbledOrForeign, false, "Spanish text in Spanish mode MUST be valid");
+
+  const taladroInSpanishMode = isTranscriptGarbledOrForeign("Mi taladro funciona bien", "es-ES");
+  assert.strictEqual(taladroInSpanishMode.isGarbledOrForeign, false, "'Mi taladro funciona bien' in Spanish mode MUST be valid");
+
+  const englishInSpanishMode = isTranscriptGarbledOrForeign("What is the weather today in New York", "es-ES");
+  assert.strictEqual(englishInSpanishMode.isGarbledOrForeign, true, "English sentence in Spanish mode MUST be flagged");
+  assert.strictEqual(englishInSpanishMode.detectedLanguage, "English");
+
+  // 5. Garbled text detection
+  const punctuationGarble = isTranscriptGarbledOrForeign("???????", "en-US");
+  assert.strictEqual(punctuationGarble.isGarbledOrForeign, true, "Punctuation spam must be flagged as garbled");
+
+  const consonantGarble = isTranscriptGarbledOrForeign("asdfghjklzxcvbnm", "en-US");
+  assert.strictEqual(consonantGarble.isGarbledOrForeign, true, "Consonant gibberish must be flagged as garbled");
+});
+
+test("Memory Summary Guard: Reject Garbled User Turns and Model Language Drift", async () => {
+  const { summarizeAndSaveConversation } = await import("../src/lib/persona");
+
+  // Mock localStorage for memory tests
+  const storageMap: Record<string, string> = {};
+  globalThis.localStorage = {
+    getItem: (key: string) => storageMap[key] || null,
+    setItem: (key: string, val: string) => {
+      storageMap[key] = String(val);
+    },
+    removeItem: (key: string) => {
+      delete storageMap[key];
+    },
+    clear: () => {
+      for (const k in storageMap) delete storageMap[k];
+    },
+    key: (i: number) => Object.keys(storageMap)[i] || null,
+    get length() {
+      return Object.keys(storageMap).length;
+    },
+  } as any;
+
+  // 1. User turn in Spanish ("¿Qué") when English selected -> Must NOT save summary
+  const summaryRejectedUser = summarizeAndSaveConversation(
+    "sess-reject-user",
+    [
+      { role: "user", content: "¿Qué" },
+      { role: "model", content: "I didn't quite catch that. Could you repeat it?" },
+    ],
+    "Live Voice",
+    "live",
+    "en-US"
+  );
+  assert.strictEqual(summaryRejectedUser, null, "Summary must be rejected when user turn is foreign/Spanish");
+
+  // 2. User turn with "Mi taladro es cono" -> Must NOT save summary
+  const summaryRejectedTaladro = summarizeAndSaveConversation(
+    "sess-reject-taladro",
+    [
+      { role: "user", content: "Mi taladro es cono" },
+      { role: "model", content: "I'm not sure what you mean." },
+    ],
+    "Live Voice",
+    "live",
+    "en-US"
+  );
+  assert.strictEqual(summaryRejectedTaladro, null, "Summary must be rejected for 'Mi taladro es cono'");
+
+  // 3. Model turn language drift into Spanish when English selected -> Must NOT save summary
+  const summaryRejectedModelDrift = summarizeAndSaveConversation(
+    "sess-reject-model-drift",
+    [
+      { role: "user", content: "Can you help me with my project?" },
+      { role: "model", content: "Hola, claro que sí, ¿en qué te puedo ayudar hoy con tu proyecto?" },
+    ],
+    "Live Voice",
+    "live",
+    "en-US"
+  );
+  assert.strictEqual(summaryRejectedModelDrift, null, "Summary must be rejected when model drifted into Spanish");
+
+  // 4. Valid conversation in English -> Must save summary
+  const validSummary = summarizeAndSaveConversation(
+    "sess-valid-turn",
+    [
+      { role: "user", content: "Can you recommend a good recipe for dinner tonight?" },
+      { role: "model", content: "A garlic butter roasted salmon with asparagus is quick and delicious." },
+    ],
+    "Live Voice",
+    "live",
+    "en-US"
+  );
+  assert.notStrictEqual(validSummary, null, "Clean English conversation must save summary");
+  assert.strictEqual(validSummary?.id, "sess-valid-turn");
+});
+
+test("One-Time Summaries Drift Cleanup: Target Corrupted Entries and Preserve Backup", async () => {
+  const {
+    cleanCorruptedConversationSummaries,
+    STORAGE_KEY_SUMMARIES_DRIFT_CLEANED,
+    STORAGE_KEY_SUMMARIES_REMOVED_BACKUP,
+  } = await import("../src/lib/languageGuard");
+
+  // Setup localStorage with clean and corrupted summaries
+  const storageMap: Record<string, string> = {};
+  globalThis.localStorage = {
+    getItem: (key: string) => storageMap[key] || null,
+    setItem: (key: string, val: string) => {
+      storageMap[key] = String(val);
+    },
+    removeItem: (key: string) => {
+      delete storageMap[key];
+    },
+    clear: () => {
+      for (const k in storageMap) delete storageMap[k];
+    },
+    key: (i: number) => Object.keys(storageMap)[i] || null,
+    get length() {
+      return Object.keys(storageMap).length;
+    },
+  } as any;
+
+  const testSummaries = [
+    {
+      id: "clean-1",
+      source: "live",
+      summary: "User: How do I build a wooden table? | Reply: First measure and cut your wood carefully.",
+      updatedAt: 1000,
+    },
+    {
+      id: "corrupted-que",
+      source: "live",
+      summary: "User: ¿Qué | Reply: Hola, ¿en qué te puedo ayudar?",
+      updatedAt: 2000,
+    },
+    {
+      id: "corrupted-taladro",
+      source: "live",
+      summary: "User: Mi taladro es cono | Reply: No entiendo lo que dijiste.",
+      updatedAt: 3000,
+    },
+    {
+      id: "clean-2",
+      source: "live",
+      summary: "User: Hey Tyler, can you help me? | Reply: I'm right here with you.",
+      updatedAt: 4000,
+    },
+  ];
+
+  storageMap["sierra_conversation_summaries"] = JSON.stringify(testSummaries);
+
+  // Run cleanup
+  const cleanupResult = cleanCorruptedConversationSummaries(true);
+  assert.strictEqual(cleanupResult.removedCount, 2, "Must remove exactly 2 corrupted summaries");
+  assert.strictEqual(cleanupResult.removedEntries.length, 2);
+
+  // Check retained summaries in sierra_conversation_summaries
+  const remaining = JSON.parse(storageMap["sierra_conversation_summaries"]);
+  assert.strictEqual(remaining.length, 2, "Must retain exactly 2 clean summaries");
+  assert.strictEqual(remaining[0].id, "clean-1");
+  assert.strictEqual(remaining[1].id, "clean-2");
+
+  // Check one-time backup key
+  const backup = JSON.parse(storageMap[STORAGE_KEY_SUMMARIES_REMOVED_BACKUP]);
+  assert.strictEqual(backup.length, 2, "Backup must contain the 2 removed entries");
+  assert.strictEqual(backup.some((b: any) => b.id === "corrupted-que"), true);
+  assert.strictEqual(backup.some((b: any) => b.id === "corrupted-taladro"), true);
+
+  // Check one-time flag is set
+  assert.strictEqual(storageMap[STORAGE_KEY_SUMMARIES_DRIFT_CLEANED], "true");
+
+  // Second run without force should do nothing (runs once)
+  const secondRun = cleanCorruptedConversationSummaries(false);
+  assert.strictEqual(secondRun.removedCount, 0, "Second run must not remove anything");
+});
+
+test("Live System Prompt Anti-Drift Rule in Tyler and Sierra Persona Directives", async () => {
+  const { buildSierraSystemInstruction } = await import("../src/lib/persona");
+
+  const promptEnglish = buildSierraSystemInstruction("classy", "sfw", undefined, "en-US", "sierra");
+  assert.strictEqual(
+    promptEnglish.includes("Strict Anti-Drift Rule:"),
+    true,
+    "Prompt must contain Strict Anti-Drift Rule"
+  );
+  assert.strictEqual(
+    promptEnglish.includes("do NOT guess or answer in another language"),
+    true,
+    "Prompt must forbid guessing or answering in another language"
+  );
+  assert.strictEqual(
+    promptEnglish.includes("ask them to repeat it in a short, natural line"),
+    true,
+    "Prompt must instruct asking them to repeat in a short natural line"
+  );
+
+  const promptSpanish = buildSierraSystemInstruction("classy", "sfw", undefined, "es-ES", "tyler");
+  assert.strictEqual(
+    promptSpanish.includes("Strict Anti-Drift Rule:"),
+    true,
+    "Spanish prompt must also contain Strict Anti-Drift Rule"
+  );
+  assert.strictEqual(
+    promptSpanish.includes("Spanish (Spain) (es-ES)"),
+    true,
+    "Spanish prompt must lock to Spanish"
+  );
+
+  // Verify v2 backup export/import includes removedSummariesBackup and summariesDriftCleaned
+  const { exportLocalBackupData, importLocalBackupData } = await import("../src/lib/chatStore");
+  const { STORAGE_KEY_SUMMARIES_DRIFT_CLEANED, STORAGE_KEY_SUMMARIES_REMOVED_BACKUP } = await import("../src/lib/languageGuard");
+
+  localStorage.setItem(STORAGE_KEY_SUMMARIES_DRIFT_CLEANED, "true");
+  localStorage.setItem(
+    STORAGE_KEY_SUMMARIES_REMOVED_BACKUP,
+    JSON.stringify([{ id: "removed-1", summary: "User: ¿Qué", reason: "Spanish punctuation" }])
+  );
+
+  const exportedJson = exportLocalBackupData();
+  const parsedExport = JSON.parse(exportedJson);
+  assert.strictEqual(parsedExport.summariesDriftCleaned, true);
+  assert.strictEqual(Array.isArray(parsedExport.removedSummariesBackup), true);
+  assert.strictEqual(parsedExport.removedSummariesBackup.length, 1);
+
+  localStorage.removeItem(STORAGE_KEY_SUMMARIES_DRIFT_CLEANED);
+  localStorage.removeItem(STORAGE_KEY_SUMMARIES_REMOVED_BACKUP);
+
+  importLocalBackupData(exportedJson);
+  assert.strictEqual(localStorage.getItem(STORAGE_KEY_SUMMARIES_DRIFT_CLEANED), "true");
+  assert.strictEqual(
+    JSON.parse(localStorage.getItem(STORAGE_KEY_SUMMARIES_REMOVED_BACKUP) || "[]").length,
+    1
+  );
+
+  // Allow node:test reporter to flush after all sequential tests complete
+  setTimeout(() => {
+    process.exit(0);
+  }, 250).unref();
+});
+
+
 
 
 
