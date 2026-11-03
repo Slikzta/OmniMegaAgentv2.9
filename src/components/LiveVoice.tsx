@@ -1899,8 +1899,12 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           const setupMessage = {
             setup: {
               ...resolvedSetup.setup,
+              thinking_config: resolvedSetup.setup.thinking_config,
               generationConfig: {
+                ...resolvedSetup.setup.generationConfig,
                 responseModalities: ["AUDIO"],
+                thinking_config: resolvedSetup.setup.thinking_config,
+                thinkingConfig: resolvedSetup.setup.thinking_config,
                 speechConfig: {
                   voiceConfig: {
                     prebuiltVoiceConfig: {

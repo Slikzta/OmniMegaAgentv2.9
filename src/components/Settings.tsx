@@ -78,7 +78,11 @@ import {
   CompanionIdentity,
   AudioOutputMode,
   getAudioOutputMode,
-  setAudioOutputMode
+  setAudioOutputMode,
+  ThinkingLevel,
+  getGeminiThinkingLevel,
+  setGeminiThinkingLevel,
+  parseThinkingLevel
 } from '../lib/persona';
 import {
   SierraBackgroundVoice,
@@ -196,6 +200,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   const [formKey, setFormKey] = useState<string>('');
   const [formUrl, setFormUrl] = useState<string>('');
   const [showKey, setShowKey] = useState<boolean>(false);
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(() => getGeminiThinkingLevel());
 
   // OpenRouter TTS Voice API Key (masked, stored locally on the device)
   const [openRouterKey, setOpenRouterKey] = useState<string>(() => getOpenRouterApiKey());
@@ -400,6 +405,9 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
       }
 
       setFormUrl(provider.baseUrl || meta?.defaultUrl || '');
+      if (selectedProviderId === 'gemini') {
+        setThinkingLevel(provider.thinkingLevel ? parseThinkingLevel(provider.thinkingLevel) : getGeminiThinkingLevel());
+      }
       setFormKey(''); // Keep blank to avoid exposing credentials
       setTestResult(null);
       setShowKey(false);
@@ -460,6 +468,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
       }
 
       if (selectedProviderId === 'gemini') {
+        setGeminiThinkingLevel(thinkingLevel);
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('sierra_live_voice_endpoint', liveVoiceWsUrl.trim() || DEFAULT_LIVE_WEBSOCKET_URL);
           if (trimmedCustom) {
@@ -477,6 +486,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
         model: modelToUse || undefined,
         customModel: trimmedCustom || undefined,
         baseUrl: formUrl.trim() || undefined,
+        thinkingLevel: selectedProviderId === 'gemini' ? thinkingLevel : undefined,
       });
 
       await loadConfig(selectedProviderId);
@@ -780,6 +790,37 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                       </div>
                     </div>
                   </div>
+
+                  {/* Thinking Level (Google Gemini) */}
+                  {selectedProviderId === 'gemini' && (
+                    <div className="space-y-2">
+                      <label
+                        htmlFor="thinking-level-select"
+                        className="text-xs font-bold text-zinc-400 uppercase tracking-wider block"
+                      >
+                        Thinking Level
+                      </label>
+                      <select
+                        id="thinking-level-select"
+                        aria-label="Thinking Level"
+                        data-testid="thinking-level-select"
+                        value={thinkingLevel}
+                        onChange={(e) => {
+                          const parsed = parseThinkingLevel(e.target.value);
+                          setThinkingLevel(parsed);
+                          setGeminiThinkingLevel(parsed);
+                        }}
+                        className="w-full bg-zinc-900 border border-zinc-800 text-white rounded-xl h-11 px-3 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500/40"
+                      >
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                      </select>
+                      <p className="text-[10px] text-zinc-500 mt-1">
+                        Controls the model&apos;s thinking level (<code className="text-zinc-400">low</code>, <code className="text-zinc-400">medium</code>, <code className="text-zinc-400">high</code>) sent in <code className="text-zinc-400">thinking_config</code> during Live API WebSocket setup.
+                      </p>
+                    </div>
+                  )}
 
                   {/* Live Voice WebSocket Endpoint URL */}
                   <div className="space-y-2">

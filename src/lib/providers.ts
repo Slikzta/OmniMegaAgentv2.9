@@ -219,6 +219,7 @@ export interface ProviderInfo {
   selectedModel: string;
   customModel?: string;
   baseUrl?: string;
+  thinkingLevel?: 'low' | 'medium' | 'high';
   hasKey: boolean;
   isEnvKey?: boolean;
   contentCapability?: ProviderContentCapability;
@@ -582,6 +583,7 @@ export async function getProvidersConfig(): Promise<ProvidersConfigResponse> {
       if (local.selectedModel) prov.selectedModel = local.selectedModel;
       if (local.customModel) prov.customModel = local.customModel;
       if (local.baseUrl) prov.baseUrl = local.baseUrl;
+      if (local.thinkingLevel) prov.thinkingLevel = local.thinkingLevel;
       if (local.apiKey || keys[id]) prov.hasKey = true;
     }
   }
@@ -614,6 +616,7 @@ export async function saveProviderConfig(data: {
   model?: string;
   customModel?: string;
   baseUrl?: string;
+  thinkingLevel?: 'low' | 'medium' | 'high';
 }): Promise<{ success: boolean; activeProvider: string }> {
   // Always update persistent client storage cache synchronously for instant UI reactivity
   let active = 'gemini';
@@ -631,6 +634,12 @@ export async function saveProviderConfig(data: {
         if (data.model !== undefined) configMap[data.providerId].selectedModel = data.model;
         if (data.customModel !== undefined) configMap[data.providerId].customModel = data.customModel;
         if (data.baseUrl !== undefined) configMap[data.providerId].baseUrl = data.baseUrl;
+        if (data.thinkingLevel !== undefined) {
+          configMap[data.providerId].thinkingLevel = data.thinkingLevel;
+          if (data.providerId === 'gemini') {
+            localStorage.setItem('sierra_gemini_thinking_level', data.thinkingLevel);
+          }
+        }
         // Save the API key to the exact same persistent on-device storage object as the other settings
         if (data.apiKey !== undefined && data.apiKey.trim() !== '') {
           configMap[data.providerId].apiKey = data.apiKey.trim();

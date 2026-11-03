@@ -1,4 +1,5 @@
 import { GoogleGenAI, Modality, Type } from "@google/genai";
+import { buildLiveThinkingConfig } from './persona';
 
 export const getGeminiApiKey = (): string => {
   return (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : '') || '';
@@ -225,6 +226,7 @@ export async function streamGeminiLiveWebSocket(params: {
   messages: Array<{ role: string; content: string }>;
   systemInstruction?: string;
   liveWsUrl?: string;
+  thinkingLevel?: string;
   callbacks: {
     onChunk: (text: string) => void;
     onAudio?: (base64Audio: string) => void;
@@ -275,11 +277,15 @@ export async function streamGeminiLiveWebSocket(params: {
     ws = new WebSocketClass(wsUrl);
 
     ws.onopen = () => {
+      const thinkingConfigObj = buildLiveThinkingConfig(params.thinkingLevel);
       const setupMessage: any = {
         setup: {
           model: formattedModel,
+          thinking_config: thinkingConfigObj,
           generationConfig: {
             responseModalities: ["AUDIO"],
+            thinking_config: thinkingConfigObj,
+            thinkingConfig: thinkingConfigObj,
           },
           outputAudioTranscription: {},
         },

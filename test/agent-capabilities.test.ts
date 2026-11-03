@@ -2917,12 +2917,77 @@ test("Live System Prompt Anti-Drift Rule in Tyler and Sierra Persona Directives"
     JSON.parse(localStorage.getItem(STORAGE_KEY_SUMMARIES_REMOVED_BACKUP) || "[]").length,
     1
   );
+});
+
+test("Google Gemini Thinking Level Dropdown and Live API WebSocket thinking_config Setup", async () => {
+  const fs = await import("fs");
+  const path = await import("path");
+  const settingsCode = fs.readFileSync(
+    path.resolve(process.cwd(), "src/components/Settings.tsx"),
+    "utf8"
+  );
+
+  // 1. Verify UI dropdown labeled "Thinking Level" with options "low", "medium", and "high"
+  assert.strictEqual(
+    settingsCode.includes("Thinking Level"),
+    true,
+    "Settings.tsx must contain 'Thinking Level' label"
+  );
+  assert.strictEqual(
+    settingsCode.includes('<option value="low">low</option>'),
+    true,
+    "Settings.tsx must have 'low' option"
+  );
+  assert.strictEqual(
+    settingsCode.includes('<option value="medium">medium</option>'),
+    true,
+    "Settings.tsx must have 'medium' option"
+  );
+  assert.strictEqual(
+    settingsCode.includes('<option value="high">high</option>'),
+    true,
+    "Settings.tsx must have 'high' option"
+  );
+
+  // 2. Verify Live API WebSocket setup includes parsed value in thinking_config
+  const {
+    parseThinkingLevel,
+    setGeminiThinkingLevel,
+    getGeminiThinkingLevel,
+    resolveAndBuildLiveSetupPayload,
+  } = await import("../src/lib/persona");
+
+  assert.strictEqual(parseThinkingLevel("low"), "low");
+  assert.strictEqual(parseThinkingLevel("MEDIUM"), "medium");
+  assert.strictEqual(parseThinkingLevel("High"), "high");
+
+  for (const level of ["low", "medium", "high"] as const) {
+    setGeminiThinkingLevel(level);
+    assert.strictEqual(getGeminiThinkingLevel(), level);
+
+    const payload = resolveAndBuildLiveSetupPayload({
+      model: "gemini-3.8-live",
+    });
+
+    assert.strictEqual(payload.thinkingLevel, level);
+    assert.strictEqual(
+      payload.setupMessage.setup.thinking_config.thinking_level,
+      level,
+      `setup.thinking_config.thinking_level must be '${level}'`
+    );
+    assert.strictEqual(
+      payload.setupMessage.setup.generationConfig.thinking_config.thinking_level,
+      level,
+      `setup.generationConfig.thinking_config.thinking_level must be '${level}'`
+    );
+  }
 
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {
     process.exit(0);
   }, 250).unref();
 });
+
 
 
 

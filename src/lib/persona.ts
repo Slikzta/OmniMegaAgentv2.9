@@ -1030,6 +1030,67 @@ export async function detectConnectedHeadphones(): Promise<boolean> {
   }
 }
 
+export type ThinkingLevel = 'low' | 'medium' | 'high';
+export const STORAGE_KEY_GEMINI_THINKING_LEVEL = 'sierra_gemini_thinking_level';
+
+export function parseThinkingLevel(value?: string | null): ThinkingLevel {
+  const normalized = (value || '').trim().toLowerCase();
+  if (normalized === 'low' || normalized === 'medium' || normalized === 'high') {
+    return normalized;
+  }
+  return 'medium';
+}
+
+export function getGeminiThinkingLevel(): ThinkingLevel {
+  if (typeof localStorage !== 'undefined') {
+    const direct = localStorage.getItem(STORAGE_KEY_GEMINI_THINKING_LEVEL);
+    if (direct) {
+      return parseThinkingLevel(direct);
+    }
+    try {
+      const rawCfg = localStorage.getItem('omni_providers_config');
+      if (rawCfg) {
+        const parsed = JSON.parse(rawCfg);
+        if (parsed?.gemini?.thinkingLevel) {
+          return parseThinkingLevel(parsed.gemini.thinkingLevel);
+        }
+      }
+    } catch {}
+  }
+  return 'medium';
+}
+
+export function setGeminiThinkingLevel(level?: string | null): ThinkingLevel {
+  const parsed = parseThinkingLevel(level);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(STORAGE_KEY_GEMINI_THINKING_LEVEL, parsed);
+      const rawCfg = localStorage.getItem('omni_providers_config');
+      const configMap: Record<string, any> = rawCfg ? JSON.parse(rawCfg) : {};
+      if (!configMap.gemini) configMap.gemini = {};
+      configMap.gemini.thinkingLevel = parsed;
+      localStorage.setItem('omni_providers_config', JSON.stringify(configMap));
+    } catch {}
+  }
+  return parsed;
+}
+
+export function buildLiveThinkingConfig(level?: string | null): {
+  thinking_level: ThinkingLevel;
+  thinkingLevel: ThinkingLevel;
+  thinking_budget: number;
+  thinkingBudget: number;
+} {
+  const parsed = parseThinkingLevel(level ?? getGeminiThinkingLevel());
+  const budget = parsed === 'low' ? 1024 : parsed === 'high' ? 8192 : 4096;
+  return {
+    thinking_level: parsed,
+    thinkingLevel: parsed,
+    thinking_budget: budget,
+    thinkingBudget: budget,
+  };
+}
+
 export function resolveAndBuildLiveSetupPayload(options?: {
   model?: string;
   identity?: CompanionIdentity;
@@ -1039,12 +1100,31 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   customDirectives?: string;
   systemInstruction?: string;
   audioOutputMode?: AudioOutputMode;
+  thinkingLevel?: ThinkingLevel | string;
 }): {
   setupMessage: {
     setup: {
       model: string;
+      thinking_config: {
+        thinking_level: ThinkingLevel;
+        thinkingLevel: ThinkingLevel;
+        thinking_budget: number;
+        thinkingBudget: number;
+      };
       generationConfig: {
         responseModalities: string[];
+        thinking_config: {
+          thinking_level: ThinkingLevel;
+          thinkingLevel: ThinkingLevel;
+          thinking_budget: number;
+          thinkingBudget: number;
+        };
+        thinkingConfig: {
+          thinking_level: ThinkingLevel;
+          thinkingLevel: ThinkingLevel;
+          thinking_budget: number;
+          thinkingBudget: number;
+        };
         speechConfig: {
           voiceConfig: {
             prebuiltVoiceConfig: {
@@ -1069,6 +1149,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   resolvedVoiceGender: 'female' | 'male';
   liveConfig: LiveVoiceConfig;
   audioOutputMode: AudioOutputMode;
+  thinkingLevel: ThinkingLevel;
 } {
   const identity = options?.identity || getActiveIdentity();
   const rawPersona = options?.personaId || getActivePersonaId();
@@ -1090,6 +1171,8 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   const formattedModel = targetModel.startsWith('models/') ? targetModel : `models/${targetModel}`;
 
   const audioOutputMode = options?.audioOutputMode || getAudioOutputMode();
+  const parsedThinkingLevel = parseThinkingLevel(options?.thinkingLevel ?? getGeminiThinkingLevel());
+  const thinkingConfigObj = buildLiveThinkingConfig(parsedThinkingLevel);
 
   const liveKey = `sierra_live_voice_config_${identity}_${safePersona}`;
   let savedConfigVoice = '(not saved yet)';
@@ -1158,8 +1241,11 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
   const setupMessage = {
     setup: {
       model: formattedModel,
+      thinking_config: thinkingConfigObj,
       generationConfig: {
         responseModalities: ["AUDIO"],
+        thinking_config: thinkingConfigObj,
+        thinkingConfig: thinkingConfigObj,
         speechConfig: {
           voiceConfig: {
             prebuiltVoiceConfig: {
@@ -1200,6 +1286,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
     resolvedVoiceGender,
     liveConfig: liveCfg,
     audioOutputMode,
+    thinkingLevel: parsedThinkingLevel,
   };
 }
 
