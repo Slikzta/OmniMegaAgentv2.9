@@ -80,9 +80,12 @@ import {
   getAudioOutputMode,
   setAudioOutputMode,
   ThinkingLevel,
+  VALID_THINKING_LEVELS,
   getGeminiThinkingLevel,
   setGeminiThinkingLevel,
-  parseThinkingLevel
+  parseThinkingLevel,
+  validateThinkingLevel,
+  isGeminiLiveExtendedThinkingModel
 } from '../lib/persona';
 import {
   SierraBackgroundVoice,
@@ -106,7 +109,7 @@ import {
 
 export { PROVIDER_METADATA };
 
-import { DEFAULT_LIVE_WEBSOCKET_URL } from '../lib/gemini';
+import { DEFAULT_LIVE_WEBSOCKET_URL, isGeminiLiveModel } from '../lib/gemini';
 
 interface SettingsProps {
   onNavigateToChat?: () => void;
@@ -429,12 +432,14 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
     }
 
     try {
+      const isExtendedThinking = selectedProviderId === 'gemini' && isGeminiLiveExtendedThinkingModel(modelToUse);
       const result = await testProviderConnection({
         providerId: selectedProviderId,
         apiKey: formKey.trim() || undefined,
         model: modelToUse || undefined,
         baseUrl: formUrl.trim() || undefined,
         liveWsUrl: liveVoiceWsUrl.trim() || undefined,
+        ...(isExtendedThinking ? { thinkingLevel } : {}),
       });
 
       setTestResult(result);
@@ -467,10 +472,16 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
         modelToUse = PROVIDER_METADATA[selectedProviderId]?.models[0]?.id || '';
       }
 
+      const isExtendedThinking = selectedProviderId === 'gemini' && isGeminiLiveExtendedThinkingModel(modelToUse);
       if (selectedProviderId === 'gemini') {
-        setGeminiThinkingLevel(thinkingLevel);
+        if (isExtendedThinking) {
+          setGeminiThinkingLevel(thinkingLevel);
+        }
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('sierra_live_voice_endpoint', liveVoiceWsUrl.trim() || DEFAULT_LIVE_WEBSOCKET_URL);
+          if (isGeminiLiveModel(modelToUse)) {
+            localStorage.setItem('sierra_live_voice_model', formModel || modelToUse);
+          }
           if (trimmedCustom) {
             localStorage.setItem('sierra_live_voice_custom_model', trimmedCustom);
           } else {
@@ -486,7 +497,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
         model: modelToUse || undefined,
         customModel: trimmedCustom || undefined,
         baseUrl: formUrl.trim() || undefined,
-        thinkingLevel: selectedProviderId === 'gemini' ? thinkingLevel : undefined,
+        thinkingLevel: isExtendedThinking ? thinkingLevel : undefined,
       });
 
       await loadConfig(selectedProviderId);
@@ -791,14 +802,14 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                     </div>
                   </div>
 
-                  {/* Thinking Level (Google Gemini) */}
-                  {selectedProviderId === 'gemini' && (
+                  {/* Thinking Level (Exclusively for Gemini 3.8 Live Extended Thinking) */}
+                  {selectedProviderId === 'gemini' && isGeminiLiveExtendedThinkingModel(customModelInput.trim() || formModel) && (
                     <div className="space-y-2">
                       <label
                         htmlFor="thinking-level-select"
                         className="text-xs font-bold text-zinc-400 uppercase tracking-wider block"
                       >
-                        Thinking Level
+                        Thinking Level (Extended Thinking)
                       </label>
                       <select
                         id="thinking-level-select"
@@ -806,18 +817,18 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                         data-testid="thinking-level-select"
                         value={thinkingLevel}
                         onChange={(e) => {
-                          const parsed = parseThinkingLevel(e.target.value);
-                          setThinkingLevel(parsed);
-                          setGeminiThinkingLevel(parsed);
+                          const validated = validateThinkingLevel(e.target.value);
+                          setThinkingLevel(validated);
+                          setGeminiThinkingLevel(validated);
                         }}
                         className="w-full bg-zinc-900 border border-zinc-800 text-white rounded-xl h-11 px-3 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500/40"
                       >
-                        <option value="low">low</option>
-                        <option value="medium">medium</option>
-                        <option value="high">high</option>
+                        <option value="LOW">LOW</option>
+                        <option value="MEDIUM">MEDIUM</option>
+                        <option value="HIGH">HIGH</option>
                       </select>
                       <p className="text-[10px] text-zinc-500 mt-1">
-                        Controls the model&apos;s thinking level (<code className="text-zinc-400">low</code>, <code className="text-zinc-400">medium</code>, <code className="text-zinc-400">high</code>) sent in <code className="text-zinc-400">thinking_config</code> during Live API WebSocket setup.
+                        Required for <code className="text-zinc-400">gemini-3.8-live-extended-thinking</code>. Sent in <code className="text-zinc-400">setup.generationConfig.thinkingConfig.thinkingLevel</code> (<code className="text-zinc-400">LOW</code>, <code className="text-zinc-400">MEDIUM</code>, <code className="text-zinc-400">HIGH</code>).
                       </p>
                     </div>
                   )}

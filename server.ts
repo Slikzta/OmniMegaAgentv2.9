@@ -109,6 +109,7 @@ async function startServer() {
         name: "Google Gemini",
         selectedModel: store.configs.gemini?.selectedModel || "gemini-3.5-flash-lite",
         customModel: (store.configs.gemini as any)?.customModel || "",
+        thinkingLevel: (store.configs.gemini as any)?.thinkingLevel || undefined,
         hasKey: Boolean(store.configs.gemini?.apiKey || process.env.GEMINI_API_KEY),
         isEnvKey: Boolean(!store.configs.gemini?.apiKey && process.env.GEMINI_API_KEY),
         contentCapability: PROVIDER_CONTENT_CAPABILITIES.gemini,
@@ -206,7 +207,7 @@ async function startServer() {
   app.post(["/api/providers/config", "/api/providers/save"], (req, res) => {
     const sId = getClientSessionId(req);
     const store = getSessionStore(sId);
-    const { activeProvider, providerId, apiKey, model, customModel, baseUrl } = req.body;
+    const { activeProvider, providerId, apiKey, model, customModel, baseUrl, thinkingLevel } = req.body;
 
     if (activeProvider && ["gemini", "openai", "anthropic", "custom", "ollama"].includes(activeProvider)) {
       (serverProviderStore[sId] as any)._activeProvider = activeProvider;
@@ -216,6 +217,7 @@ async function startServer() {
       if (model !== undefined) store.configs[providerId].selectedModel = model;
       if (customModel !== undefined) (store.configs[providerId] as any).customModel = customModel;
       if (baseUrl !== undefined) store.configs[providerId].baseUrl = baseUrl;
+      if (thinkingLevel !== undefined) (store.configs[providerId] as any).thinkingLevel = thinkingLevel;
       if (apiKey !== undefined && apiKey.trim() !== "") {
         store.configs[providerId].apiKey = apiKey.trim();
       }
@@ -228,12 +230,13 @@ async function startServer() {
   app.post(["/api/providers/test", "/api/providers/test-connection"], async (req, res) => {
     const sId = getClientSessionId(req);
     const store = getSessionStore(sId);
-    const { providerId, apiKey, model, baseUrl, liveWsUrl } = req.body;
+    const { providerId, apiKey, model, baseUrl, liveWsUrl, thinkingLevel } = req.body;
 
     const targetKey = apiKey || store.configs[providerId]?.apiKey || (providerId === "gemini" ? process.env.GEMINI_API_KEY : "");
     const targetModel = model || store.configs[providerId]?.selectedModel;
     const targetBaseUrl = baseUrl || store.configs[providerId]?.baseUrl;
     const targetLiveWsUrl = liveWsUrl || (providerId === "gemini" ? store.configs[providerId]?.baseUrl : undefined);
+    const targetThinkingLevel = thinkingLevel !== undefined ? thinkingLevel : (store.configs[providerId] as any)?.thinkingLevel;
 
     const startTime = Date.now();
 
@@ -249,6 +252,7 @@ async function startServer() {
             apiKey: targetKey,
             model: targetModel || "gemini-3.8-live",
             liveWsUrl: targetLiveWsUrl,
+            ...(targetThinkingLevel !== undefined ? { thinkingLevel: targetThinkingLevel } : {}),
           });
           return res.status(liveResult.success ? 200 : 400).json(liveResult);
         }

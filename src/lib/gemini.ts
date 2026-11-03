@@ -1,5 +1,12 @@
 import { GoogleGenAI, Modality, Type } from "@google/genai";
-import { buildLiveThinkingConfig } from './persona';
+import {
+  ThinkingLevel,
+  isGeminiLiveExtendedThinkingModel,
+  validateThinkingLevel,
+  getStoredGeminiThinkingLevel,
+} from './persona';
+
+export { isGeminiLiveExtendedThinkingModel };
 
 export const getGeminiApiKey = (): string => {
   return (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : '') || '';
@@ -51,13 +58,40 @@ export function isGeminiLiveModel(model?: string): boolean {
 export async function testGeminiLiveWebSocket(params: {
   apiKey: string;
   model: string;
+  thinkingLevel?: ThinkingLevel | string | null;
   liveWsUrl?: string;
   timeoutMs?: number;
 }): Promise<{ success: boolean; latencyMs: number; message?: string; error?: string }> {
   const startTime = Date.now();
   const timeoutMs = params.timeoutMs ?? 10000;
-  const targetModel = params.model || 'gemini-3.8-live';
+  const rawModel = (params.model ?? '').trim();
+  if (!rawModel) {
+    return {
+      success: false,
+      latencyMs: 0,
+      error: 'Live model identifier must be specified before connecting.',
+    };
+  }
+  const targetModel = rawModel;
   const formattedModel = targetModel.startsWith('models/') ? targetModel : `models/${targetModel}`;
+  const isExtendedThinking = isGeminiLiveExtendedThinkingModel(formattedModel);
+
+  let validatedThinkingLevel: ThinkingLevel | undefined = undefined;
+  if (isExtendedThinking) {
+    const rawLevel =
+      'thinkingLevel' in params
+        ? params.thinkingLevel
+        : getStoredGeminiThinkingLevel();
+    try {
+      validatedThinkingLevel = validateThinkingLevel(rawLevel);
+    } catch (err: any) {
+      return {
+        success: false,
+        latencyMs: 0,
+        error: err?.message || 'Code 007: The thinking level must be specified for this model.',
+      };
+    }
+  }
 
   const baseEndpoint = (params.liveWsUrl && params.liveWsUrl.trim())
     ? params.liveWsUrl.trim()
@@ -117,13 +151,26 @@ export async function testGeminiLiveWebSocket(params: {
       ws = new WebSocketClass(wsUrl);
 
       ws.onopen = () => {
-        // Send Gemini Live BidiGenerateContent setup payload
+        const generationConfig: {
+          responseModalities: string[];
+          thinkingConfig?: {
+            thinkingLevel: ThinkingLevel;
+          };
+        } = {
+          responseModalities: ["AUDIO"],
+          ...(isExtendedThinking && validatedThinkingLevel
+            ? {
+                thinkingConfig: {
+                  thinkingLevel: validatedThinkingLevel,
+                },
+              }
+            : {}),
+        };
+
         const setupMessage = {
           setup: {
             model: formattedModel,
-            generationConfig: {
-              responseModalities: ["AUDIO"],
-            },
+            generationConfig,
             outputAudioTranscription: {},
           },
         };
@@ -155,11 +202,11 @@ export async function testGeminiLiveWebSocket(params: {
           }
 
           const parsed = JSON.parse(dataStr);
-          if (parsed.setupComplete !== undefined || parsed.serverContent !== undefined || parsed.toolCall !== undefined) {
+          if (!parsed || typeof parsed !== 'object') {
             finish({
-              success: true,
+              success: false,
               latencyMs,
-              message: `Successfully connected to Gemini Live (${targetModel}) via WebSocket (setup acknowledged in ${latencyMs}ms).`,
+              error: 'Received invalid server response payload from Gemini Live WebSocket.',
             });
             return;
           }
@@ -174,16 +221,25 @@ export async function testGeminiLiveWebSocket(params: {
             return;
           }
 
+          if (parsed.setupComplete !== undefined || parsed.serverContent !== undefined || parsed.toolCall !== undefined) {
+            finish({
+              success: true,
+              latencyMs,
+              message: `Successfully connected to Gemini Live (${targetModel}) via WebSocket (setup acknowledged in ${latencyMs}ms).`,
+            });
+            return;
+          }
+
           finish({
-            success: true,
+            success: false,
             latencyMs,
-            message: `Successfully connected to Gemini Live (${targetModel}) via WebSocket.`,
+            error: `Unrecognized Gemini Live handshake response (missing setupComplete): ${dataStr.slice(0, 160)}`,
           });
-        } catch (_) {
+        } catch (parseErr: any) {
           finish({
-            success: true,
+            success: false,
             latencyMs,
-            message: `Connected to Gemini Live WebSocket (${targetModel}).`,
+            error: `Invalid JSON response from Gemini Live WebSocket: ${parseErr?.message || String(parseErr)}`,
           });
         }
       };
@@ -226,7 +282,7 @@ export async function streamGeminiLiveWebSocket(params: {
   messages: Array<{ role: string; content: string }>;
   systemInstruction?: string;
   liveWsUrl?: string;
-  thinkingLevel?: string;
+  thinkingLevel?: string | null;
   callbacks: {
     onChunk: (text: string) => void;
     onAudio?: (base64Audio: string) => void;
@@ -236,8 +292,28 @@ export async function streamGeminiLiveWebSocket(params: {
     onError: (err: Error) => void;
   };
 }): Promise<() => void> {
-  const targetModel = params.model || 'gemini-3.8-live';
+  const rawModel = (params.model ?? '').trim();
+  if (!rawModel) {
+    params.callbacks.onError(new Error('Live model identifier must be specified before connecting.'));
+    return () => {};
+  }
+  const targetModel = rawModel;
   const formattedModel = targetModel.startsWith('models/') ? targetModel : `models/${targetModel}`;
+  const isExtendedThinking = isGeminiLiveExtendedThinkingModel(formattedModel);
+
+  let validatedThinkingLevel: ThinkingLevel | undefined = undefined;
+  if (isExtendedThinking) {
+    const rawLevel =
+      'thinkingLevel' in params
+        ? params.thinkingLevel
+        : getStoredGeminiThinkingLevel();
+    try {
+      validatedThinkingLevel = validateThinkingLevel(rawLevel);
+    } catch (err: any) {
+      params.callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+      return () => {};
+    }
+  }
 
   const baseEndpoint = (params.liveWsUrl && params.liveWsUrl.trim())
     ? params.liveWsUrl.trim()
@@ -257,6 +333,7 @@ export async function streamGeminiLiveWebSocket(params: {
 
   let ws: any = null;
   let isDone = false;
+  let setupCompleteReceived = false;
   let receivedAnyText = false;
 
   const closeWs = () => {
@@ -277,16 +354,20 @@ export async function streamGeminiLiveWebSocket(params: {
     ws = new WebSocketClass(wsUrl);
 
     ws.onopen = () => {
-      const thinkingConfigObj = buildLiveThinkingConfig(params.thinkingLevel);
+      const generationConfig: Record<string, any> = {
+        responseModalities: ["AUDIO"],
+        ...(isExtendedThinking && validatedThinkingLevel
+          ? {
+              thinkingConfig: {
+                thinkingLevel: validatedThinkingLevel,
+              },
+            }
+          : {}),
+      };
       const setupMessage: any = {
         setup: {
           model: formattedModel,
-          thinking_config: thinkingConfigObj,
-          generationConfig: {
-            responseModalities: ["AUDIO"],
-            thinking_config: thinkingConfigObj,
-            thinkingConfig: thinkingConfigObj,
-          },
+          generationConfig,
           outputAudioTranscription: {},
         },
       };
@@ -323,7 +404,18 @@ export async function streamGeminiLiveWebSocket(params: {
 
         const parsed = JSON.parse(dataStr);
 
+        if (parsed.error) {
+          const errMsg = parsed.error.message || JSON.stringify(parsed.error);
+          if (!isDone) {
+            isDone = true;
+            params.callbacks.onError(new Error(`Gemini Live WebSocket error: ${errMsg}`));
+            closeWs();
+          }
+          return;
+        }
+
         if (parsed.setupComplete !== undefined) {
+          setupCompleteReceived = true;
           const turns = params.messages.map((m) => ({
             role: m.role === 'assistant' || m.role === 'model' ? 'model' : 'user',
             parts: [{ text: m.content || '' }],
@@ -335,16 +427,6 @@ export async function streamGeminiLiveWebSocket(params: {
             },
           };
           ws.send(JSON.stringify(clientContentMessage));
-          return;
-        }
-
-        if (parsed.error) {
-          const errMsg = parsed.error.message || JSON.stringify(parsed.error);
-          if (!isDone) {
-            isDone = true;
-            params.callbacks.onError(new Error(`Gemini Live WebSocket error: ${errMsg}`));
-            closeWs();
-          }
           return;
         }
 
@@ -398,7 +480,13 @@ export async function streamGeminiLiveWebSocket(params: {
       console.warn(`[streamGeminiLiveWebSocket] Closed (code ${event.code}: ${event.reason || 'connection closed'})`);
       if (!isDone) {
         isDone = true;
-        if (receivedAnyText) {
+        if (!setupCompleteReceived) {
+          let errorMsg = `Gemini Live WebSocket closed before setupComplete (code ${event.code}: ${event.reason || 'connection closed'}).`;
+          if (event.code === 1007) {
+            errorMsg = `Gemini Live rejected configuration (code 1007: ${event.reason || 'invalid setup payload'}).`;
+          }
+          params.callbacks.onError(new Error(errorMsg));
+        } else if (receivedAnyText) {
           params.callbacks.onDone();
         } else if (event.code !== 1000) {
           let errorMsg = `Gemini Live WebSocket closed (code ${event.code}: ${event.reason || 'connection closed'}).`;

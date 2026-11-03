@@ -53,7 +53,15 @@ import {
   getAudioOutputMode,
   setAudioOutputMode,
   detectConnectedHeadphones,
-  STORAGE_KEY_AUDIO_OUTPUT_MODE
+  STORAGE_KEY_AUDIO_OUTPUT_MODE,
+  type ThinkingLevel,
+  VALID_THINKING_LEVELS,
+  getGeminiThinkingLevel,
+  getStoredGeminiThinkingLevel,
+  setGeminiThinkingLevel,
+  validateThinkingLevel,
+  isGeminiLiveExtendedThinkingModel,
+  STORAGE_KEY_GEMINI_THINKING_LEVEL
 } from '../lib/persona';
 import {
   detectTranscriptLanguageMismatch,
@@ -426,6 +434,11 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const [customVoiceModel, setCustomVoiceModel] = useState<string>(() => {
     return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_voice_custom_model')) || '';
   });
+  const [thinkingLevel, setThinkingLevelState] = useState<ThinkingLevel>(() => getGeminiThinkingLevel());
+  const thinkingLevelRef = useRef<ThinkingLevel>(thinkingLevel);
+  useEffect(() => {
+    thinkingLevelRef.current = thinkingLevel;
+  }, [thinkingLevel]);
   const [liveWsEndpoint, setLiveWsEndpoint] = useState<string>(() => {
     return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_voice_endpoint')) || DEFAULT_LIVE_WEBSOCKET_URL;
   });
@@ -1260,7 +1273,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     restartLiveSessionIfActive();
   };
 
-  // Sync voice model and live endpoint to localStorage
+  // Sync voice model, thinking level, and live endpoint with localStorage
   useEffect(() => {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('sierra_live_voice_model', voiceModel);
@@ -1270,8 +1283,34 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         localStorage.removeItem('sierra_live_voice_custom_model');
       }
       localStorage.setItem('sierra_live_voice_endpoint', liveWsEndpoint.trim() || DEFAULT_LIVE_WEBSOCKET_URL);
+      const effectiveModel = customVoiceModel.trim() || voiceModel;
+      if (isGeminiLiveExtendedThinkingModel(effectiveModel)) {
+        setGeminiThinkingLevel(thinkingLevel);
+      }
     }
-  }, [voiceModel, customVoiceModel, liveWsEndpoint]);
+  }, [voiceModel, customVoiceModel, liveWsEndpoint, thinkingLevel]);
+
+  useEffect(() => {
+    const syncFromSettings = () => {
+      if (typeof localStorage === 'undefined') return;
+      const savedModel = localStorage.getItem('sierra_live_voice_model');
+      if (savedModel && savedModel !== voiceModel) {
+        setVoiceModel(savedModel);
+      }
+      const savedLevel = getStoredGeminiThinkingLevel();
+      if (savedLevel && savedLevel !== thinkingLevelRef.current) {
+        setThinkingLevelState(savedLevel);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('omni_providers_updated', syncFromSettings);
+      window.addEventListener('storage', syncFromSettings);
+      return () => {
+        window.removeEventListener('omni_providers_updated', syncFromSettings);
+        window.removeEventListener('storage', syncFromSettings);
+      };
+    }
+  }, [voiceModel]);
 
   const persistVoiceMessage = async (sender: 'user' | 'sierra', text: string) => {
     if (!text.trim() || !user || !db) return;
@@ -1785,17 +1824,23 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
     const lang = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
     const derivedLocale = deriveLanguageCodeFromAccent(liveCfg.accent, lang);
-    return `${targetModel}:${activeMode}:${identity}:${activePersona}:${liveCfg.voiceId}:${liveCfg.accent}:${liveCfg.tone}:${derivedLocale}:${customDirectives}:${endpoint}`;
+    const thinkingPart = isGeminiLiveExtendedThinkingModel(targetModel)
+      ? (getStoredGeminiThinkingLevel() ?? thinkingLevelRef.current)
+      : 'none';
+    return `${targetModel}:${thinkingPart}:${activeMode}:${identity}:${activePersona}:${liveCfg.voiceId}:${liveCfg.accent}:${liveCfg.tone}:${derivedLocale}:${customDirectives}:${endpoint}`;
   };
 
   const ensureLiveWebSocket = async (model: string): Promise<any> => {
-    const targetModel = model || 'gemini-3.8-live';
+    const targetModel = (model || '').trim();
+    if (!targetModel) {
+      throw new Error('Live model identifier must be specified before connecting.');
+    }
     const baseEndpoint = (liveWsEndpoint && liveWsEndpoint.trim())
       ? liveWsEndpoint.trim()
       : (typeof localStorage !== 'undefined' ? localStorage.getItem('sierra_live_voice_endpoint') || DEFAULT_LIVE_WEBSOCKET_URL : DEFAULT_LIVE_WEBSOCKET_URL);
     const currentFingerprint = getLiveVoiceConfigFingerprint(targetModel, baseEndpoint);
 
-    // If configuration changed (e.g. content mode or persona was switched), close cached connection
+    // If configuration changed (e.g. content mode, thinking level, or persona was switched), close cached connection
     if (liveWsRef.current && liveWsConfigFingerprintRef.current && liveWsConfigFingerprintRef.current !== currentFingerprint) {
       addDebugLog('LiveWS:ConfigChange', `Live session configuration changed (${liveWsConfigFingerprintRef.current} -> ${currentFingerprint}). Resetting cached WebSocket.`);
       try {
@@ -1828,20 +1873,42 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           throw new Error("Gemini API key is required for Live Voice. Please configure your key in Settings.");
         }
 
+        const formattedModel = targetModel.startsWith('models/') ? targetModel : `models/${targetModel}`;
+        const isExtendedThinking = isGeminiLiveExtendedThinkingModel(formattedModel);
+
+        // Validate model and (for Extended Thinking) thinking level BEFORE opening WebSocket
+        const activeMode = getContentMode();
+        const identity = getActiveIdentity();
+        const activePersonaId = getActivePersonaId();
+        const activeLanguage = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
+        const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
+        const effectiveThinkingLevel = isExtendedThinking
+          ? validateThinkingLevel(getStoredGeminiThinkingLevel() ?? thinkingLevelRef.current)
+          : undefined;
+
+        const preValidatedSetup = resolveAndBuildLiveSetupPayload({
+          model: formattedModel,
+          identity,
+          personaId: activePersonaId,
+          contentMode: activeMode,
+          languageCode: activeLanguage,
+          customDirectives,
+          audioOutputMode: audioOutputModeRef.current,
+          ...(isExtendedThinking ? { thinkingLevel: effectiveThinkingLevel } : {}),
+        });
+
         let wsUrl = baseEndpoint;
         if (!wsUrl.includes('key=')) {
           const sep = wsUrl.includes('?') ? '&' : '?';
           wsUrl = `${wsUrl}${sep}key=${encodeURIComponent(apiKey)}`;
         }
 
-        const formattedModel = targetModel.startsWith('models/') ? targetModel : `models/${targetModel}`;
-
         const WebSocketClass = typeof WebSocket !== 'undefined' ? WebSocket : (globalThis as any).WebSocket;
         if (!WebSocketClass) {
           throw new Error("WebSocket API is not supported in this environment");
         }
 
-        addDebugLog('LiveWS:Connect', `Connecting to Gemini Live WebSocket: ${baseEndpoint} (model: ${formattedModel})`);
+        addDebugLog('LiveWS:Connect', `Connecting to Gemini Live WebSocket: ${baseEndpoint} (model: ${formattedModel}${isExtendedThinking ? `, thinkingLevel: ${effectiveThinkingLevel}` : ''})`);
         console.log(`[LiveWS:Connect] Connecting to ${baseEndpoint} with model ${formattedModel}`);
 
         const ws = new WebSocketClass(wsUrl);
@@ -1856,13 +1923,6 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
           liveWsConfigFingerprintRef.current = currentFingerprint;
 
-          const activeMode = getContentMode();
-          const identity = getActiveIdentity();
-          const activePersonaId = getActivePersonaId();
-          const activeLanguage = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) || 'en-US';
-          const customDirectives = (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
-
-          // Resolve Live voice strictly from saved Live voice config for current identity + persona
           const {
             setupMessage: resolvedSetup,
             savedConfigVoice,
@@ -1871,15 +1931,23 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
             selectedGender,
             resolvedVoiceGender,
             liveConfig: liveCfg,
-          } = resolveAndBuildLiveSetupPayload({
-            model: formattedModel,
-            identity,
-            personaId: activePersonaId,
-            contentMode: activeMode,
-            languageCode: activeLanguage,
-            customDirectives,
-            audioOutputMode: audioOutputModeRef.current,
-          });
+          } = preValidatedSetup;
+
+          const setupMessage = {
+            setup: {
+              ...resolvedSetup.setup,
+              generationConfig: {
+                ...resolvedSetup.setup.generationConfig,
+                responseModalities: ["AUDIO"],
+                ...(resolvedSetup.setup.generationConfig.thinkingConfig
+                  ? { thinkingConfig: resolvedSetup.setup.generationConfig.thinkingConfig }
+                  : {}),
+              },
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+            },
+          };
+
           setSelectedVoice(activeVoice);
           setSelectedLanguage(resolvedLanguageCode);
 
@@ -1895,30 +1963,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           addDebugLog('VoiceStyle', `[VoiceStyle] ${voiceStyleDirective.replace(/\n+/g, ' ')}`);
           console.log(`[VoiceStyle] ${voiceStyleDirective.replace(/\n+/g, ' ')}`);
 
-          const systemInstructionText = resolvedSetup.setup.systemInstruction.parts[0]?.text || '';
-          const setupMessage = {
-            setup: {
-              ...resolvedSetup.setup,
-              thinking_config: resolvedSetup.setup.thinking_config,
-              generationConfig: {
-                ...resolvedSetup.setup.generationConfig,
-                responseModalities: ["AUDIO"],
-                thinking_config: resolvedSetup.setup.thinking_config,
-                thinkingConfig: resolvedSetup.setup.thinking_config,
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: {
-                      voiceName: activeVoice,
-                    },
-                  },
-                  languageCode: resolvedLanguageCode,
-                },
-              },
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              realtimeInputConfig: resolvedSetup.setup.realtimeInputConfig,
-            },
-          };
+          const systemInstructionText = setupMessage.setup.systemInstruction.parts[0]?.text || '';
           addDebugLog(
             'LiveWS:SpeechConfig',
             `[LiveWS:SpeechConfig] speechConfig=${JSON.stringify({
@@ -2330,9 +2375,19 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               addDebugLog('LiveWS:APIError', `Server API error: ${errMsg}`);
               addDebugLog('Diag', `[Diag] LiveWS:APIError: ${errMsg}`);
               console.error("[LiveWS] Server error:", errMsg);
+              liveWsReadyRef.current = false;
               isRespondingRef.current = false;
               toast.error(`Gemini Live: ${errMsg}`);
               setConnectionError(`Gemini Live: ${errMsg}`);
+              if (!setupResolved) {
+                setupResolved = true;
+                liveWsConnectPromiseRef.current = null;
+                try {
+                  ws.close();
+                } catch (_) {}
+                liveWsRef.current = null;
+                reject(new Error(`Gemini Live: ${errMsg}`));
+              }
             }
           } catch (parseErr: any) {
             console.warn("[LiveWS] Message parse exception:", parseErr);
@@ -4369,7 +4424,8 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
             </div>
             <div className="flex items-center gap-1.5">
               <span className="text-[9px] font-mono text-zinc-400">
-                {customVoiceModel.trim() || voiceModel} • {selectedVoice}
+                {customVoiceModel.trim() || voiceModel}
+                {isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) ? ` (${thinkingLevel})` : ''} • {selectedVoice}
               </span>
               <ChevronDown className={cn("w-3 h-3 text-zinc-500 transition-transform duration-200", isConfigExpanded ? "rotate-180" : "")} />
             </div>
@@ -4408,6 +4464,35 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                   />
                 </div>
               </div>
+
+              {isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) && (
+                <div>
+                  <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
+                    Thinking Level (Extended Thinking)
+                  </label>
+                  <div className="grid grid-cols-3 gap-1" data-testid="live-voice-thinking-level-selector">
+                    {VALID_THINKING_LEVELS.map((lvl) => (
+                      <button
+                        key={lvl}
+                        type="button"
+                        disabled={isActive}
+                        onClick={() => {
+                          const validated = setGeminiThinkingLevel(lvl);
+                          setThinkingLevelState(validated);
+                        }}
+                        className={cn(
+                          "py-1 rounded-md text-[10px] font-semibold uppercase tracking-wider border transition-all",
+                          thinkingLevel === lvl
+                            ? "bg-purple-600/30 border-purple-500 text-purple-200"
+                            : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                        )}
+                      >
+                        {lvl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">

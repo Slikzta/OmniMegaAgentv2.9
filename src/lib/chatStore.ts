@@ -5,6 +5,8 @@ import {
   STORAGE_KEY_CONVERSATION_SUMMARIES,
   MAX_CONVERSATION_SUMMARIES,
   ConversationSummary,
+  isValidThinkingLevel,
+  setGeminiThinkingLevel,
 } from './persona';
 
 export interface ChatSessionMeta {
@@ -251,6 +253,8 @@ export interface LocalBackupPayload {
     contentMode?: string | null;
     customDirectives?: string | null;
     liveVoiceModel?: string | null;
+    liveVoiceCustomModel?: string | null;
+    geminiThinkingLevel?: string | null;
     liveLanguage?: string | null;
     voiceProvider?: string | null;
     bargeInSensitivity?: string | null;
@@ -335,6 +339,8 @@ export function exportLocalBackupData(): string {
       contentMode: localStorage.getItem('sierra_content_mode'),
       customDirectives: localStorage.getItem('sierra_custom_directives'),
       liveVoiceModel: localStorage.getItem('sierra_live_voice_model'),
+      liveVoiceCustomModel: localStorage.getItem('sierra_live_voice_custom_model'),
+      geminiThinkingLevel: localStorage.getItem('sierra_gemini_thinking_level'),
       liveLanguage: localStorage.getItem('sierra_live_language'),
       voiceProvider: localStorage.getItem('sierra_voice_provider'),
       bargeInSensitivity: localStorage.getItem('sierra_bargein_sensitivity'),
@@ -442,6 +448,18 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
       }
       if (typeof prefs.liveVoiceModel === 'string') {
         localStorage.setItem('sierra_live_voice_model', prefs.liveVoiceModel);
+        configsCount++;
+      }
+      if (typeof prefs.liveVoiceCustomModel === 'string') {
+        if (prefs.liveVoiceCustomModel.trim()) {
+          localStorage.setItem('sierra_live_voice_custom_model', prefs.liveVoiceCustomModel.trim());
+        } else {
+          localStorage.removeItem('sierra_live_voice_custom_model');
+        }
+        configsCount++;
+      }
+      if (typeof prefs.geminiThinkingLevel === 'string' && isValidThinkingLevel(prefs.geminiThinkingLevel)) {
+        setGeminiThinkingLevel(prefs.geminiThinkingLevel);
         configsCount++;
       }
       if (typeof prefs.liveLanguage === 'string') {

@@ -7,7 +7,7 @@ android {
         applicationId "com.sierra.omniagent"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        def baseVersionCode = 100
+        def baseVersionCode = 101
         def buildNumber = System.getenv("GITHUB_RUN_NUMBER") ? Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER")) : 1
         versionCode baseVersionCode + buildNumber
         versionName "1.0"

@@ -513,6 +513,7 @@ test("Live Voice Model Test-Connection & BidiGenerateContent WebSocket Pipeline"
     const resultThinking = await testGeminiLiveWebSocket({
       apiKey: "test-api-key-12345",
       model: "gemini-3.8-live-extended-thinking",
+      thinkingLevel: "MEDIUM",
       timeoutMs: 1000,
     });
     assert.strictEqual(resultThinking.success, true);
@@ -521,6 +522,9 @@ test("Live Voice Model Test-Connection & BidiGenerateContent WebSocket Pipeline"
         model: "models/gemini-3.8-live-extended-thinking",
         generationConfig: {
           responseModalities: ["AUDIO"],
+          thinkingConfig: {
+            thinkingLevel: "MEDIUM",
+          },
         },
         outputAudioTranscription: {},
       },
@@ -2919,67 +2923,349 @@ test("Live System Prompt Anti-Drift Rule in Tyler and Sierra Persona Directives"
   );
 });
 
-test("Google Gemini Thinking Level Dropdown and Live API WebSocket thinking_config Setup", async () => {
+test("Gemini Live Extended Thinking Error 007 Fix & Regression Suite (LOW, MEDIUM, HIGH)", async () => {
   const fs = await import("fs");
   const path = await import("path");
   const settingsCode = fs.readFileSync(
     path.resolve(process.cwd(), "src/components/Settings.tsx"),
     "utf8"
   );
+  const liveVoiceCode = fs.readFileSync(
+    path.resolve(process.cwd(), "src/components/LiveVoice.tsx"),
+    "utf8"
+  );
 
-  // 1. Verify UI dropdown labeled "Thinking Level" with options "low", "medium", and "high"
+  // 1. Verify UI dropdown labeled "Thinking Level" with uppercase options LOW, MEDIUM, HIGH
+  //    scoped exclusively to isGeminiLiveExtendedThinkingModel
   assert.strictEqual(
     settingsCode.includes("Thinking Level"),
     true,
     "Settings.tsx must contain 'Thinking Level' label"
   );
   assert.strictEqual(
-    settingsCode.includes('<option value="low">low</option>'),
+    settingsCode.includes("isGeminiLiveExtendedThinkingModel("),
     true,
-    "Settings.tsx must have 'low' option"
+    "Settings.tsx must scope Thinking Level selector exclusively to Extended Thinking model"
   );
   assert.strictEqual(
-    settingsCode.includes('<option value="medium">medium</option>'),
+    settingsCode.includes('<option value="LOW">LOW</option>'),
     true,
-    "Settings.tsx must have 'medium' option"
+    "Settings.tsx must have 'LOW' option"
   );
   assert.strictEqual(
-    settingsCode.includes('<option value="high">high</option>'),
+    settingsCode.includes('<option value="MEDIUM">MEDIUM</option>'),
     true,
-    "Settings.tsx must have 'high' option"
+    "Settings.tsx must have 'MEDIUM' option"
+  );
+  assert.strictEqual(
+    settingsCode.includes('<option value="HIGH">HIGH</option>'),
+    true,
+    "Settings.tsx must have 'HIGH' option"
+  );
+  assert.strictEqual(
+    liveVoiceCode.includes("isGeminiLiveExtendedThinkingModel("),
+    true,
+    "LiveVoice.tsx must scope Thinking Level selector exclusively to Extended Thinking model"
   );
 
-  // 2. Verify Live API WebSocket setup includes parsed value in thinking_config
   const {
     parseThinkingLevel,
+    validateThinkingLevel,
     setGeminiThinkingLevel,
     getGeminiThinkingLevel,
+    getStoredGeminiThinkingLevel,
+    isGeminiLiveExtendedThinkingModel,
     resolveAndBuildLiveSetupPayload,
+    STORAGE_KEY_GEMINI_THINKING_LEVEL,
   } = await import("../src/lib/persona");
+  const { testGeminiLiveWebSocket, streamGeminiLiveWebSocket } = await import("../src/lib/gemini");
+  const { exportLocalBackupData, importLocalBackupData } = await import("../src/lib/chatStore");
 
-  assert.strictEqual(parseThinkingLevel("low"), "low");
-  assert.strictEqual(parseThinkingLevel("MEDIUM"), "medium");
-  assert.strictEqual(parseThinkingLevel("High"), "high");
+  // 2. Verify model detection
+  assert.strictEqual(isGeminiLiveExtendedThinkingModel("gemini-3.8-live-extended-thinking"), true);
+  assert.strictEqual(isGeminiLiveExtendedThinkingModel("models/gemini-3.8-live-extended-thinking"), true);
+  assert.strictEqual(isGeminiLiveExtendedThinkingModel("gemini-3.8-live"), false);
+  assert.strictEqual(isGeminiLiveExtendedThinkingModel("models/gemini-3.8-live"), false);
 
-  for (const level of ["low", "medium", "high"] as const) {
+  // 3. Verify parsing and strict validation
+  assert.strictEqual(parseThinkingLevel("low"), "LOW");
+  assert.strictEqual(parseThinkingLevel("MEDIUM"), "MEDIUM");
+  assert.strictEqual(parseThinkingLevel("High"), "HIGH");
+  assert.strictEqual(validateThinkingLevel("LOW"), "LOW");
+  assert.strictEqual(validateThinkingLevel("MEDIUM"), "MEDIUM");
+  assert.strictEqual(validateThinkingLevel("HIGH"), "HIGH");
+  assert.throws(
+    () => validateThinkingLevel(""),
+    /Code 007/,
+    "Empty thinking level must throw Code 007 validation error"
+  );
+  assert.throws(
+    () => validateThinkingLevel(null),
+    /Code 007/,
+    "Null thinking level must throw Code 007 validation error"
+  );
+  assert.throws(
+    () => validateThinkingLevel("invalid"),
+    /Code 007/,
+    "Invalid thinking level must throw Code 007 validation error"
+  );
+
+  // 4. Test all three thinking levels (LOW, MEDIUM, HIGH) independently for Extended Thinking
+  for (const level of ["LOW", "MEDIUM", "HIGH"] as const) {
     setGeminiThinkingLevel(level);
-    assert.strictEqual(getGeminiThinkingLevel(), level);
+    assert.strictEqual(getGeminiThinkingLevel(), level, `Persisted level must be ${level}`);
+    assert.strictEqual(getStoredGeminiThinkingLevel(), level, `Stored level must be ${level}`);
 
     const payload = resolveAndBuildLiveSetupPayload({
-      model: "gemini-3.8-live",
+      model: "gemini-3.8-live-extended-thinking",
     });
 
     assert.strictEqual(payload.thinkingLevel, level);
-    assert.strictEqual(
-      payload.setupMessage.setup.thinking_config.thinking_level,
-      level,
-      `setup.thinking_config.thinking_level must be '${level}'`
+    assert.deepStrictEqual(
+      payload.setupMessage.setup.generationConfig.thinkingConfig,
+      { thinkingLevel: level },
+      `setup.generationConfig.thinkingConfig must be { thinkingLevel: "${level}" }`
     );
     assert.strictEqual(
-      payload.setupMessage.setup.generationConfig.thinking_config.thinking_level,
-      level,
-      `setup.generationConfig.thinking_config.thinking_level must be '${level}'`
+      "thinking_config" in (payload.setupMessage.setup as any),
+      false,
+      "Legacy top-level thinking_config must not be present"
     );
+    assert.strictEqual(
+      "thinking_config" in (payload.setupMessage.setup.generationConfig as any),
+      false,
+      "Legacy generationConfig.thinking_config must not be present"
+    );
+  }
+
+  // 5. Verify regular Gemini 3.8 Live sends NO thinking configuration even when a thinking level is stored
+  setGeminiThinkingLevel("HIGH");
+  const regularLivePayload = resolveAndBuildLiveSetupPayload({
+    model: "gemini-3.8-live",
+  });
+  assert.strictEqual(regularLivePayload.thinkingLevel, undefined);
+  assert.strictEqual(
+    regularLivePayload.setupMessage.setup.generationConfig.thinkingConfig,
+    undefined,
+    "Regular gemini-3.8-live must not send thinkingConfig"
+  );
+  assert.strictEqual(
+    "thinkingConfig" in regularLivePayload.setupMessage.setup.generationConfig,
+    false,
+    "Regular gemini-3.8-live generationConfig must omit thinkingConfig key completely"
+  );
+
+  // 6. Verify Extended Thinking never starts without its required thinking level
+  localStorage.removeItem(STORAGE_KEY_GEMINI_THINKING_LEVEL);
+  localStorage.removeItem("omni_providers_config");
+  assert.strictEqual(getStoredGeminiThinkingLevel(), null);
+
+  assert.throws(
+    () =>
+      resolveAndBuildLiveSetupPayload({
+        model: "gemini-3.8-live-extended-thinking",
+      }),
+    /Code 007/,
+    "Extended Thinking must refuse to build setup payload when no thinking level is configured"
+  );
+
+  setGeminiThinkingLevel("LOW");
+  assert.throws(
+    () =>
+      resolveAndBuildLiveSetupPayload({
+        model: "gemini-3.8-live-extended-thinking",
+        thinkingLevel: "" as any,
+      }),
+    /Code 007/,
+    "Extended Thinking must refuse to start when an empty thinkingLevel is passed and never silently substitute a default"
+  );
+  assert.throws(
+    () =>
+      resolveAndBuildLiveSetupPayload({
+        model: "gemini-3.8-live-extended-thinking",
+        thinkingLevel: undefined,
+      }),
+    /Code 007/,
+    "Extended Thinking must refuse to start when undefined thinkingLevel is explicitly passed"
+  );
+
+  // 7. Verify configuration persistence across restarts and backup export/import
+  for (const level of ["LOW", "MEDIUM", "HIGH"] as const) {
+    setGeminiThinkingLevel(level);
+    const exportedJson = exportLocalBackupData();
+    localStorage.removeItem(STORAGE_KEY_GEMINI_THINKING_LEVEL);
+    localStorage.removeItem("omni_providers_config");
+    assert.strictEqual(getStoredGeminiThinkingLevel(), null);
+
+    importLocalBackupData(exportedJson);
+    assert.strictEqual(
+      getStoredGeminiThinkingLevel(),
+      level,
+      `Thinking level ${level} must survive backup export/import and restart`
+    );
+    assert.strictEqual(getGeminiThinkingLevel(), level);
+  }
+
+  // 8. Verify WebSocket handshake for LOW, MEDIUM, HIGH, regular Live, premature close, and API error 007
+  const originalWebSocket = (globalThis as any).WebSocket;
+  let lastSentSetup: any = null;
+  let mockServerMode: "setupComplete" | "prematureClose" | "apiError007" | "unrecognized" = "setupComplete";
+  let socketOpenedCount = 0;
+
+  class HandshakeMockWebSocket {
+    readyState = 1;
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onerror: ((err: any) => void) | null = null;
+    onclose: ((event: { code: number; reason: string }) => void) | null = null;
+
+    constructor(_url: string) {
+      socketOpenedCount++;
+      setTimeout(() => {
+        if (this.onopen) this.onopen();
+      }, 2);
+    }
+
+    send(data: string) {
+      lastSentSetup = JSON.parse(data);
+      setTimeout(() => {
+        if (mockServerMode === "setupComplete") {
+          this.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+        } else if (mockServerMode === "prematureClose") {
+          this.readyState = 3;
+          this.onclose?.({ code: 1007, reason: "The thinking level must be specified for this model." });
+        } else if (mockServerMode === "apiError007") {
+          this.onmessage?.({
+            data: JSON.stringify({
+              error: {
+                code: 7,
+                message: "Code 007: The thinking level must be specified for this model.",
+              },
+            }),
+          });
+        } else if (mockServerMode === "unrecognized") {
+          this.onmessage?.({ data: JSON.stringify({ foo: "bar" }) });
+        }
+      }, 3);
+    }
+
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  (globalThis as any).WebSocket = HandshakeMockWebSocket;
+  try {
+    // 8a. LOW, MEDIUM, HIGH over WebSocket
+    for (const level of ["LOW", "MEDIUM", "HIGH"] as const) {
+      lastSentSetup = null;
+      mockServerMode = "setupComplete";
+      const res = await testGeminiLiveWebSocket({
+        apiKey: "test-key",
+        model: "gemini-3.8-live-extended-thinking",
+        thinkingLevel: level,
+        timeoutMs: 1000,
+      });
+      assert.strictEqual(res.success, true, `WebSocket test must succeed for level ${level}`);
+      assert.deepStrictEqual(lastSentSetup, {
+        setup: {
+          model: "models/gemini-3.8-live-extended-thinking",
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            thinkingConfig: {
+              thinkingLevel: level,
+            },
+          },
+          outputAudioTranscription: {},
+        },
+      });
+    }
+
+    // 8b. Regular gemini-3.8-live sends no thinkingConfig over WebSocket
+    lastSentSetup = null;
+    mockServerMode = "setupComplete";
+    const regRes = await testGeminiLiveWebSocket({
+      apiKey: "test-key",
+      model: "gemini-3.8-live",
+      timeoutMs: 1000,
+    });
+    assert.strictEqual(regRes.success, true);
+    assert.deepStrictEqual(lastSentSetup, {
+      setup: {
+        model: "models/gemini-3.8-live",
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+        },
+        outputAudioTranscription: {},
+      },
+    });
+
+    // 8c. Extended Thinking rejects before connecting when thinkingLevel is missing
+    const countBefore = socketOpenedCount;
+    const missingLevelRes = await testGeminiLiveWebSocket({
+      apiKey: "test-key",
+      model: "gemini-3.8-live-extended-thinking",
+      thinkingLevel: null,
+      timeoutMs: 1000,
+    });
+    assert.strictEqual(missingLevelRes.success, false);
+    assert.ok(missingLevelRes.error?.includes("Code 007"));
+    assert.strictEqual(
+      socketOpenedCount,
+      countBefore,
+      "Must not open WebSocket when Extended Thinking level is missing"
+    );
+
+    // 8d. Premature socket closure is treated as failure
+    mockServerMode = "prematureClose";
+    const closeRes = await testGeminiLiveWebSocket({
+      apiKey: "test-key",
+      model: "gemini-3.8-live-extended-thinking",
+      thinkingLevel: "LOW",
+      timeoutMs: 1000,
+    });
+    assert.strictEqual(closeRes.success, false);
+    assert.ok(closeRes.error?.includes("closed before setup completed"));
+
+    // 8e. Server API error message is treated as failure
+    mockServerMode = "apiError007";
+    const apiErrRes = await testGeminiLiveWebSocket({
+      apiKey: "test-key",
+      model: "gemini-3.8-live-extended-thinking",
+      thinkingLevel: "LOW",
+      timeoutMs: 1000,
+    });
+    assert.strictEqual(apiErrRes.success, false);
+    assert.ok(apiErrRes.error?.includes("Code 007"));
+
+    // 8f. Unrecognized payload without setupComplete is treated as failure
+    mockServerMode = "unrecognized";
+    const unrecRes = await testGeminiLiveWebSocket({
+      apiKey: "test-key",
+      model: "gemini-3.8-live",
+      timeoutMs: 1000,
+    });
+    assert.strictEqual(unrecRes.success, false);
+    assert.ok(unrecRes.error?.includes("missing setupComplete"));
+
+    // 8g. streamGeminiLiveWebSocket rejects before opening socket if Extended Thinking has no level
+    let streamError: Error | null = null;
+    await streamGeminiLiveWebSocket({
+      apiKey: "test-key",
+      model: "gemini-3.8-live-extended-thinking",
+      thinkingLevel: "",
+      messages: [{ role: "user", content: "Hi" }],
+      callbacks: {
+        onChunk: () => {},
+        onDone: () => {},
+        onError: (err) => {
+          streamError = err;
+        },
+      },
+    });
+    assert.ok(streamError !== null && (streamError as Error).message.includes("Code 007"));
+  } finally {
+    (globalThis as any).WebSocket = originalWebSocket;
   }
 
   // Allow node:test reporter to flush after all sequential tests complete

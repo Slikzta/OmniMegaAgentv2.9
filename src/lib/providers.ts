@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { Capacitor } from '@capacitor/core';
-import { isGeminiLiveModel, testGeminiLiveWebSocket, streamGeminiLiveWebSocket } from './gemini';
-import { ContentMode, SIERRA_SAFETY_SETTINGS } from './persona';
+import { isGeminiLiveModel, isGeminiLiveExtendedThinkingModel, testGeminiLiveWebSocket, streamGeminiLiveWebSocket } from './gemini';
+import { ContentMode, SIERRA_SAFETY_SETTINGS, ThinkingLevel, getStoredGeminiThinkingLevel, validateThinkingLevel } from './persona';
 import { addDebugLog } from './debugLogStore';
 
 export type ResponseSpeedLevel = 'low' | 'medium' | 'high';
@@ -219,7 +219,7 @@ export interface ProviderInfo {
   selectedModel: string;
   customModel?: string;
   baseUrl?: string;
-  thinkingLevel?: 'low' | 'medium' | 'high';
+  thinkingLevel?: ThinkingLevel;
   hasKey: boolean;
   isEnvKey?: boolean;
   contentCapability?: ProviderContentCapability;
@@ -616,7 +616,7 @@ export async function saveProviderConfig(data: {
   model?: string;
   customModel?: string;
   baseUrl?: string;
-  thinkingLevel?: 'low' | 'medium' | 'high';
+  thinkingLevel?: ThinkingLevel | string;
 }): Promise<{ success: boolean; activeProvider: string }> {
   // Always update persistent client storage cache synchronously for instant UI reactivity
   let active = 'gemini';
@@ -635,9 +635,10 @@ export async function saveProviderConfig(data: {
         if (data.customModel !== undefined) configMap[data.providerId].customModel = data.customModel;
         if (data.baseUrl !== undefined) configMap[data.providerId].baseUrl = data.baseUrl;
         if (data.thinkingLevel !== undefined) {
-          configMap[data.providerId].thinkingLevel = data.thinkingLevel;
+          const validatedLevel = validateThinkingLevel(data.thinkingLevel);
+          configMap[data.providerId].thinkingLevel = validatedLevel;
           if (data.providerId === 'gemini') {
-            localStorage.setItem('sierra_gemini_thinking_level', data.thinkingLevel);
+            localStorage.setItem('sierra_gemini_thinking_level', validatedLevel);
           }
         }
         // Save the API key to the exact same persistent on-device storage object as the other settings
@@ -687,6 +688,7 @@ export async function testProviderConnection(data: {
   model?: string;
   baseUrl?: string;
   liveWsUrl?: string;
+  thinkingLevel?: ThinkingLevel | string | null;
 }): Promise<{ success: boolean; latencyMs?: number; message?: string; error?: string }> {
   if (Capacitor.isNativePlatform()) {
     const startTime = Date.now();
@@ -701,10 +703,12 @@ export async function testProviderConnection(data: {
 
       // Live voice models require BidiGenerateContent via WebSocket
       if (isGeminiLiveModel(model)) {
+        const hasExplicitLevel = 'thinkingLevel' in data;
         return await testGeminiLiveWebSocket({
           apiKey: effectiveKey,
           model,
           liveWsUrl: data.liveWsUrl,
+          ...(hasExplicitLevel ? { thinkingLevel: data.thinkingLevel } : {}),
         });
       }
 
@@ -813,10 +817,12 @@ export async function testProviderConnection(data: {
     return json;
   } catch (err: any) {
     if (data.providerId === 'gemini' && isGeminiLiveModel(data.model) && data.apiKey?.trim()) {
+      const hasExplicitLevel = 'thinkingLevel' in data;
       return await testGeminiLiveWebSocket({
         apiKey: data.apiKey.trim(),
         model: data.model || 'gemini-3.8-live',
         liveWsUrl: data.liveWsUrl,
+        ...(hasExplicitLevel ? { thinkingLevel: data.thinkingLevel } : {}),
       });
     }
     return {
@@ -867,12 +873,14 @@ export async function streamChat(
 
     if (effectiveKey) {
       let cancelLiveWs: (() => void) | null = null;
+      const isExtThinking = isGeminiLiveExtendedThinkingModel(requestedModel);
       streamGeminiLiveWebSocket({
         apiKey: effectiveKey,
         model: requestedModel,
         messages: params.messages.map(m => ({ role: m.role, content: m.content || '' })),
         systemInstruction: params.systemInstruction,
         liveWsUrl: customWsUrl,
+        ...(isExtThinking ? { thinkingLevel: getStoredGeminiThinkingLevel() } : {}),
         callbacks: {
           onChunk: callbacks.onChunk,
           onMetadata: callbacks.onMetadata,

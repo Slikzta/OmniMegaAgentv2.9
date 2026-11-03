@@ -1030,64 +1030,98 @@ export async function detectConnectedHeadphones(): Promise<boolean> {
   }
 }
 
-export type ThinkingLevel = 'low' | 'medium' | 'high';
+export type ThinkingLevel = 'LOW' | 'MEDIUM' | 'HIGH';
+export const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ['LOW', 'MEDIUM', 'HIGH'] as const;
 export const STORAGE_KEY_GEMINI_THINKING_LEVEL = 'sierra_gemini_thinking_level';
 
-export function parseThinkingLevel(value?: string | null): ThinkingLevel {
-  const normalized = (value || '').trim().toLowerCase();
-  if (normalized === 'low' || normalized === 'medium' || normalized === 'high') {
-    return normalized;
-  }
-  return 'medium';
+export function isGeminiLiveExtendedThinkingModel(model?: string | null): boolean {
+  if (!model) return false;
+  const m = model.toLowerCase().trim();
+  return (
+    m === 'gemini-3.8-live-extended-thinking' ||
+    m === 'models/gemini-3.8-live-extended-thinking' ||
+    m.includes('live-extended-thinking')
+  );
 }
 
-export function getGeminiThinkingLevel(): ThinkingLevel {
+export function isValidThinkingLevel(value?: unknown): value is ThinkingLevel {
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toUpperCase();
+  return normalized === 'LOW' || normalized === 'MEDIUM' || normalized === 'HIGH';
+}
+
+export function validateThinkingLevel(value?: unknown): ThinkingLevel {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error('Code 007: The thinking level must be specified for this model.');
+  }
+  const normalized = value.trim().toUpperCase();
+  if (normalized === 'LOW' || normalized === 'MEDIUM' || normalized === 'HIGH') {
+    return normalized;
+  }
+  throw new Error(`Code 007: Invalid thinking level "${value}". Must be LOW, MEDIUM, or HIGH.`);
+}
+
+export function parseThinkingLevel(value?: string | null): ThinkingLevel {
+  if (typeof value === 'string') {
+    const normalized = value.trim().toUpperCase();
+    if (normalized === 'LOW' || normalized === 'MEDIUM' || normalized === 'HIGH') {
+      return normalized;
+    }
+  }
+  return 'MEDIUM';
+}
+
+export function getStoredGeminiThinkingLevel(): ThinkingLevel | null {
   if (typeof localStorage !== 'undefined') {
     const direct = localStorage.getItem(STORAGE_KEY_GEMINI_THINKING_LEVEL);
-    if (direct) {
-      return parseThinkingLevel(direct);
+    if (direct !== null) {
+      if (isValidThinkingLevel(direct)) {
+        return direct.trim().toUpperCase() as ThinkingLevel;
+      }
+      return null;
     }
     try {
       const rawCfg = localStorage.getItem('omni_providers_config');
       if (rawCfg) {
         const parsed = JSON.parse(rawCfg);
-        if (parsed?.gemini?.thinkingLevel) {
-          return parseThinkingLevel(parsed.gemini.thinkingLevel);
+        if (parsed?.gemini && 'thinkingLevel' in parsed.gemini) {
+          if (isValidThinkingLevel(parsed.gemini.thinkingLevel)) {
+            return parsed.gemini.thinkingLevel.trim().toUpperCase() as ThinkingLevel;
+          }
+          return null;
         }
       }
     } catch {}
   }
-  return 'medium';
+  return null;
+}
+
+export function getGeminiThinkingLevel(): ThinkingLevel {
+  return getStoredGeminiThinkingLevel() ?? 'MEDIUM';
 }
 
 export function setGeminiThinkingLevel(level?: string | null): ThinkingLevel {
-  const parsed = parseThinkingLevel(level);
+  const validated = validateThinkingLevel(level);
   if (typeof localStorage !== 'undefined') {
     try {
-      localStorage.setItem(STORAGE_KEY_GEMINI_THINKING_LEVEL, parsed);
+      localStorage.setItem(STORAGE_KEY_GEMINI_THINKING_LEVEL, validated);
       const rawCfg = localStorage.getItem('omni_providers_config');
       const configMap: Record<string, any> = rawCfg ? JSON.parse(rawCfg) : {};
       if (!configMap.gemini) configMap.gemini = {};
-      configMap.gemini.thinkingLevel = parsed;
+      configMap.gemini.thinkingLevel = validated;
       localStorage.setItem('omni_providers_config', JSON.stringify(configMap));
     } catch {}
   }
-  return parsed;
+  return validated;
 }
 
 export function buildLiveThinkingConfig(level?: string | null): {
-  thinking_level: ThinkingLevel;
   thinkingLevel: ThinkingLevel;
-  thinking_budget: number;
-  thinkingBudget: number;
 } {
-  const parsed = parseThinkingLevel(level ?? getGeminiThinkingLevel());
-  const budget = parsed === 'low' ? 1024 : parsed === 'high' ? 8192 : 4096;
+  const rawLevel = level !== undefined ? level : getStoredGeminiThinkingLevel();
+  const validated = validateThinkingLevel(rawLevel);
   return {
-    thinking_level: parsed,
-    thinkingLevel: parsed,
-    thinking_budget: budget,
-    thinkingBudget: budget,
+    thinkingLevel: validated,
   };
 }
 
@@ -1100,30 +1134,15 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   customDirectives?: string;
   systemInstruction?: string;
   audioOutputMode?: AudioOutputMode;
-  thinkingLevel?: ThinkingLevel | string;
+  thinkingLevel?: ThinkingLevel | string | null;
 }): {
   setupMessage: {
     setup: {
       model: string;
-      thinking_config: {
-        thinking_level: ThinkingLevel;
-        thinkingLevel: ThinkingLevel;
-        thinking_budget: number;
-        thinkingBudget: number;
-      };
       generationConfig: {
         responseModalities: string[];
-        thinking_config: {
-          thinking_level: ThinkingLevel;
+        thinkingConfig?: {
           thinkingLevel: ThinkingLevel;
-          thinking_budget: number;
-          thinkingBudget: number;
-        };
-        thinkingConfig: {
-          thinking_level: ThinkingLevel;
-          thinkingLevel: ThinkingLevel;
-          thinking_budget: number;
-          thinkingBudget: number;
         };
         speechConfig: {
           voiceConfig: {
@@ -1149,7 +1168,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   resolvedVoiceGender: 'female' | 'male';
   liveConfig: LiveVoiceConfig;
   audioOutputMode: AudioOutputMode;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel?: ThinkingLevel;
 } {
   const identity = options?.identity || getActiveIdentity();
   const rawPersona = options?.personaId || getActivePersonaId();
@@ -1167,12 +1186,28 @@ export function resolveAndBuildLiveSetupPayload(options?: {
     options?.customDirectives !== undefined
       ? options.customDirectives
       : (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || undefined;
-  const targetModel = options?.model || 'gemini-3.8-live';
+  const rawModel = options && 'model' in options ? (options.model ?? '') : 'gemini-3.8-live';
+  const targetModel = rawModel.trim();
+  if (!targetModel) {
+    throw new Error('Live model identifier must be specified before connecting.');
+  }
   const formattedModel = targetModel.startsWith('models/') ? targetModel : `models/${targetModel}`;
+  const isExtendedThinking = isGeminiLiveExtendedThinkingModel(formattedModel);
 
   const audioOutputMode = options?.audioOutputMode || getAudioOutputMode();
-  const parsedThinkingLevel = parseThinkingLevel(options?.thinkingLevel ?? getGeminiThinkingLevel());
-  const thinkingConfigObj = buildLiveThinkingConfig(parsedThinkingLevel);
+
+  let resolvedThinkingLevel: ThinkingLevel | undefined = undefined;
+  let thinkingConfigObj: { thinkingLevel: ThinkingLevel } | undefined = undefined;
+  if (isExtendedThinking) {
+    const rawThinkingLevel =
+      options && 'thinkingLevel' in options
+        ? options.thinkingLevel
+        : getStoredGeminiThinkingLevel();
+    resolvedThinkingLevel = validateThinkingLevel(rawThinkingLevel);
+    thinkingConfigObj = {
+      thinkingLevel: resolvedThinkingLevel,
+    };
+  }
 
   const liveKey = `sierra_live_voice_config_${identity}_${safePersona}`;
   let savedConfigVoice = '(not saved yet)';
@@ -1238,23 +1273,36 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
   addDebugLog('LiveVoice:SpeechConfig', speechConfigSummary);
   console.log(speechConfigSummary);
 
+  const generationConfig: {
+    responseModalities: string[];
+    thinkingConfig?: {
+      thinkingLevel: ThinkingLevel;
+    };
+    speechConfig: {
+      voiceConfig: {
+        prebuiltVoiceConfig: {
+          voiceName: LiveVoiceName;
+        };
+      };
+      languageCode: string;
+    };
+  } = {
+    responseModalities: ["AUDIO"],
+    ...(thinkingConfigObj ? { thinkingConfig: thinkingConfigObj } : {}),
+    speechConfig: {
+      voiceConfig: {
+        prebuiltVoiceConfig: {
+          voiceName: sentVoiceName,
+        },
+      },
+      languageCode: resolvedLanguageCode,
+    },
+  };
+
   const setupMessage = {
     setup: {
       model: formattedModel,
-      thinking_config: thinkingConfigObj,
-      generationConfig: {
-        responseModalities: ["AUDIO"],
-        thinking_config: thinkingConfigObj,
-        thinkingConfig: thinkingConfigObj,
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName: sentVoiceName,
-            },
-          },
-          languageCode: resolvedLanguageCode,
-        },
-      },
+      generationConfig,
       inputAudioTranscription: {},
       outputAudioTranscription: {},
       realtimeInputConfig: {
@@ -1286,7 +1334,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
     resolvedVoiceGender,
     liveConfig: liveCfg,
     audioOutputMode,
-    thinkingLevel: parsedThinkingLevel,
+    thinkingLevel: resolvedThinkingLevel,
   };
 }
 
