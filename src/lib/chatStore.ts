@@ -340,6 +340,10 @@ export function exportLocalBackupData(): string {
       customDirectives: localStorage.getItem('sierra_custom_directives'),
       liveVoiceModel: localStorage.getItem('sierra_live_voice_model'),
       liveVoiceCustomModel: localStorage.getItem('sierra_live_voice_custom_model'),
+      textModel: localStorage.getItem('sierra_text_model') || localStorage.getItem('sierra_model_gemini'),
+      textCustomModel: localStorage.getItem('sierra_text_custom_model'),
+      deviceCapabilities: localStorage.getItem('sierra_device_capabilities_v1'),
+      blockedNumbers: localStorage.getItem('sierra_blocked_numbers_v1'),
       geminiThinkingLevel: localStorage.getItem('sierra_gemini_thinking_level'),
       liveLanguage: localStorage.getItem('sierra_live_language'),
       voiceProvider: localStorage.getItem('sierra_voice_provider'),
@@ -456,6 +460,27 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
         } else {
           localStorage.removeItem('sierra_live_voice_custom_model');
         }
+        configsCount++;
+      }
+      if (typeof prefs.textModel === 'string') {
+        localStorage.setItem('sierra_text_model', prefs.textModel);
+        localStorage.setItem('sierra_model_gemini', prefs.textModel);
+        configsCount++;
+      }
+      if (typeof prefs.textCustomModel === 'string') {
+        if (prefs.textCustomModel.trim()) {
+          localStorage.setItem('sierra_text_custom_model', prefs.textCustomModel.trim());
+        } else {
+          localStorage.removeItem('sierra_text_custom_model');
+        }
+        configsCount++;
+      }
+      if (typeof prefs.deviceCapabilities === 'string') {
+        localStorage.setItem('sierra_device_capabilities_v1', prefs.deviceCapabilities);
+        configsCount++;
+      }
+      if (typeof prefs.blockedNumbers === 'string') {
+        localStorage.setItem('sierra_blocked_numbers_v1', prefs.blockedNumbers);
         configsCount++;
       }
       if (typeof prefs.geminiThinkingLevel === 'string' && isValidThinkingLevel(prefs.geminiThinkingLevel)) {

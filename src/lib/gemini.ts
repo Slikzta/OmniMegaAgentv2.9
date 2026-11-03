@@ -5,6 +5,14 @@ import {
   validateThinkingLevel,
   getStoredGeminiThinkingLevel,
 } from './persona';
+import {
+  TEXT_MODELS,
+  LIVE_MODELS,
+  DEFAULT_TEXT_MODEL,
+  DEFAULT_LIVE_MODEL,
+  isLiveModelId,
+  logQuotaOrRateLimitError,
+} from '../config/models';
 
 export { isGeminiLiveExtendedThinkingModel };
 
@@ -21,38 +29,28 @@ export const getGeminiAI = () => {
 export const MODELS = {
   CHAT_PRO: 'gemini-3.1-pro-preview',
   CHAT_FLASH: 'gemini-3-flash-preview',
-  CHAT_LITE: 'gemini-3.1-flash-lite-preview',
+  CHAT_LITE: DEFAULT_TEXT_MODEL,
   IMAGE_FLASH: 'gemini-3.1-flash-image-preview',
   IMAGE_PRO: 'gemini-3-pro-image-preview',
   VIDEO: 'veo-3.1-lite-generate-preview',
   VIDEO_PRO: 'veo-3.1-generate-preview',
-  LIVE: 'gemini-3.8-live',
+  LIVE: DEFAULT_LIVE_MODEL,
   LIVE_EXTENDED_THINKING: 'gemini-3.8-live-extended-thinking',
   LIVE_FLASH: 'gemini-3.1-flash-live-preview',
 };
 
-export const LIVE_VOICE_MODELS = [
-  { id: 'gemini-3.8-live', name: 'Gemini 3.8 Live (Fast Spoken Dialogue)' },
-  { id: 'gemini-3.8-live-extended-thinking', name: 'Gemini 3.8 Live Extended Thinking (Deep Parallel Reasoning)' },
-  { id: 'gemini-3.1-flash-live-preview', name: 'Gemini 3.1 Flash Live (Preview)' },
-  { id: 'gemini-2.5-flash-live', name: 'Gemini 2.5 Flash Live' },
-  { id: 'gemini-2.0-flash-live', name: 'Gemini 2.0 Flash Live' },
-] as const;
+export const LIVE_VOICE_MODELS = LIVE_MODELS.map((m) => ({
+  id: m.id,
+  name: m.label,
+  label: m.label,
+  badge: m.badge,
+}));
 
 export const DEFAULT_LIVE_WEBSOCKET_URL =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 
 export function isGeminiLiveModel(model?: string): boolean {
-  if (!model) return false;
-  const m = model.toLowerCase().trim();
-  return (
-    m === 'gemini-3.8-live' ||
-    m === 'gemini-3.8-live-extended-thinking' ||
-    m === 'models/gemini-3.8-live' ||
-    m === 'models/gemini-3.8-live-extended-thinking' ||
-    m.includes('-live') ||
-    m.includes('live')
-  );
+  return isLiveModelId(model);
 }
 
 export async function testGeminiLiveWebSocket(params: {
@@ -531,8 +529,9 @@ export {
 } from './persona';
 export type { ContentMode, ContentModeConfig } from './persona';
 
-export const CHAT_MODELS = [
-  { id: MODELS.CHAT_FLASH, name: "Gemini 3 Flash", badge: "Fast & Natural" },
-  { id: MODELS.CHAT_LITE, name: "Gemini 3.1 Lite", badge: "Ultra Fast" },
-  { id: MODELS.CHAT_PRO, name: "Gemini 3.1 Pro", badge: "Deep Reasoner" },
-] as const;
+export const CHAT_MODELS = TEXT_MODELS.map((m) => ({
+  id: m.id,
+  name: m.label,
+  label: m.label,
+  badge: m.badge || 'Gemini',
+}));

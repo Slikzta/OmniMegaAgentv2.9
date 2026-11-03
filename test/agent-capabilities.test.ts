@@ -3267,12 +3267,483 @@ test("Gemini Live Extended Thinking Error 007 Fix & Regression Suite (LOW, MEDIU
   } finally {
     (globalThis as any).WebSocket = originalWebSocket;
   }
+});
+
+test("Task 1: Shared model list (src/config/models.ts), custom overrides, defaults, and quota/429 debug logging", async () => {
+  const {
+    TEXT_MODELS,
+    LIVE_MODELS,
+    DEFAULT_TEXT_MODEL,
+    DEFAULT_LIVE_MODEL,
+    getEffectiveTextModel,
+    getEffectiveLiveModel,
+    setStoredLiveModel,
+    getStoredLiveModel,
+    setStoredLiveCustomModel,
+    getStoredLiveCustomModel,
+    setStoredTextCustomModel,
+    getStoredTextCustomModel,
+    doesModelSupportMapsGrounding,
+    logQuotaOrRateLimitError,
+    resolveFallbackApiModelId,
+  } = await import("../src/config/models");
+  const { getDebugLogs, clearDebugLogs } = await import("../src/lib/debugLogStore");
+
+  // Defaults
+  assert.strictEqual(DEFAULT_TEXT_MODEL, "gemini-3.5-flash-lite");
+  assert.strictEqual(DEFAULT_LIVE_MODEL, "gemini-3.8-live");
+
+  // Required text models
+  const textIds = TEXT_MODELS.map((m) => m.id);
+  for (const reqId of [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-pro-preview",
+  ]) {
+    assert.ok(textIds.includes(reqId), `TEXT_MODELS must include ${reqId}`);
+  }
+
+  // Required live models
+  const liveIds = LIVE_MODELS.map((m) => m.id);
+  for (const reqLive of [
+    "gemini-3.8-live",
+    "gemini-3.8-live-extended-thinking",
+    "gemini-3.1-flash-live-preview",
+    "gemini-2.5-flash-live",
+    "gemini-2.0-flash-live",
+  ]) {
+    assert.ok(liveIds.includes(reqLive), `LIVE_MODELS must include ${reqLive}`);
+  }
+
+  // Custom model override priority for both text and live models
+  setStoredTextCustomModel("my-custom-text-model");
+  assert.strictEqual(getStoredTextCustomModel(), "my-custom-text-model");
+  assert.strictEqual(getEffectiveTextModel("gemini-3.8-flash"), "my-custom-text-model");
+  setStoredTextCustomModel("");
+  assert.strictEqual(getEffectiveTextModel("gemini-3.8-flash"), "gemini-3.8-flash");
+
+  setStoredLiveModel("gemini-3.1-flash-live-preview");
+  assert.strictEqual(getStoredLiveModel(), "gemini-3.1-flash-live-preview");
+  setStoredLiveCustomModel("my-custom-live-model");
+  assert.strictEqual(getStoredLiveCustomModel(), "my-custom-live-model");
+  assert.strictEqual(getEffectiveLiveModel("gemini-3.8-live"), "my-custom-live-model");
+  setStoredLiveCustomModel("");
+  setStoredLiveModel(DEFAULT_LIVE_MODEL);
+  assert.strictEqual(getEffectiveLiveModel(), DEFAULT_LIVE_MODEL);
+
+  // Maps grounding capability check
+  assert.strictEqual(doesModelSupportMapsGrounding("gemini-3.5-flash-lite", "gemini"), false);
+  assert.strictEqual(doesModelSupportMapsGrounding("gemini-3.8-flash", "gemini"), true);
+  assert.strictEqual(doesModelSupportMapsGrounding("gemini-3.8-live", "gemini"), false);
+
+  // Fallback model ID resolution for preview/alias IDs
+  assert.strictEqual(resolveFallbackApiModelId("gemini-3.5-flash-lite"), "gemini-2.5-flash");
+
+  // Quota / 429 error logging includes model name in persistent debug log
+  clearDebugLogs();
+  const logged = logQuotaOrRateLimitError(
+    "Chat",
+    "gemini-3.1-pro-preview",
+    "429 Too Many Requests: RESOURCE_EXHAUSTED quota exceeded"
+  );
+  assert.strictEqual(logged, true);
+  const logs = getDebugLogs();
+  assert.ok(
+    logs.some(
+      (l) =>
+        (l.stage === "Chat:Quota429" || l.stage.includes("Quota")) &&
+        l.detail.includes("gemini-3.1-pro-preview") &&
+        l.detail.includes("429")
+    ),
+    "Quota / 429 error must be surfaced in persistent debug log with model name"
+  );
+});
+
+test("Task 2: change_voice and list_voice_options tools (valid change, invalid option with closest matches, and persistence)", async () => {
+  const {
+    executeChangeVoiceTool,
+    executeListVoiceOptionsTool,
+    buildAllowedVoiceOptionsCatalog,
+  } = await import("../src/lib/voiceTools");
+  const {
+    getActiveIdentity,
+    getActivePersonaId,
+    getLiveVoiceConfig,
+    getChatVoiceConfig,
+    setActiveIdentity,
+    setActivePersonaId,
+  } = await import("../src/lib/persona");
+  const { getDebugLogs, clearDebugLogs } = await import("../src/lib/debugLogStore");
+
+  clearDebugLogs();
+  setActiveIdentity("sierra");
+  setActivePersonaId("classy");
+
+  // 1. Catalog contains real options
+  const catalog = buildAllowedVoiceOptionsCatalog();
+  assert.ok(catalog.liveVoices.some((v) => v.id === "Aoede"));
+  assert.ok(catalog.accents.includes("Australian"));
+  assert.ok(catalog.tones.includes("Playful"));
+
+  // 2. Valid voice, accent, style/tone, and persona change persists to both Live and Chat voice configs
+  const validRes = executeChangeVoiceTool({
+    voice: "Kore",
+    accent: "Australian",
+    style: "Playful",
+    persona: "confident",
+    identity: "sierra",
+  });
+  assert.strictEqual(validRes.success, true);
+  assert.strictEqual(validRes.requiresLiveReconnect, true);
+  assert.strictEqual(getActiveIdentity(), "sierra");
+  assert.strictEqual(getActivePersonaId(), "confident");
+
+  const liveCfg = getLiveVoiceConfig("confident", "sierra");
+  assert.strictEqual(liveCfg.voiceId, "Kore");
+  assert.strictEqual(liveCfg.accent, "Australian");
+  assert.strictEqual(liveCfg.tone, "Playful");
+
+  const chatCfg = getChatVoiceConfig("confident", "sierra");
+  assert.strictEqual(chatCfg.accent, "Australian");
+  assert.strictEqual(chatCfg.tone, "Playful");
+
+  // 3. Invalid option returns error with closest real options and does not corrupt state
+  const invalidRes = executeChangeVoiceTool({
+    voice: "NonExistentRobotVoice99",
+    accent: "MartianAccent",
+  });
+  assert.strictEqual(invalidRes.success, false);
+  assert.ok(Array.isArray(invalidRes.errors) && invalidRes.errors.length >= 2);
+  assert.ok(
+    invalidRes.closestMatches?.voice && invalidRes.closestMatches.voice.length > 0,
+    "Invalid voice must return closest real voice options"
+  );
+  assert.ok(
+    invalidRes.closestMatches?.accent && invalidRes.closestMatches.accent.length > 0,
+    "Invalid accent must return closest real accent options"
+  );
+
+  // 4. list_voice_options returns real options and current active configuration
+  const listRes = executeListVoiceOptionsTool({ identity: "sierra" });
+  assert.strictEqual(listRes.success, true);
+  assert.ok(Array.isArray(listRes.liveVoices) && listRes.liveVoices.length >= 5);
+  assert.ok(Array.isArray(listRes.accents) && listRes.accents.includes("British"));
+
+  // 5. Debug logs recorded every tool call and result
+  const logs = getDebugLogs();
+  assert.ok(logs.some((l) => l.stage === "Tool:change_voice:Call"));
+  assert.ok(logs.some((l) => l.stage === "Tool:change_voice:Success"));
+  assert.ok(logs.some((l) => l.stage === "Tool:change_voice:InvalidOption"));
+  assert.ok(logs.some((l) => l.stage === "Tool:list_voice_options:Call"));
+});
+
+test("Tasks 3 & 4: Android device control tools wrapper, confirmation gates, per-capability toggles, and toolRouter", async () => {
+  const {
+    __setDeviceControlPluginForTests,
+    executeDeviceControlTool,
+    setDeviceCapabilityEnabled,
+    setDirectSmsEnabled,
+    getBlockedNumbersList,
+    buildDeviceControlPromptSection,
+  } = await import("../src/lib/deviceControl");
+  const { executeSierraToolCall, getAllSierraFunctionDeclarations } = await import(
+    "../src/lib/toolRouter"
+  );
+  const { getDebugLogs, clearDebugLogs } = await import("../src/lib/debugLogStore");
+
+  clearDebugLogs();
+
+  // Verify all 13 tools (2 voice + 11 device control) are registered in getAllSierraFunctionDeclarations
+  const allDecls = getAllSierraFunctionDeclarations();
+  const declNames = allDecls.map((d) => d.name);
+  for (const expectedTool of [
+    "change_voice",
+    "list_voice_options",
+    "open_app",
+    "find_contact",
+    "make_call",
+    "send_text",
+    "block_number",
+    "open_maps",
+    "add_calendar_event",
+    "find_calendar_events",
+    "set_alarm",
+    "set_timer",
+    "create_reminder",
+  ]) {
+    assert.ok(declNames.includes(expectedTool), `Missing tool declaration: ${expectedTool}`);
+  }
+
+  // Mock native DeviceControl Capacitor plugin
+  const mockCalls: Array<{ method: string; args: any }> = [];
+  __setDeviceControlPluginForTests({
+    openApp: async (args) => {
+      mockCalls.push({ method: "openApp", args });
+      if (args.appName === "Banking") {
+        return {
+          success: false,
+          needsClarification: true,
+          matches: [
+            { label: "Chase Banking", packageName: "com.chase.sig.android" },
+            { label: "Wells Fargo Banking", packageName: "com.wf.wellsfargomobile" },
+          ],
+          message: "Multiple installed apps match 'Banking'. Ask the user which one to open.",
+        };
+      }
+      return {
+        success: true,
+        launched: { label: "Spotify", packageName: "com.spotify.music" },
+        message: "Opened Spotify.",
+      };
+    },
+    findContact: async (args) => {
+      mockCalls.push({ method: "findContact", args });
+      return {
+        success: true,
+        contacts: [{ name: "Alice Smith", number: "+15551234567" }],
+        message: "Found 1 contact matching 'Alice'.",
+      };
+    },
+    makeCall: async (args) => {
+      mockCalls.push({ method: "makeCall", args });
+      return {
+        success: true,
+        action: "ACTION_CALL",
+        recipient: "Alice Smith",
+        number: "+15551234567",
+        message: "Calling Alice Smith (+15551234567).",
+      };
+    },
+    sendText: async (args) => {
+      mockCalls.push({ method: "sendText", args });
+      return {
+        success: true,
+        mode: args.directSend ? "DIRECT_SMS" : "INTENT_PREFILLED",
+        recipient: "Alice Smith",
+        number: "+15551234567",
+        message: args.directSend
+          ? "Sent SMS directly to Alice Smith."
+          : "Opened messaging app with message pre-filled for Alice Smith.",
+      };
+    },
+    blockNumber: async (args) => {
+      mockCalls.push({ method: "blockNumber", args });
+      return {
+        success: true,
+        number: args.number,
+        roleHeld: false,
+        message: `Added ${args.number} to Sierra's blocked list, but OmniAgent does not currently hold the Android Call Screening role.`,
+      };
+    },
+    openMaps: async (args) => {
+      mockCalls.push({ method: "openMaps", args });
+      return {
+        success: true,
+        destination: args.destination,
+        travelMode: args.travelMode || "driving",
+        message: `Opened Google Maps for ${args.destination}.`,
+      };
+    },
+    addCalendarEvent: async (args) => {
+      mockCalls.push({ method: "addCalendarEvent", args });
+      return {
+        success: true,
+        eventId: 101,
+        title: args.title,
+        message: `Created calendar event "${args.title}".`,
+      };
+    },
+    findCalendarEvents: async (args) => {
+      mockCalls.push({ method: "findCalendarEvents", args });
+      return {
+        success: true,
+        events: [
+          {
+            id: 101,
+            title: "Dentist Appointment",
+            startTimeIso: "2026-05-01T14:00:00.000Z",
+            endTimeIso: "2026-05-01T15:00:00.000Z",
+          },
+        ],
+        message: "Found 1 upcoming calendar event.",
+      };
+    },
+    setAlarm: async (args) => {
+      mockCalls.push({ method: "setAlarm", args });
+      return {
+        success: true,
+        hour: args.hour,
+        minute: args.minute,
+        message: `Alarm set for ${args.hour}:${String(args.minute).padStart(2, "0")}.`,
+      };
+    },
+    setTimer: async (args) => {
+      mockCalls.push({ method: "setTimer", args });
+      return {
+        success: true,
+        durationSeconds: args.durationSeconds,
+        message: `Started timer for ${args.durationSeconds} seconds.`,
+      };
+    },
+    createReminder: async (args) => {
+      mockCalls.push({ method: "createReminder", args });
+      return {
+        success: true,
+        eventId: 202,
+        title: args.title,
+        storedIn: "Android Calendar (CalendarContract.Events + CalendarContract.Reminders)",
+        message: `Created reminder "${args.title}" in your Android Calendar with a notification alert.`,
+      };
+    },
+  });
+
+  try {
+    // 1. open_app (no confirmation required) + multiple match clarification
+    const openSpotify = await executeSierraToolCall("open_app", { appName: "Spotify" });
+    assert.strictEqual(openSpotify.response.success, true);
+    const openAmbiguous = await executeSierraToolCall("open_app", { appName: "Banking" });
+    assert.strictEqual(openAmbiguous.response.needsClarification, true);
+    assert.strictEqual(openAmbiguous.response.matches.length, 2);
+
+    // 2. find_contact (no confirmation required)
+    const contactRes = await executeSierraToolCall("find_contact", { query: "Alice" });
+    assert.strictEqual(contactRes.response.success, true);
+    assert.strictEqual(contactRes.response.contacts[0].name, "Alice Smith");
+
+    // 3. Safety confirmation gates: make_call, send_text, block_number, add_calendar_event, set_alarm, create_reminder
+    // MUST refuse to execute when confirmed !== true
+    const unconfirmedCall = await executeSierraToolCall("make_call", {
+      number: "+15551234567",
+      recipientName: "Alice Smith",
+      confirmed: false,
+    });
+    assert.strictEqual(unconfirmedCall.response.success, false);
+    assert.strictEqual(unconfirmedCall.response.requiresConfirmation, true);
+    assert.ok(!mockCalls.some((c) => c.method === "makeCall"), "Must not call native makeCall before confirmation");
+
+    // Confirmed make_call executes native plugin
+    const confirmedCall = await executeSierraToolCall("make_call", {
+      number: "+15551234567",
+      recipientName: "Alice Smith",
+      confirmed: true,
+    });
+    assert.strictEqual(confirmedCall.response.success, true);
+    assert.ok(mockCalls.some((c) => c.method === "makeCall"));
+
+    // 4. send_text defaults to pre-filled intent when directSmsEnabled is off, and uses directSend when enabled
+    setDirectSmsEnabled(false);
+    const smsIntentRes = await executeSierraToolCall("send_text", {
+      number: "+15551234567",
+      recipientName: "Alice Smith",
+      message: "On my way!",
+      confirmed: true,
+    });
+    assert.strictEqual(smsIntentRes.response.success, true);
+    assert.strictEqual(smsIntentRes.response.mode, "INTENT_PREFILLED");
+
+    setDirectSmsEnabled(true);
+    const smsDirectRes = await executeSierraToolCall("send_text", {
+      number: "+15551234567",
+      recipientName: "Alice Smith",
+      message: "On my way!",
+      directSend: true,
+      confirmed: true,
+    });
+    assert.strictEqual(smsDirectRes.response.success, true);
+    assert.strictEqual(smsDirectRes.response.mode, "DIRECT_SMS");
+    setDirectSmsEnabled(false);
+
+    // 5. block_number stores in local blocked list and guides user if call screening role not held
+    const blockRes = await executeSierraToolCall("block_number", {
+      number: "+15559990000",
+      confirmed: true,
+    });
+    assert.strictEqual(blockRes.response.success, true);
+    assert.strictEqual(blockRes.response.roleHeld, false);
+    assert.ok(getBlockedNumbersList().includes("+15559990000"));
+
+    // 6. open_maps, find_calendar_events, add_calendar_event, set_alarm, set_timer, create_reminder
+    const mapsRes = await executeSierraToolCall("open_maps", {
+      destination: "Coffee shop",
+      travelMode: "walking",
+    });
+    assert.strictEqual(mapsRes.response.success, true);
+
+    const findCalRes = await executeSierraToolCall("find_calendar_events", { query: "Dentist" });
+    assert.strictEqual(findCalRes.response.success, true);
+    assert.strictEqual(findCalRes.response.events.length, 1);
+
+    const unconfirmedCal = await executeSierraToolCall("add_calendar_event", {
+      title: "Lunch with Bob",
+      startTimeIso: "2026-05-02T12:00:00.000Z",
+    });
+    assert.strictEqual(unconfirmedCal.response.requiresConfirmation, true);
+
+    const confirmedCal = await executeSierraToolCall("add_calendar_event", {
+      title: "Lunch with Bob",
+      startTimeIso: "2026-05-02T12:00:00.000Z",
+      confirmed: true,
+    });
+    assert.strictEqual(confirmedCal.response.success, true);
+
+    const unconfirmedAlarm = await executeSierraToolCall("set_alarm", {
+      hour: 7,
+      minute: 30,
+      label: "Morning Run",
+    });
+    assert.strictEqual(unconfirmedAlarm.response.requiresConfirmation, true);
+
+    const confirmedAlarm = await executeSierraToolCall("set_alarm", {
+      hour: 7,
+      minute: 30,
+      label: "Morning Run",
+      confirmed: true,
+    });
+    assert.strictEqual(confirmedAlarm.response.success, true);
+
+    // Timers do not require confirmation
+    const timerRes = await executeSierraToolCall("set_timer", {
+      durationSeconds: 300,
+      label: "Tea",
+    });
+    assert.strictEqual(timerRes.response.success, true);
+
+    // Reminders require confirmation and honestly state they live in Android Calendar
+    const confirmedRem = await executeSierraToolCall("create_reminder", {
+      title: "Call Mom",
+      timeIso: "2026-05-02T18:00:00.000Z",
+      confirmed: true,
+    });
+    assert.strictEqual(confirmedRem.response.success, true);
+    assert.ok(String(confirmedRem.response.message).includes("Calendar"));
+
+    // 7. Disabled capability check refuses execution honestly
+    setDeviceCapabilityEnabled("open_app", false);
+    const disabledAppRes = await executeDeviceControlTool("open_app", { appName: "Spotify" });
+    assert.strictEqual(disabledAppRes.success, false);
+    assert.strictEqual(disabledAppRes.capabilityDisabled, true);
+    setDeviceCapabilityEnabled("open_app", true);
+
+    // 8. System prompt honesty rules included
+    const promptSec = buildDeviceControlPromptSection();
+    assert.ok(promptSec.includes("NEVER claim to have called, texted, blocked"));
+
+    // 9. Persistent debug logs recorded tool calls
+    const logs = getDebugLogs();
+    assert.ok(logs.some((l) => l.stage === "DeviceTool:open_app:Call"));
+    assert.ok(logs.some((l) => l.stage === "DeviceTool:make_call:NeedsConfirmation"));
+    assert.ok(logs.some((l) => l.stage === "DeviceTool:create_reminder:Result"));
+  } finally {
+    __setDeviceControlPluginForTests(null);
+  }
 
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {
     process.exit(0);
   }, 250).unref();
 });
+
 
 
 

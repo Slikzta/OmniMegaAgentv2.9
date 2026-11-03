@@ -10,6 +10,11 @@ import { Octokit } from "octokit";
 import { GoogleGenAI, HarmCategory, HarmBlockThreshold } from "@google/genai";
 import { isGeminiLiveModel, testGeminiLiveWebSocket } from "./src/lib/gemini";
 import { PROVIDER_CONTENT_CAPABILITIES } from "./src/lib/providers";
+import {
+  DEFAULT_TEXT_MODEL,
+  resolveFallbackApiModelId,
+  doesModelSupportMapsGrounding,
+} from "./src/config/models";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,6 +36,7 @@ interface ProviderConfig {
   id: string;
   name: string;
   selectedModel: string;
+  customModel?: string;
   apiKey?: string;
   baseUrl?: string;
 }
@@ -395,11 +401,12 @@ async function startServer() {
       useSearch = false,
       useMaps = false,
       responseSpeed = "medium",
+      functionDeclarations = [],
     } = req.body;
 
     const activeProviderId = provider || store.activeProvider || "gemini";
     const providerConfig: Partial<ProviderConfig> = store.configs[activeProviderId] || {};
-    const effectiveModel = model || providerConfig.selectedModel;
+    const effectiveModel = model || providerConfig.customModel || providerConfig.selectedModel || DEFAULT_TEXT_MODEL;
     const effectiveKey = providerConfig.apiKey || (activeProviderId === "gemini" ? process.env.GEMINI_API_KEY : "");
     const effectiveBaseUrl = providerConfig.baseUrl;
 
@@ -424,10 +431,29 @@ async function startServer() {
 
         const ai = new GoogleGenAI({ apiKey: effectiveKey });
 
+        const modelToUse = isGeminiLiveModel(effectiveModel) ? DEFAULT_TEXT_MODEL : (effectiveModel || DEFAULT_TEXT_MODEL);
+        if (isGeminiLiveModel(effectiveModel)) {
+          console.warn(`[API:Chat] Model "${effectiveModel}" is a Gemini Live model and cannot be called via REST generateContentStream. Falling back to "${modelToUse}".`);
+        }
+
+        const lastUserText = [...messages]
+          .reverse()
+          .find((m: any) => m.role === "user")?.content || "";
+        const isActionOrToolPrompt = /\b(change\s+voice|switch\s+(?:to|your)\s+|voice|accent|tone|persona|tyler|sierra|what\s+voices|open\s+app|launch|find\s+contact|contact|call|dial|send\s+(?:a\s+)?text|text\s+|sms|block\s+number|block\s+|open\s+maps|directions\s+to|navigate\s+to|calendar|schedule|appointment|meeting|set\s+(?:an\s+)?alarm|wake\s+me|set\s+(?:a\s+)?timer|timer\s+for|remind\s+me|reminder|yes|yeah|confirm|go\s+ahead|do\s+it)\b/i.test(
+          lastUserText,
+        );
+
         // Build tools
-        const tools: any[] = [];
-        if (useSearch) tools.push({ googleSearch: {} });
-        if (useMaps) tools.push({ googleMaps: {} });
+        const groundingTools: any[] = [];
+        if (useSearch) groundingTools.push({ googleSearch: {} });
+        if (useMaps && doesModelSupportMapsGrounding(modelToUse, "gemini")) {
+          groundingTools.push({ googleMaps: {} });
+        }
+
+        const tools: any[] =
+          (isActionOrToolPrompt || groundingTools.length === 0) && Array.isArray(functionDeclarations) && functionDeclarations.length > 0
+            ? [{ functionDeclarations }]
+            : groundingTools;
 
         // Map messages into Gemini contents structure
         const contents = messages.map((m: any) => {
@@ -452,47 +478,83 @@ async function startServer() {
           };
         });
 
-        const modelToUse = isGeminiLiveModel(effectiveModel) ? "gemini-2.5-flash" : (effectiveModel || "gemini-3-flash-preview");
-        if (isGeminiLiveModel(effectiveModel)) {
-          console.warn(`[API:Chat] Model "${effectiveModel}" is a Gemini Live model and cannot be called via REST generateContentStream. Falling back to "${modelToUse}".`);
-        }
-
         const modelLower = (modelToUse || "").toLowerCase();
         const supportsThinking =
           !isGeminiLiveModel(modelToUse) &&
+          !modelLower.includes("lite") &&
           (modelLower.includes("gemini-2.5") || modelLower.includes("gemini-3") || modelLower.includes("flash") || modelLower.includes("pro"));
         const thinkingBudget =
           responseSpeed === "low" ? 0 : responseSpeed === "high" ? 8192 : 1024;
 
-        const responseStream = await ai.models.generateContentStream({
-          model: modelToUse,
-          contents,
-          config: {
-            systemInstruction: systemInstruction || undefined,
-            tools: tools.length > 0 ? tools : undefined,
-            temperature,
-            topP,
-            topK,
-            ...(supportsThinking ? { thinkingConfig: { thinkingBudget } } : {}),
-            safetySettings: [
-              { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
-              { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
-              { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_NONE },
-              { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_NONE },
-              { category: HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY, threshold: HarmBlockThreshold.BLOCK_NONE },
-            ],
-          },
-        });
+        const safetySettings = [
+          { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+          { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
+          { category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT, threshold: HarmBlockThreshold.BLOCK_NONE },
+          { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_NONE },
+          { category: HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY, threshold: HarmBlockThreshold.BLOCK_NONE },
+        ];
 
-        for await (const chunk of responseStream) {
-          const text = chunk.text;
-          const grounding = chunk.candidates?.[0]?.groundingMetadata;
-          if (text) {
-            sendSSE({ chunk: text });
+        const runStream = async (targetModel: string, withThinking: boolean, targetTools: any[]) => {
+          const stream = await ai.models.generateContentStream({
+            model: targetModel,
+            contents,
+            config: {
+              systemInstruction: systemInstruction || undefined,
+              tools: targetTools.length > 0 ? targetTools : undefined,
+              temperature,
+              topP,
+              topK,
+              ...(withThinking ? { thinkingConfig: { thinkingBudget } } : {}),
+              safetySettings,
+            },
+          });
+
+          let emittedChars = 0;
+          let emittedToolCalls = 0;
+          for await (const chunk of stream) {
+            const parts: any[] = chunk.candidates?.[0]?.content?.parts || [];
+            for (const part of parts) {
+              if (part?.functionCall && part.functionCall.name) {
+                emittedToolCalls++;
+                sendSSE({
+                  toolCall: {
+                    name: part.functionCall.name,
+                    args: part.functionCall.args || {},
+                  },
+                });
+              }
+            }
+            const nonThoughtText = parts
+              .filter((p: any) => !p?.thought && typeof p?.text === "string")
+              .map((p: any) => p.text)
+              .join("");
+            const text = nonThoughtText || chunk.text || "";
+            const grounding = chunk.candidates?.[0]?.groundingMetadata;
+            if (text) {
+              emittedChars += text.length;
+              sendSSE({ chunk: text });
+            }
+            if (grounding) {
+              sendSSE({ metadata: grounding });
+            }
           }
-          if (grounding) {
-            sendSSE({ metadata: grounding });
-          }
+          return { emittedChars, emittedToolCalls };
+        };
+
+        let streamOutcome: { emittedChars: number; emittedToolCalls: number };
+        try {
+          streamOutcome = await runStream(modelToUse, supportsThinking, tools);
+        } catch (primaryErr: any) {
+          const fallbackModel = resolveFallbackApiModelId(modelToUse) || "gemini-2.5-flash";
+          console.warn(
+            `[API:Chat] Primary model "${modelToUse}" threw error (${primaryErr?.message || primaryErr}). Falling back to "${fallbackModel}" without thinkingConfig.`,
+          );
+          streamOutcome = await runStream(fallbackModel, false, tools);
+        }
+
+        if (streamOutcome.emittedChars === 0 && streamOutcome.emittedToolCalls === 0) {
+          const fallbackModel = resolveFallbackApiModelId(modelToUse) || "gemini-2.5-flash";
+          await runStream(fallbackModel, false, []);
         }
 
         sendSSE({ done: true });

@@ -5,6 +5,14 @@ import {
   isTranscriptGarbledOrForeign,
   detectTranscriptLanguageMismatch,
 } from './languageGuard';
+import {
+  buildVoiceToolsSystemPromptSection,
+  getVoiceToolsDeclarations,
+} from './voiceTools';
+import {
+  buildDeviceControlSystemPromptSection,
+  getDeviceControlToolsDeclarations,
+} from './deviceControl';
 
 export type ContentMode = 'sfw' | 'mature';
 
@@ -1156,6 +1164,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
       inputAudioTranscription: Record<string, never>;
       outputAudioTranscription: Record<string, never>;
       realtimeInputConfig: Record<string, any>;
+      tools?: Array<{ functionDeclarations: any[] }>;
       systemInstruction: {
         parts: Array<{ text: string }>;
       };
@@ -1315,6 +1324,14 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
         },
         activityHandling: audioOutputMode === 'speaker' ? "NO_INTERRUPTION" : "START_OF_ACTIVITY_INTERRUPTS",
       },
+      tools: [
+        {
+          functionDeclarations: [
+            ...getVoiceToolsDeclarations(),
+            ...getDeviceControlToolsDeclarations(),
+          ],
+        },
+      ],
       systemInstruction: {
         parts: [
           {
@@ -2018,11 +2035,15 @@ export function buildSierraSystemInstruction(
 
   const modeConfig = CONTENT_MODES[contentMode] || CONTENT_MODES.sfw;
   const honestyDirective = buildCapabilityHonestyDirective(capabilitiesOverride);
+  const voiceToolsPrompt = buildVoiceToolsSystemPromptSection();
+  const deviceToolsPrompt = buildDeviceControlSystemPromptSection();
 
   const sections: string[] = [
     instructionWithVoiceStyle,
     `\n---\n${modeConfig.directives}`,
     `\n---\n${honestyDirective}`,
+    `\n---\n${voiceToolsPrompt}`,
+    `\n---\n${deviceToolsPrompt}`,
   ];
 
   // Re-read summaries fresh from localStorage at each session start (already filtered of non-Latin script)

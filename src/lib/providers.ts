@@ -3,6 +3,17 @@ import { Capacitor } from '@capacitor/core';
 import { isGeminiLiveModel, isGeminiLiveExtendedThinkingModel, testGeminiLiveWebSocket, streamGeminiLiveWebSocket } from './gemini';
 import { ContentMode, SIERRA_SAFETY_SETTINGS, ThinkingLevel, getStoredGeminiThinkingLevel, validateThinkingLevel } from './persona';
 import { addDebugLog } from './debugLogStore';
+import {
+  ALL_GEMINI_MODELS,
+  DEFAULT_TEXT_MODEL,
+  getStoredTextCustomModel,
+  setStoredTextCustomModel,
+  setStoredTextModel,
+  resolveFallbackApiModelId,
+  logQuotaOrRateLimitError,
+  doesModelSupportMapsGrounding,
+} from '../config/models';
+import { getAllSierraFunctionDeclarations, executeSierraToolCall } from './toolRouter';
 
 export type ResponseSpeedLevel = 'low' | 'medium' | 'high';
 export const STORAGE_KEY_RESPONSE_SPEED = 'sierra_response_speed';
@@ -147,14 +158,10 @@ export const PROVIDER_METADATA: Record<string, ProviderMeta> = {
     name: 'Google Gemini',
     badge: 'Native • Multimodal • Live Voice',
     description: 'High-speed reasoning, 2M+ context window, Google Search and Maps grounding, and Gemini Live Voice.',
-    models: [
-      { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash Lite (Recommended • Fast)' },
-      { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash (Latest Flagship)' },
-      { id: 'gemini-3.8-live', name: 'Gemini 3.8 Live (Fast Spoken Dialogue)' },
-      { id: 'gemini-3.8-live-extended-thinking', name: 'Gemini 3.8 Live Extended Thinking (Deep Parallel Reasoning)' },
-      { id: 'gemini-3-flash-preview', name: 'Gemini 3 Flash Preview' },
-      { id: 'gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro (Deep Reasoner)' },
-    ],
+    models: ALL_GEMINI_MODELS.map((m) => ({
+      id: m.id,
+      name: m.badge ? `${m.label} (${m.badge})` : m.label,
+    })),
     needsKey: true,
   },
   openai: {
@@ -402,15 +409,23 @@ export function getActiveProviderId(): string {
 export function getSelectedModelForProvider(providerId: string): string {
   if (typeof localStorage !== 'undefined') {
     try {
+      if (providerId === 'gemini') {
+        const textCustom = getStoredTextCustomModel();
+        if (textCustom) return textCustom;
+      }
       const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
       if (rawConfig) {
         const configMap = JSON.parse(rawConfig);
+        const custom = configMap[providerId]?.customModel;
+        if (custom && typeof custom === 'string' && custom.trim()) {
+          return custom.trim();
+        }
         const saved = configMap[providerId]?.selectedModel;
         if (saved && saved !== 'custom-model' && saved !== 'custom-ollama') return saved;
       }
     } catch {}
   }
-  return PROVIDER_METADATA[providerId]?.models[0]?.id || 'gemini-3.5-flash-lite';
+  return PROVIDER_METADATA[providerId]?.models[0]?.id || DEFAULT_TEXT_MODEL;
 }
 
 export function getModelsForProvider(providerId: string): ModelOption[] {
@@ -631,8 +646,18 @@ export async function saveProviderConfig(data: {
         const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
         const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
         if (!configMap[data.providerId]) configMap[data.providerId] = {};
-        if (data.model !== undefined) configMap[data.providerId].selectedModel = data.model;
-        if (data.customModel !== undefined) configMap[data.providerId].customModel = data.customModel;
+        if (data.model !== undefined) {
+          configMap[data.providerId].selectedModel = data.model;
+          if (data.providerId === 'gemini' && !isGeminiLiveModel(data.model)) {
+            setStoredTextModel(data.model);
+          }
+        }
+        if (data.customModel !== undefined) {
+          configMap[data.providerId].customModel = data.customModel;
+          if (data.providerId === 'gemini') {
+            setStoredTextCustomModel(data.customModel);
+          }
+        }
         if (data.baseUrl !== undefined) configMap[data.providerId].baseUrl = data.baseUrl;
         if (data.thinkingLevel !== undefined) {
           const validatedLevel = validateThinkingLevel(data.thinkingLevel);
@@ -938,11 +963,13 @@ export async function streamChat(
     if (effectiveProvider === 'gemini') {
       const effectiveKey = keys.gemini || keys[effectiveProvider];
       if (!effectiveKey) {
-        callbacks.onError(new Error("Gemini API key is required. Please set your key in Settings."));
+        const keyErr = new Error("Gemini API key is required. Please set your key in Settings.");
+        addDebugLog('Chat:APIError', `[Model: ${effectiveModel}] ${keyErr.message}`);
+        callbacks.onError(keyErr);
         return () => controller.abort();
       }
 
-      const model = (params.model && !isGeminiLiveModel(params.model)) ? params.model : "gemini-2.5-flash";
+      const model = (params.model && !isGeminiLiveModel(params.model)) ? params.model : DEFAULT_TEXT_MODEL;
 
       const contents = params.messages.map((m) => {
         const parts: any[] = [{ text: m.content || "" }];
@@ -963,86 +990,230 @@ export async function streamChat(
         };
       });
 
+      const lastUserText = [...params.messages]
+        .reverse()
+        .find((m) => m.role === 'user')?.content || '';
+      const isActionOrToolPrompt = /\b(change\s+voice|switch\s+(?:to|your)\s+|voice|accent|tone|persona|tyler|sierra|what\s+voices|open\s+app|launch|find\s+contact|contact|call|dial|send\s+(?:a\s+)?text|text\s+|sms|block\s+number|block\s+|open\s+maps|directions\s+to|navigate\s+to|calendar|schedule|appointment|meeting|set\s+(?:an\s+)?alarm|wake\s+me|set\s+(?:a\s+)?timer|timer\s+for|remind\s+me|reminder|yes|yeah|confirm|go\s+ahead|do\s+it)\b/i.test(
+        lastUserText,
+      );
+
       const tools: any[] = [];
       if (params.useSearch) tools.push({ googleSearch: {} });
+      if (params.useMaps && !doesModelSupportMapsGrounding(model, 'gemini')) {
+        params.useMaps = false;
+      }
       if (params.useMaps) tools.push({ googleMaps: {} });
+
+      const activeTools: any[] = isActionOrToolPrompt || tools.length === 0
+        ? [{ functionDeclarations: getAllSierraFunctionDeclarations() }]
+        : tools;
 
       const generationConfig: Record<string, any> = {
         temperature: params.temperature,
         topP: params.topP,
         topK: params.topK,
       };
-      if (thinkingParams.geminiThinkingConfig) {
+      if (thinkingParams.geminiThinkingConfig && !model.toLowerCase().includes('lite')) {
         generationConfig.thinkingConfig = thinkingParams.geminiThinkingConfig;
       }
 
-      const reqBody: any = {
-        contents,
-        generationConfig,
-        safetySettings: SIERRA_SAFETY_SETTINGS,
-      };
-      if (params.systemInstruction) {
-        reqBody.systemInstruction = {
-          parts: [{ text: params.systemInstruction }]
+      const buildRequestBody = (overrideContents: any[], overrideGenConfig: Record<string, any>, overrideTools: any[]) => {
+        const body: any = {
+          contents: overrideContents,
+          generationConfig: overrideGenConfig,
+          safetySettings: SIERRA_SAFETY_SETTINGS,
         };
-      }
-      if (tools.length > 0) {
-        reqBody.tools = tools;
-      }
+        if (params.systemInstruction) {
+          body.systemInstruction = {
+            parts: [{ text: params.systemInstruction }]
+          };
+        }
+        if (overrideTools.length > 0) {
+          body.tools = overrideTools;
+        }
+        return body;
+      };
 
       (async () => {
         try {
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${effectiveKey}`;
-          const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(reqBody),
-            signal: controller.signal,
-          });
+          let activeModel = model;
+          let activeGenConfig = { ...generationConfig };
+          let reqBody = buildRequestBody(contents, activeGenConfig, activeTools);
+
+          const executeStreamFetch = async (targetModel: string, bodyObj: any) => {
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:streamGenerateContent?alt=sse&key=${effectiveKey}`;
+            return await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(bodyObj),
+              signal: controller.signal,
+            });
+          };
+
+          let res = await executeStreamFetch(activeModel, reqBody);
 
           if (!res.ok) {
-            const errText = await res.text();
-            callbacks.onError(new Error(`Gemini API error (${res.status}): ${errText.slice(0, 200)}`));
-            return;
+            let errText = await res.text();
+            logQuotaOrRateLimitError('Chat', activeModel, errText, res.status);
+            addDebugLog('Chat:APIError', `[Model: ${activeModel}] HTTP ${res.status}: ${errText.slice(0, 240)}`);
+
+            // Retry fallback if preview/lite alias is not found (404) or thinkingConfig/tools rejected (400)
+            if (res.status === 404 || res.status === 400) {
+              const fallbackModel = resolveFallbackApiModelId(activeModel) || 'gemini-2.5-flash';
+              const strippedGenConfig = { ...activeGenConfig };
+              delete strippedGenConfig.thinkingConfig;
+
+              const retryModel = res.status === 404 ? fallbackModel : activeModel;
+              addDebugLog(
+                'Chat:ModelFallback',
+                `Retrying streamGenerateContent with model="${retryModel}" (stripped thinkingConfig) after HTTP ${res.status} on "${activeModel}"`,
+              );
+              activeModel = retryModel;
+              activeGenConfig = strippedGenConfig;
+              reqBody = buildRequestBody(contents, activeGenConfig, activeTools);
+              res = await executeStreamFetch(activeModel, reqBody);
+
+              if (!res.ok && activeModel !== fallbackModel) {
+                activeModel = fallbackModel;
+                reqBody = buildRequestBody(contents, activeGenConfig, tools);
+                res = await executeStreamFetch(activeModel, reqBody);
+              }
+            }
+
+            if (!res.ok) {
+              const finalErrText = await res.text().catch(() => errText);
+              logQuotaOrRateLimitError('Chat', activeModel, finalErrText, res.status);
+              addDebugLog('Chat:APIError', `[Model: ${activeModel}] Final HTTP ${res.status}: ${finalErrText.slice(0, 240)}`);
+              callbacks.onError(new Error(`Gemini API error (${res.status}) [${activeModel}]: ${finalErrText.slice(0, 200)}`));
+              return;
+            }
           }
 
-          const reader = res.body?.getReader();
-          if (!reader) {
-            callbacks.onError(new Error('No response stream available.'));
-            return;
-          }
+          const consumeGeminiStream = async (response: Response) => {
+            const reader = response.body?.getReader();
+            if (!reader) {
+              throw new Error('No response stream available.');
+            }
+            const decoder = new TextDecoder('utf-8');
+            let buffer = '';
+            let emittedChars = 0;
+            const functionCalls: Array<{ name: string; args: Record<string, any> }> = [];
 
-          const decoder = new TextDecoder('utf-8');
-          let buffer = '';
-
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed || !trimmed.startsWith('data: ')) continue;
-              const dataStr = trimmed.slice(6);
+            const processDataPayload = (dataStr: string) => {
+              const trimmedPayload = dataStr.trim();
+              if (!trimmedPayload || trimmedPayload === '[DONE]') return;
               try {
-                const data = JSON.parse(dataStr);
-                const textChunk = data.candidates?.[0]?.content?.parts?.[0]?.text;
+                const data = JSON.parse(trimmedPayload);
+                if (data.error) {
+                  const errMsg = data.error.message || JSON.stringify(data.error);
+                  logQuotaOrRateLimitError('Chat', activeModel, errMsg, data.error.code);
+                  addDebugLog('Chat:APIError', `[Model: ${activeModel}] Stream error payload: ${errMsg}`);
+                  throw new Error(`Gemini API error [${activeModel}]: ${errMsg}`);
+                }
+                const parts: any[] = data.candidates?.[0]?.content?.parts || [];
+                for (const part of parts) {
+                  if (part?.functionCall && part.functionCall.name) {
+                    functionCalls.push({
+                      name: part.functionCall.name,
+                      args: part.functionCall.args || {},
+                    });
+                  }
+                }
+                const nonThoughtText = parts
+                  .filter((p: any) => !p?.thought && typeof p?.text === 'string')
+                  .map((p: any) => p.text)
+                  .join('');
+                const textChunk = nonThoughtText || (!parts[0]?.thought ? data.candidates?.[0]?.content?.parts?.[0]?.text : '');
                 if (textChunk) {
+                  emittedChars += textChunk.length;
                   callbacks.onChunk(textChunk);
                 }
                 const grounding = data.candidates?.[0]?.groundingMetadata;
                 if (grounding && callbacks.onMetadata) {
                   callbacks.onMetadata(grounding);
                 }
-              } catch (_) {}
+              } catch (parseErr: any) {
+                if (parseErr?.message?.startsWith('Gemini API error')) {
+                  throw parseErr;
+                }
+              }
+            };
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split('\n');
+              buffer = lines.pop() || '';
+
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed || !trimmed.startsWith('data:')) continue;
+                processDataPayload(trimmed.slice(5));
+              }
+            }
+            if (buffer.trim().startsWith('data:')) {
+              processDataPayload(buffer.trim().slice(5));
+            }
+            return { emittedChars, functionCalls };
+          };
+
+          let { emittedChars, functionCalls } = await consumeGeminiStream(res);
+
+          // Handle any function calls (change_voice, list_voice_options, or Android device control tools)
+          if (functionCalls.length > 0) {
+            const modelParts: any[] = [];
+            const responseParts: any[] = [];
+            const fallbackMessages: string[] = [];
+
+            for (const fc of functionCalls) {
+              const outcome = await executeSierraToolCall(fc.name, fc.args);
+              fallbackMessages.push(outcome.message);
+              modelParts.push({ functionCall: { name: fc.name, args: fc.args } });
+              responseParts.push({
+                functionResponse: {
+                  name: fc.name,
+                  response: outcome.responsePayload,
+                },
+              });
+            }
+
+            const followUpContents = [
+              ...contents,
+              { role: 'model', parts: modelParts },
+              { role: 'user', parts: responseParts },
+            ];
+            const followUpBody = buildRequestBody(followUpContents, activeGenConfig, activeTools);
+            const followRes = await executeStreamFetch(activeModel, followUpBody);
+            if (followRes.ok) {
+              const followResult = await consumeGeminiStream(followRes);
+              emittedChars += followResult.emittedChars;
+            }
+            if (emittedChars === 0 && fallbackMessages.length > 0) {
+              callbacks.onChunk(fallbackMessages.join('\n\n'));
+              emittedChars += fallbackMessages.join('\n\n').length;
             }
           }
+
+          // If a short message like "Hey" or "Hi" produced 0 text chunks, retry once without thinkingConfig on fallback model
+          if (emittedChars === 0 && functionCalls.length === 0) {
+            const fallbackModel = resolveFallbackApiModelId(activeModel) || 'gemini-2.5-flash';
+            addDebugLog('Chat:EmptyStreamRetry', `[Model: ${activeModel}] Stream returned 0 text chars; retrying with ${fallbackModel} (no thinkingConfig)`);
+            const noThinkConfig = { ...activeGenConfig };
+            delete noThinkConfig.thinkingConfig;
+            const retryBody = buildRequestBody(contents, noThinkConfig, []);
+            const retryRes = await executeStreamFetch(fallbackModel, retryBody);
+            if (retryRes.ok) {
+              await consumeGeminiStream(retryRes);
+            }
+          }
+
           callbacks.onDone();
         } catch (err: any) {
           if (err.name !== 'AbortError') {
+            logQuotaOrRateLimitError('Chat', model, err);
+            addDebugLog('Chat:APIError', `[Model: ${model}] Exception: ${err?.message || String(err)}`);
             callbacks.onError(err);
           }
         }
@@ -1097,6 +1268,8 @@ export async function streamChat(
 
           if (!res.ok) {
             const errText = await res.text();
+            logQuotaOrRateLimitError('Chat', model, errText, res.status);
+            addDebugLog('Chat:APIError', `[Model: ${model}] ${effectiveProvider.toUpperCase()} HTTP ${res.status}: ${errText.slice(0, 200)}`);
             callbacks.onError(new Error(`${effectiveProvider.toUpperCase()} API error (${res.status}): ${errText.slice(0, 200)}`));
             return;
           }
@@ -1134,7 +1307,11 @@ export async function streamChat(
           }
           callbacks.onDone();
         } catch (err: any) {
-          if (err.name !== 'AbortError') callbacks.onError(err);
+          if (err.name !== 'AbortError') {
+            logQuotaOrRateLimitError('Chat', model, err);
+            addDebugLog('Chat:APIError', `[Model: ${model}] ${err?.message || String(err)}`);
+            callbacks.onError(err);
+          }
         }
       })();
 
@@ -1182,6 +1359,8 @@ export async function streamChat(
 
           if (!res.ok) {
             const errText = await res.text();
+            logQuotaOrRateLimitError('Chat', model, errText, res.status);
+            addDebugLog('Chat:APIError', `[Model: ${model}] Anthropic HTTP ${res.status}: ${errText.slice(0, 200)}`);
             callbacks.onError(new Error(`Anthropic API error (${res.status}): ${errText.slice(0, 200)}`));
             return;
           }
@@ -1217,7 +1396,11 @@ export async function streamChat(
           }
           callbacks.onDone();
         } catch (err: any) {
-          if (err.name !== 'AbortError') callbacks.onError(err);
+          if (err.name !== 'AbortError') {
+            logQuotaOrRateLimitError('Chat', model, err);
+            addDebugLog('Chat:APIError', `[Model: ${model}] ${err?.message || String(err)}`);
+            callbacks.onError(err);
+          }
         }
       })();
 
@@ -1258,6 +1441,8 @@ export async function streamChat(
 
           if (!res.ok) {
             const errText = await res.text();
+            logQuotaOrRateLimitError('Chat', model, errText, res.status);
+            addDebugLog('Chat:APIError', `[Model: ${model}] Ollama HTTP ${res.status}: ${errText.slice(0, 200)}`);
             callbacks.onError(new Error(`Ollama API error (${res.status}): ${errText.slice(0, 200)}`));
             return;
           }
@@ -1292,7 +1477,10 @@ export async function streamChat(
           }
           callbacks.onDone();
         } catch (err: any) {
-          if (err.name !== 'AbortError') callbacks.onError(err);
+          if (err.name !== 'AbortError') {
+            addDebugLog('Chat:APIError', `[Model: ${model}] ${err?.message || String(err)}`);
+            callbacks.onError(err);
+          }
         }
       })();
 
@@ -1300,25 +1488,32 @@ export async function streamChat(
     }
   }
 
-  // Web dev behavior remains unchanged
+  // Web / Server proxy behavior
   try {
     const res = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
+      body: JSON.stringify({
+        ...params,
+        functionDeclarations: getAllSierraFunctionDeclarations(),
+      }),
       signal: controller.signal,
     });
 
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('text/event-stream') && !contentType.includes('application/json')) {
       const text = await res.text();
+      logQuotaOrRateLimitError('Chat', effectiveModel, text, res.status);
+      addDebugLog('Chat:APIError', `[Model: ${effectiveModel}] Non-stream response (${res.status}): ${text.slice(0, 160)}`);
       callbacks.onError(new Error(`Server returned non-stream response (${res.status}): ${text.slice(0, 120)}`));
       return () => controller.abort();
     }
 
     if (!res.ok) {
       const errText = await res.text();
-      callbacks.onError(new Error(`Chat request failed (${res.status}): ${errText}`));
+      logQuotaOrRateLimitError('Chat', effectiveModel, errText, res.status);
+      addDebugLog('Chat:APIError', `[Model: ${effectiveModel}] HTTP ${res.status}: ${errText.slice(0, 240)}`);
+      callbacks.onError(new Error(`Chat request failed (${res.status}) [${effectiveModel}]: ${errText}`));
       return () => controller.abort();
     }
 
@@ -1343,13 +1538,22 @@ export async function streamChat(
 
           for (const line of lines) {
             const trimmed = line.trim();
-            if (!trimmed || !trimmed.startsWith('data: ')) continue;
-            const dataStr = trimmed.slice(6);
+            if (!trimmed || !trimmed.startsWith('data:')) continue;
+            const dataStr = trimmed.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
             try {
               const data = JSON.parse(dataStr);
               if (data.error) {
+                logQuotaOrRateLimitError('Chat', effectiveModel, data.error);
+                addDebugLog('Chat:APIError', `[Model: ${effectiveModel}] ${data.error}`);
                 callbacks.onError(new Error(data.error));
                 return;
+              }
+              if (data.toolCall && data.toolCall.name) {
+                const outcome = await executeSierraToolCall(data.toolCall.name, data.toolCall.args || {});
+                if (!data.suppressToolFallbackText) {
+                  callbacks.onChunk(outcome.message);
+                }
               }
               if (data.chunk) {
                 callbacks.onChunk(data.chunk);
@@ -1367,12 +1571,16 @@ export async function streamChat(
         callbacks.onDone();
       } catch (streamErr: any) {
         if (streamErr.name !== 'AbortError') {
+          logQuotaOrRateLimitError('Chat', effectiveModel, streamErr);
+          addDebugLog('Chat:APIError', `[Model: ${effectiveModel}] Stream error: ${streamErr?.message || String(streamErr)}`);
           callbacks.onError(streamErr);
         }
       }
     })();
   } catch (err: any) {
     if (err.name !== 'AbortError') {
+      logQuotaOrRateLimitError('Chat', effectiveModel, err);
+      addDebugLog('Chat:APIError', `[Model: ${effectiveModel}] Fetch error: ${err?.message || String(err)}`);
       callbacks.onError(err);
     }
   }

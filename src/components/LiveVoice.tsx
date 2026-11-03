@@ -9,6 +9,14 @@ import { Button } from './ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Input } from './ui/input';
 import { LIVE_VOICE_MODELS, DEFAULT_LIVE_WEBSOCKET_URL, isGeminiLiveModel } from '../lib/gemini';
+import {
+  LIVE_MODELS,
+  DEFAULT_LIVE_MODEL,
+  getStoredLiveModel,
+  getStoredLiveCustomModel,
+  logQuotaOrRateLimitError,
+} from '../config/models';
+import { executeSierraToolCall } from '../lib/toolRouter';
 import { 
   Mic, MicOff, Loader2, Sparkles, AlertCircle, RefreshCw, Volume2, Headphones, MessageSquare,
   Copy, FileText, Trash2, Check, X, AlertTriangle, ChevronDown,
@@ -320,6 +328,38 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   useEffect(() => {
     migrateVoiceConfigs();
     cleanCorruptedConversationSummaries();
+
+    const handleLiveModelSync = () => {
+      const nextModel = getStoredLiveModel();
+      const nextCustom = getStoredLiveCustomModel();
+      setVoiceModel(nextModel);
+      setCustomVoiceModel(nextCustom);
+    };
+
+    const handleVoiceConfigSync = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const nextIdentity = detail?.identity || getActiveIdentity();
+      const nextPersona = detail?.personaId || getActivePersonaId();
+      const liveCfg = getLiveVoiceConfig(nextPersona as any, nextIdentity);
+      setCompanionIdentity(nextIdentity);
+      setSelectedPersona(nextPersona);
+      if (SUPPORTED_LIVE_VOICES.includes(liveCfg.voiceId as LiveVoiceName)) {
+        setSelectedVoice(liveCfg.voiceId as LiveVoiceName);
+      }
+      setLiveAccent(liveCfg.accent);
+      setLiveTone(liveCfg.tone);
+      const derivedLang = deriveLanguageCodeFromAccent(liveCfg.accent);
+      if (derivedLang) {
+        setSelectedLanguage(derivedLang);
+      }
+    };
+
+    window.addEventListener('sierra_live_model_updated', handleLiveModelSync as EventListener);
+    window.addEventListener('sierra-voice-config-changed', handleVoiceConfigSync as EventListener);
+    return () => {
+      window.removeEventListener('sierra_live_model_updated', handleLiveModelSync as EventListener);
+      window.removeEventListener('sierra-voice-config-changed', handleVoiceConfigSync as EventListener);
+    };
   }, []);
 
   const [selectedLanguage, setSelectedLanguage] = useState<string>(() => {
@@ -2140,6 +2180,56 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               return;
             }
 
+            if (parsed.toolCall) {
+              const functionCalls = Array.isArray(parsed.toolCall.functionCalls)
+                ? parsed.toolCall.functionCalls
+                : [];
+              addDebugLog(
+                'LiveWS:ToolCall',
+                `[LiveWS:ToolCall] Received ${functionCalls.length} tool call(s): ${functionCalls.map((f: any) => f?.name).join(', ')}`
+              );
+              if (functionCalls.length > 0) {
+                const functionResponses: any[] = [];
+                let shouldReconnectForVoice = false;
+                for (const fc of functionCalls) {
+                  const callName = String(fc?.name || '');
+                  const callArgs = fc?.args && typeof fc.args === 'object' ? fc.args : {};
+                  const execRes = await executeSierraToolCall(callName, callArgs);
+                  if (execRes.requiresLiveReconnect) {
+                    shouldReconnectForVoice = true;
+                  }
+                  functionResponses.push({
+                    id: fc?.id,
+                    name: callName,
+                    response: execRes.response,
+                  });
+                }
+                if (ws.readyState === 1) {
+                  const toolRespPayload = {
+                    toolResponse: {
+                      functionResponses,
+                    },
+                  };
+                  ws.send(JSON.stringify(toolRespPayload));
+                  addDebugLog(
+                    'LiveWS:ToolResponse',
+                    `[LiveWS:ToolResponse] Sent ${functionResponses.length} tool response(s)`
+                  );
+                }
+                if (shouldReconnectForVoice) {
+                  addDebugLog(
+                    'LiveWS:VoiceChangeReconnect',
+                    `[LiveWS] Reconnecting Live session cleanly to apply new voice without dropping session or memory summaries.`
+                  );
+                  setTimeout(() => {
+                    flushAndSaveLiveMemorySummary('voice_change_reconnect');
+                    restartLiveSessionIfActive();
+                  }, 350);
+                }
+              }
+              return;
+            }
+
             if (parsed.serverContent) {
               // Interruption - stop and immediately flush playback queue and assistant buffer
               if (parsed.serverContent.interrupted) {
@@ -2372,8 +2462,9 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
             if (parsed.error) {
               const errMsg = parsed.error.message || JSON.stringify(parsed.error);
-              addDebugLog('LiveWS:APIError', `Server API error: ${errMsg}`);
-              addDebugLog('Diag', `[Diag] LiveWS:APIError: ${errMsg}`);
+              logQuotaOrRateLimitError('LiveWS', formattedModel, errMsg);
+              addDebugLog('LiveWS:APIError', `Server API error (${formattedModel}): ${errMsg}`);
+              addDebugLog('Diag', `[Diag] LiveWS:APIError (${formattedModel}): ${errMsg}`);
               console.error("[LiveWS] Server error:", errMsg);
               liveWsReadyRef.current = false;
               isRespondingRef.current = false;
@@ -2420,6 +2511,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           isRespondingRef.current = false; // Never leave isResponding stuck true
 
           let userMsg = `Gemini Live connection closed (code ${code}${reason ? `: ${reason}` : ''})`;
+          logQuotaOrRateLimitError('LiveWS', formattedModel, `${code} ${reason}`);
           if (code === 1007) {
             userMsg = `Gemini Live rejected configuration (code 1007${reason ? `: ${reason}` : ''}). Live models require AUDIO response modalities.`;
             addDebugLog('LiveWS:SetupRejected', userMsg);

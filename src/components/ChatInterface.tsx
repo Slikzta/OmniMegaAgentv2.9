@@ -3,6 +3,13 @@ import { auth, db, useSafeAuthState } from '../lib/firebase';
 import { collection, addDoc, query, orderBy, onSnapshot, serverTimestamp, doc, updateDoc, deleteDoc, getDocs, getDoc, setDoc } from 'firebase/firestore';
 import { MODELS } from '../lib/gemini';
 import {
+  TEXT_MODELS,
+  DEFAULT_TEXT_MODEL,
+  doesModelSupportMapsGrounding,
+  logQuotaOrRateLimitError,
+  getEffectiveTextModel,
+} from '../config/models';
+import {
   streamChat,
   generateMediaImage,
   generateMediaVideo,
@@ -488,6 +495,23 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     setChatVoiceId(cfg.voiceId);
     setChatAccent(cfg.accent || 'Default');
     setChatTone(cfg.tone || 'Default');
+
+    const handleVoiceChanged = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      const nextIdentity = detail?.identity || getActiveIdentity();
+      const nextPersona = detail?.personaId || getActivePersonaId();
+      setCompanionIdentity(nextIdentity);
+      setSelectedPersonaId(nextPersona);
+      const updatedCfg = getChatVoiceConfig(nextPersona as any, nextIdentity);
+      setChatVoiceId(updatedCfg.voiceId);
+      setChatAccent(updatedCfg.accent || 'Default');
+      setChatTone(updatedCfg.tone || 'Default');
+    };
+
+    window.addEventListener('sierra-voice-config-changed', handleVoiceChanged as EventListener);
+    return () => {
+      window.removeEventListener('sierra-voice-config-changed', handleVoiceChanged as EventListener);
+    };
   }, []);
 
   const handlePersonaChange = (id: string) => {
@@ -549,7 +573,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     setActiveProviderModel(modelId);
   };
 
-  const availableChatModels = (providerModels.length > 0 ? providerModels : CHAT_MODELS).filter(
+  const availableChatModels = (providerModels.length > 0 ? providerModels : TEXT_MODELS).filter(
     (m) => !isGeminiLiveModel(m.id)
   );
   const [sessions, setSessions] = useState<{ id: string; title: string; timestamp: any }[]>([]);
@@ -1310,7 +1334,11 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       }
     } catch (error: any) {
       console.error("Chat error:", error);
-      toast.error(error.message || "Failed to get AI response");
+      const errMsg = error?.message || String(error || "Failed to get AI response");
+      const errModel = getEffectiveTextModel(selectedModelId);
+      logQuotaOrRateLimitError('Chat', errModel, errMsg);
+      addDebugLog('Chat:Error', `[Chat] Model=${errModel} Error: ${errMsg}`);
+      toast.error(errMsg);
     } finally {
       setIsLoading(false);
     }
@@ -1717,15 +1745,27 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
               <Switch size="sm" checked={useSearch} onCheckedChange={setUseSearch} className="scale-75 data-checked:bg-blue-500" />
             </div>
 
-            {/* Maps Grounding Chip */}
-            <div
-              className="flex items-center gap-1.5 px-2 h-7 rounded-lg bg-zinc-900/60 border border-zinc-800 shrink-0"
-              title="Grounds replies with Google Maps place and location data (Gemini models)"
-            >
-              <MapPin className={cn("w-3 h-3", useMaps ? "text-green-400" : "text-zinc-500")} />
-              <span className="text-[10px] text-zinc-300 font-medium">Maps</span>
-              <Switch size="sm" checked={useMaps} onCheckedChange={setUseMaps} className="scale-75 data-checked:bg-green-500" />
-            </div>
+            {/* Maps Grounding Chip (Chat Places lookup, separate from open_maps device tool) */}
+            {doesModelSupportMapsGrounding(selectedModelId, activeProvider) ? (
+              <div
+                data-testid="chat-maps-grounding-toggle"
+                className="flex items-center gap-1.5 px-2 h-7 rounded-lg bg-zinc-900/60 border border-zinc-800 shrink-0"
+                title="Look up places in chat answers with Google Maps grounding. Separate from the open_maps device tool, which works regardless of this toggle."
+              >
+                <MapPin className={cn("w-3 h-3", useMaps ? "text-green-400" : "text-zinc-500")} />
+                <span className="text-[10px] text-zinc-300 font-medium">Maps (Chat Places)</span>
+                <Switch size="sm" checked={useMaps} onCheckedChange={setUseMaps} className="scale-75 data-checked:bg-green-500" />
+              </div>
+            ) : (
+              <div
+                data-testid="chat-maps-grounding-unsupported"
+                className="flex items-center gap-1.5 px-2 h-7 rounded-lg bg-zinc-900/40 border border-zinc-800/60 shrink-0 text-[10px] text-zinc-500"
+                title="The selected model does not support Google Maps chat-answer grounding. The open_maps device tool still works regardless."
+              >
+                <MapPin className="w-3 h-3 text-zinc-600" />
+                <span>Maps Places N/A for model (open_maps tool works)</span>
+              </div>
+            )}
 
             {/* Conversation Context Chip (formerly Single/Multi) */}
             <Button 

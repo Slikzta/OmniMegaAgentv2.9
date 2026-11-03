@@ -110,6 +110,28 @@ import {
 export { PROVIDER_METADATA };
 
 import { DEFAULT_LIVE_WEBSOCKET_URL, isGeminiLiveModel } from '../lib/gemini';
+import {
+  TEXT_MODELS,
+  LIVE_MODELS,
+  DEFAULT_TEXT_MODEL,
+  DEFAULT_LIVE_MODEL,
+  getStoredLiveModel,
+  setStoredLiveModel,
+  getStoredLiveCustomModel,
+  setStoredLiveCustomModel,
+  getStoredTextCustomModel,
+  setStoredTextCustomModel,
+} from '../config/models';
+import {
+  DEVICE_CAPABILITIES,
+  getDeviceCapabilitiesConfig,
+  setDeviceCapabilityEnabled,
+  setDirectSmsEnabled,
+  getDevicePermissionsStatus,
+  requestDeviceCapabilityPermission,
+  type DevicePermissionsState,
+  type DeviceCapabilityId,
+} from '../lib/deviceControl';
 
 interface SettingsProps {
   onNavigateToChat?: () => void;
@@ -195,8 +217,10 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   // Form fields for currently selected provider
   const [formModel, setFormModel] = useState<string>('');
   const [customModelInput, setCustomModelInput] = useState<string>(() => {
-    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_voice_custom_model')) || '';
+    return getStoredTextCustomModel() || getStoredLiveCustomModel() || '';
   });
+  const [liveVoiceModel, setLiveVoiceModelState] = useState<string>(() => getStoredLiveModel());
+  const [liveVoiceCustomModel, setLiveVoiceCustomModelState] = useState<string>(() => getStoredLiveCustomModel());
   const [liveVoiceWsUrl, setLiveVoiceWsUrl] = useState<string>(() => {
     return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_voice_endpoint')) || DEFAULT_LIVE_WEBSOCKET_URL;
   });
@@ -204,6 +228,17 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   const [formUrl, setFormUrl] = useState<string>('');
   const [showKey, setShowKey] = useState<boolean>(false);
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(() => getGeminiThinkingLevel());
+
+  // Device Control capabilities & permissions state
+  const [deviceCaps, setDeviceCaps] = useState(() => getDeviceCapabilitiesConfig());
+  const [devicePerms, setDevicePerms] = useState<DevicePermissionsState>({
+    contacts: 'prompt',
+    phone: 'prompt',
+    sms: 'prompt',
+    calendar: 'prompt',
+    callScreeningRole: false,
+    alarm: 'granted',
+  });
 
   // OpenRouter TTS Voice API Key (masked, stored locally on the device)
   const [openRouterKey, setOpenRouterKey] = useState<string>(() => getOpenRouterApiKey());
@@ -249,6 +284,18 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
 
   useEffect(() => {
     migrateVoiceConfigs();
+    getDevicePermissionsStatus()
+      .then((res) => setDevicePerms(res))
+      .catch(() => {});
+    const onLiveModelUpdated = () => {
+      setLiveVoiceModelState(getStoredLiveModel());
+      setLiveVoiceCustomModelState(getStoredLiveCustomModel());
+    };
+    const onDeviceCapsUpdated = () => {
+      setDeviceCaps(getDeviceCapabilitiesConfig());
+    };
+    window.addEventListener('sierra_live_model_updated', onLiveModelUpdated as EventListener);
+    window.addEventListener('sierra_device_capabilities_updated', onDeviceCapsUpdated as EventListener);
     SierraBackgroundVoice.checkBatteryOptimization()
       .then((res) => setIgnoringBatteryOpt(Boolean(res?.isIgnoringBatteryOptimizations)))
       .catch(() => {});
@@ -263,6 +310,10 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
         }
       })
       .catch(() => {});
+    return () => {
+      window.removeEventListener('sierra_live_model_updated', onLiveModelUpdated as EventListener);
+      window.removeEventListener('sierra_device_capabilities_updated', onDeviceCapsUpdated as EventListener);
+    };
   }, []);
 
   const handleToggleBackgroundLive = async () => {
@@ -480,12 +531,12 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('sierra_live_voice_endpoint', liveVoiceWsUrl.trim() || DEFAULT_LIVE_WEBSOCKET_URL);
           if (isGeminiLiveModel(modelToUse)) {
-            localStorage.setItem('sierra_live_voice_model', formModel || modelToUse);
-          }
-          if (trimmedCustom) {
-            localStorage.setItem('sierra_live_voice_custom_model', trimmedCustom);
+            setStoredLiveModel(formModel && isGeminiLiveModel(formModel) ? formModel : modelToUse);
+            setStoredLiveCustomModel(trimmedCustom);
+            setLiveVoiceModelState(getStoredLiveModel());
+            setLiveVoiceCustomModelState(trimmedCustom);
           } else {
-            localStorage.removeItem('sierra_live_voice_custom_model');
+            setStoredTextCustomModel(trimmedCustom);
           }
         }
       }
@@ -1340,6 +1391,100 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                   </button>
                 </div>
               </div>
+
+              {/* Live Voice Model & Custom Model Override (Bound to shared sierra_live_voice_model & sierra_live_voice_custom_model) */}
+              <div className="mt-4 pt-4 border-t border-zinc-800/80 space-y-3" data-testid="settings-live-voice-model-section">
+                <div>
+                  <div className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+                    Live Voice Model &amp; Custom Override
+                  </div>
+                  <p className="text-[11px] text-zinc-400 mt-0.5">
+                    Synced with the Live tab. Custom model override takes priority when filled. Default: <code className="text-zinc-300">{DEFAULT_LIVE_MODEL}</code>.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                      Live Voice Model
+                    </label>
+                    <Select
+                      value={liveVoiceModel}
+                      onValueChange={(val) => {
+                        setLiveVoiceModelState(val);
+                        setStoredLiveModel(val);
+                        toast.success(`Live voice model set to ${val}`);
+                      }}
+                    >
+                      <SelectTrigger
+                        data-testid="settings-live-voice-model-trigger"
+                        className="w-full bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-10 text-xs"
+                      >
+                        <SelectValue placeholder="Select Live model" />
+                      </SelectTrigger>
+                      <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                        {LIVE_MODELS.map((m) => (
+                          <SelectItem key={m.id} value={m.id} className="text-xs">
+                            {m.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                      Custom Live Model Override
+                    </label>
+                    <Input
+                      data-testid="settings-live-voice-custom-model-input"
+                      placeholder={DEFAULT_LIVE_MODEL}
+                      value={liveVoiceCustomModel}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setLiveVoiceCustomModelState(val);
+                        setStoredLiveCustomModel(val);
+                      }}
+                      className="bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-10 text-xs font-mono"
+                    />
+                    <p className="text-[10px] text-zinc-500 mt-1">
+                      {liveVoiceCustomModel.trim() ? (
+                        <span className="text-purple-400 font-medium">
+                          Active custom override: &quot;{liveVoiceCustomModel.trim()}&quot;
+                        </span>
+                      ) : (
+                        'Optional custom Live model ID. Overrides dropdown when filled.'
+                      )}
+                    </p>
+                  </div>
+                </div>
+                {isGeminiLiveExtendedThinkingModel(liveVoiceCustomModel.trim() || liveVoiceModel) && (
+                  <div className="pt-1">
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                      Thinking Level (Extended Thinking)
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {VALID_THINKING_LEVELS.map((lvl) => (
+                        <button
+                          key={lvl}
+                          type="button"
+                          onClick={() => {
+                            const validated = setGeminiThinkingLevel(lvl);
+                            setThinkingLevel(validated);
+                          }}
+                          className={cn(
+                            'py-1.5 rounded-lg text-xs font-semibold uppercase tracking-wider border transition-all',
+                            thinkingLevel === lvl
+                              ? 'bg-purple-600/30 border-purple-500 text-purple-200'
+                              : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                          )}
+                        >
+                          {lvl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             </Card>
 
             {/* 3. Text Chat Voice Section */}
@@ -1970,6 +2115,199 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                 >
                   Set Sierra as default assistant
                 </Button>
+              </div>
+            </Card>
+
+            {/* 6B. Android Device Control & Permissions Section (Tasks 3 & 4) */}
+            <Card
+              data-testid="device-control-settings-card"
+              className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
+                    <Smartphone className="w-5 h-5 text-indigo-400" />
+                    Android Device Control &amp; Permissions
+                  </CardTitle>
+                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                    Control which phone actions Sierra and Tyler are allowed to run via voice or chat tools. Actions marked <strong className="text-amber-300">Confirmation Required</strong> always read back the details and wait for you to say yes before executing.
+                  </CardDescription>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={async () => {
+                    const updated = await getDevicePermissionsStatus();
+                    setDevicePerms(updated);
+                    toast.success('Device permission statuses refreshed');
+                  }}
+                  className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-8 px-3 rounded-xl"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> Refresh Status
+                </Button>
+              </div>
+
+              {/* Optional Direct SMS Toggle (off by default) */}
+              <div className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1 max-w-xl">
+                  <div className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+                    <span>Direct SMS Sending (SEND_SMS Permission)</span>
+                    <span
+                      className={cn(
+                        'text-[10px] px-2 py-0.5 rounded-full border font-medium',
+                        deviceCaps.directSmsEnabled
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                          : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                      )}
+                    >
+                      {deviceCaps.directSmsEnabled ? 'Direct SMS: ON' : 'Default: Pre-fill SMS App'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                    By default, <code className="text-zinc-300">send_text</code> opens your default messaging app with the recipient and message pre-filled so you can press send yourself. Turn this on to allow sending SMS directly via Android <code className="text-zinc-300">SmsManager</code> after verbal confirmation.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    data-testid="toggle-direct-sms-btn"
+                    size="sm"
+                    variant={deviceCaps.directSmsEnabled ? 'default' : 'outline'}
+                    onClick={() => {
+                      const next = !deviceCaps.directSmsEnabled;
+                      const updated = setDirectSmsEnabled(next);
+                      setDeviceCaps(updated);
+                      toast.success(
+                        next
+                          ? 'Direct SMS enabled (requires SEND_SMS permission and verbal confirmation).'
+                          : 'Direct SMS disabled — send_text will open your SMS app pre-filled.'
+                      );
+                    }}
+                    className={cn(
+                      'text-xs font-semibold h-8 px-3 rounded-xl',
+                      deviceCaps.directSmsEnabled
+                        ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                        : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                    )}
+                  >
+                    {deviceCaps.directSmsEnabled ? 'Direct SMS: ON' : 'Direct SMS: OFF (Default)'}
+                  </Button>
+                </div>
+              </div>
+
+              {/* Per-Capability List */}
+              <div className="space-y-2.5">
+                {DEVICE_CAPABILITIES.map((cap) => {
+                  const isEnabled = deviceCaps.enabled[cap.id] !== false;
+                  let permGranted = true;
+                  let permLabel = 'No Runtime Permission Needed';
+                  if (cap.requiredPermissionGroup === 'contacts') {
+                    permGranted = devicePerms.contacts === 'granted';
+                    permLabel = permGranted ? 'READ_CONTACTS: Granted' : `READ_CONTACTS: ${devicePerms.contacts}`;
+                  } else if (cap.requiredPermissionGroup === 'phone') {
+                    permGranted = devicePerms.phone === 'granted';
+                    permLabel = permGranted ? 'CALL_PHONE: Granted' : `CALL_PHONE: ${devicePerms.phone} (falls back to dialer)`;
+                  } else if (cap.requiredPermissionGroup === 'sms') {
+                    permGranted = !deviceCaps.directSmsEnabled || devicePerms.sms === 'granted';
+                    permLabel = deviceCaps.directSmsEnabled
+                      ? (devicePerms.sms === 'granted' ? 'SEND_SMS: Granted' : `SEND_SMS: ${devicePerms.sms}`)
+                      : 'Pre-filled SMS Intent (No permission needed)';
+                  } else if (cap.requiredPermissionGroup === 'calendar') {
+                    permGranted = devicePerms.calendar === 'granted';
+                    permLabel = permGranted ? 'CALENDAR: Granted' : `CALENDAR: ${devicePerms.calendar}`;
+                  } else if (cap.requiredPermissionGroup === 'call_screening') {
+                    permGranted = Boolean(devicePerms.callScreeningRole);
+                    permLabel = permGranted
+                      ? 'Call Screening Role: Active'
+                      : 'Call Screening Role: Not Granted (local list still saved)';
+                  } else if (cap.requiredPermissionGroup === 'alarm') {
+                    permGranted = true;
+                    permLabel = 'SET_ALARM (Install-time)';
+                  }
+
+                  const needsPermissionButton =
+                    cap.requiredPermissionGroup !== 'none' &&
+                    cap.requiredPermissionGroup !== 'alarm' &&
+                    !(cap.requiredPermissionGroup === 'sms' && !deviceCaps.directSmsEnabled);
+
+                  return (
+                    <div
+                      key={cap.id}
+                      data-testid={`device-capability-row-${cap.id}`}
+                      className="p-3.5 rounded-xl bg-zinc-950/60 border border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold text-white">{cap.label}</span>
+                          <code className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-purple-300 font-mono">
+                            {cap.id}
+                          </code>
+                          {cap.requiresConfirmation ? (
+                            <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
+                              Confirmation Required
+                            </span>
+                          ) : (
+                            <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700 font-medium">
+                              No Confirmation Needed
+                            </span>
+                          )}
+                          <span
+                            className={cn(
+                              'text-[9.5px] px-2 py-0.5 rounded-full border font-medium',
+                              permGranted
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            )}
+                          >
+                            {permLabel}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-zinc-400 leading-relaxed">{cap.description}</p>
+                        <p className="text-[10px] text-zinc-500 leading-relaxed">
+                          <strong>Rationale:</strong> {cap.rationale}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {needsPermissionButton && (
+                          <Button
+                            data-testid={`request-permission-${cap.id}`}
+                            size="sm"
+                            variant="outline"
+                            onClick={async () => {
+                              const nextPerms = await requestDeviceCapabilityPermission(cap.requiredPermissionGroup);
+                              setDevicePerms(nextPerms);
+                              toast.info(`Updated permission status for ${cap.label}`);
+                            }}
+                            className="border-indigo-500/40 bg-indigo-950/30 hover:bg-indigo-900/40 text-indigo-200 text-[11px] h-8 px-3 rounded-lg"
+                          >
+                            {cap.requiredPermissionGroup === 'call_screening'
+                              ? 'Grant Call Screening Role'
+                              : 'Request Permission'}
+                          </Button>
+                        )}
+                        <Button
+                          data-testid={`toggle-capability-${cap.id}`}
+                          size="sm"
+                          variant={isEnabled ? 'default' : 'outline'}
+                          onClick={() => {
+                            const next = !isEnabled;
+                            const updated = setDeviceCapabilityEnabled(cap.id as DeviceCapabilityId, next);
+                            setDeviceCaps(updated);
+                            toast.success(`${cap.label} ${next ? 'enabled' : 'disabled'}`);
+                          }}
+                          className={cn(
+                            'text-[11px] font-semibold h-8 px-3 rounded-lg',
+                            isEnabled
+                              ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                              : 'border-zinc-700 text-zinc-400 hover:bg-zinc-800'
+                          )}
+                        >
+                          {isEnabled ? 'Enabled' : 'Disabled'}
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </Card>
 
