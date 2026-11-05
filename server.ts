@@ -494,6 +494,9 @@ async function startServer() {
           { category: HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY, threshold: HarmBlockThreshold.BLOCK_NONE },
         ];
 
+        let emittedChars = 0;
+        let emittedToolCalls = 0;
+
         const runStream = async (targetModel: string, withThinking: boolean, targetTools: any[]) => {
           const stream = await ai.models.generateContentStream({
             model: targetModel,
@@ -509,8 +512,6 @@ async function startServer() {
             },
           });
 
-          let emittedChars = 0;
-          let emittedToolCalls = 0;
           for await (const chunk of stream) {
             const parts: any[] = chunk.candidates?.[0]?.content?.parts || [];
             for (const part of parts) {
@@ -545,6 +546,9 @@ async function startServer() {
         try {
           streamOutcome = await runStream(modelToUse, supportsThinking, tools);
         } catch (primaryErr: any) {
+          if (emittedChars > 0 || emittedToolCalls > 0) {
+            throw primaryErr;
+          }
           const fallbackModel = resolveFallbackApiModelId(modelToUse) || "gemini-2.5-flash";
           console.warn(
             `[API:Chat] Primary model "${modelToUse}" threw error (${primaryErr?.message || primaryErr}). Falling back to "${fallbackModel}" without thinkingConfig.`,
@@ -554,7 +558,7 @@ async function startServer() {
 
         if (streamOutcome.emittedChars === 0 && streamOutcome.emittedToolCalls === 0) {
           const fallbackModel = resolveFallbackApiModelId(modelToUse) || "gemini-2.5-flash";
-          await runStream(fallbackModel, false, []);
+          streamOutcome = await runStream(fallbackModel, false, []);
         }
 
         sendSSE({ done: true });
