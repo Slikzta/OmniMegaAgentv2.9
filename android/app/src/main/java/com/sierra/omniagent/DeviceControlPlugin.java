@@ -16,7 +16,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.AlarmClock;
 import android.provider.CalendarContract;
+import android.provider.CallLog;
 import android.provider.ContactsContract;
+import android.provider.Telephony;
 import android.telephony.SmsManager;
 import android.util.Log;
 
@@ -59,6 +61,14 @@ import java.util.TimeZone;
             strings = { Manifest.permission.SEND_SMS }
         ),
         @Permission(
+            alias = "read_sms",
+            strings = { Manifest.permission.READ_SMS }
+        ),
+        @Permission(
+            alias = "call_log",
+            strings = { Manifest.permission.READ_CALL_LOG }
+        ),
+        @Permission(
             alias = "calendar",
             strings = {
                 Manifest.permission.READ_CALENDAR,
@@ -91,6 +101,8 @@ public class DeviceControlPlugin extends Plugin {
         ret.put("contacts", mapPermState(getPermissionState("contacts")));
         ret.put("phone", mapPermState(getPermissionState("phone")));
         ret.put("sms", mapPermState(getPermissionState("sms")));
+        ret.put("readSms", mapPermState(getPermissionState("read_sms")));
+        ret.put("callLog", mapPermState(getPermissionState("call_log")));
         ret.put("calendar", mapPermState(getPermissionState("calendar")));
         ret.put("callScreeningRole", isCallScreeningRoleHeld());
         ret.put("alarm", "granted");
@@ -105,7 +117,7 @@ public class DeviceControlPlugin extends Plugin {
     @PluginMethod
     public void requestCapabilityPermission(PluginCall call) {
         String group = call.getString("group", "");
-        if ("contacts".equals(group) || "phone".equals(group) || "sms".equals(group) || "calendar".equals(group)) {
+        if ("contacts".equals(group) || "phone".equals(group) || "sms".equals(group) || "read_sms".equals(group) || "call_log".equals(group) || "calendar".equals(group)) {
             requestPermissionForAlias(group, call, "onCapabilityPermissionResult");
             return;
         }
@@ -158,9 +170,18 @@ public class DeviceControlPlugin extends Plugin {
         call.resolve(res);
     }
 
+    private String normalizeForAppMatch(String raw) {
+        if (raw == null) return "";
+        return raw.toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9\\s]", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
     /**
-     * Task 3.1: open_app — Launch an installed app by spoken name or package ID.
-     * Uses PackageManager to resolve spoken app names to installed packages, and asks for clarification if multiple match.
+     * Task 3.1 & 5: open_app — Launch an installed app by spoken name or package ID.
+     * Case-insensitive, ignores punctuation, matches on app label first (exact normalized label),
+     * then partial label, then package name. If more than one app matches, returns the matches so Sierra asks which one.
      */
     @PluginMethod
     public void openApp(PluginCall call) {
@@ -176,6 +197,7 @@ public class DeviceControlPlugin extends Plugin {
                     launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     getContext().startActivity(launchIntent);
                     JSObject res = new JSObject();
+                    res.put("ok", true);
                     res.put("success", true);
                     res.put("launchedPackage", packageName);
                     res.put("launchedLabel", appName.isEmpty() ? packageName : appName);
@@ -186,7 +208,9 @@ public class DeviceControlPlugin extends Plugin {
 
             if (appName.isEmpty()) {
                 JSObject res = new JSObject();
+                res.put("ok", false);
                 res.put("success", false);
+                res.put("reason", "Please provide an appName or packageName to open.");
                 res.put("error", "Please provide an appName or packageName to open.");
                 call.resolve(res);
                 return;
@@ -196,9 +220,13 @@ public class DeviceControlPlugin extends Plugin {
             mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
             List<ResolveInfo> resolvedApps = pm.queryIntentActivities(mainIntent, 0);
 
+            String normQuery = normalizeForAppMatch(appName);
+            String compactQuery = normQuery.replace(" ", "");
             String queryLower = appName.toLowerCase(Locale.ROOT);
-            List<JSObject> exactMatches = new ArrayList<>();
-            List<JSObject> partialMatches = new ArrayList<>();
+
+            List<JSObject> exactLabelMatches = new ArrayList<>();
+            List<JSObject> partialLabelMatches = new ArrayList<>();
+            List<JSObject> packageMatches = new ArrayList<>();
             Set<String> seenPackages = new HashSet<>();
 
             for (ResolveInfo info : resolvedApps) {
@@ -209,26 +237,41 @@ public class DeviceControlPlugin extends Plugin {
 
                 CharSequence labelCs = info.loadLabel(pm);
                 String label = labelCs != null ? labelCs.toString().trim() : pkg;
-                String labelLower = label.toLowerCase(Locale.ROOT);
+                String normLabel = normalizeForAppMatch(label);
+                String compactLabel = normLabel.replace(" ", "");
                 String pkgLower = pkg.toLowerCase(Locale.ROOT);
+                String normPkg = normalizeForAppMatch(pkg);
+                String compactPkg = normPkg.replace(" ", "");
 
                 JSObject item = new JSObject();
                 item.put("label", label);
                 item.put("packageName", pkg);
 
-                if (labelLower.equals(queryLower) || pkgLower.equals(queryLower)) {
-                    exactMatches.add(item);
-                } else if (labelLower.contains(queryLower) || queryLower.contains(labelLower) || pkgLower.contains(queryLower)) {
-                    partialMatches.add(item);
+                if (!normLabel.isEmpty() && (normLabel.equals(normQuery) || (!compactQuery.isEmpty() && compactLabel.equals(compactQuery)))) {
+                    exactLabelMatches.add(item);
+                } else if (!normLabel.isEmpty() && (normLabel.contains(normQuery) || normQuery.contains(normLabel) || (!compactQuery.isEmpty() && (compactLabel.contains(compactQuery) || compactQuery.contains(compactLabel))))) {
+                    partialLabelMatches.add(item);
+                } else if (pkgLower.equals(queryLower) || pkgLower.contains(queryLower) || normPkg.contains(normQuery) || (!compactQuery.isEmpty() && compactPkg.contains(compactQuery))) {
+                    packageMatches.add(item);
                 }
             }
 
-            List<JSObject> targetList = !exactMatches.isEmpty() ? exactMatches : partialMatches;
+            List<JSObject> targetList;
+            if (!exactLabelMatches.isEmpty()) {
+                targetList = exactLabelMatches;
+            } else if (!partialLabelMatches.isEmpty()) {
+                targetList = partialLabelMatches;
+            } else {
+                targetList = packageMatches;
+            }
 
             if (targetList.isEmpty()) {
+                String msg = "No installed launchable app found matching \"" + appName + "\".";
                 JSObject res = new JSObject();
+                res.put("ok", false);
                 res.put("success", false);
-                res.put("error", "No installed launchable app found matching \"" + appName + "\".");
+                res.put("reason", msg);
+                res.put("error", msg);
                 call.resolve(res);
                 return;
             }
@@ -239,9 +282,11 @@ public class DeviceControlPlugin extends Plugin {
                     matchesArr.put(targetList.get(i));
                 }
                 JSObject res = new JSObject();
+                res.put("ok", false);
                 res.put("success", false);
                 res.put("needsClarification", true);
                 res.put("matches", matchesArr);
+                res.put("reason", "Multiple installed apps match \"" + appName + "\". Ask the user which one they want to open.");
                 call.resolve(res);
                 return;
             }
@@ -251,9 +296,12 @@ public class DeviceControlPlugin extends Plugin {
             String chosenLabel = chosen.getString("label");
             Intent launch = pm.getLaunchIntentForPackage(chosenPkg);
             if (launch == null) {
+                String msg = "Found app \"" + chosenLabel + "\" (" + chosenPkg + "), but it has no launch intent.";
                 JSObject res = new JSObject();
+                res.put("ok", false);
                 res.put("success", false);
-                res.put("error", "Found app \"" + chosenLabel + "\" (" + chosenPkg + "), but it has no launch intent.");
+                res.put("reason", msg);
+                res.put("error", msg);
                 call.resolve(res);
                 return;
             }
@@ -261,6 +309,7 @@ public class DeviceControlPlugin extends Plugin {
             getContext().startActivity(launch);
 
             JSObject res = new JSObject();
+            res.put("ok", true);
             res.put("success", true);
             res.put("launchedPackage", chosenPkg);
             res.put("launchedLabel", chosenLabel);
@@ -268,7 +317,9 @@ public class DeviceControlPlugin extends Plugin {
         } catch (Exception e) {
             Log.e(TAG, "openApp failed", e);
             JSObject res = new JSObject();
+            res.put("ok", false);
             res.put("success", false);
+            res.put("reason", "Failed to open app: " + e.getMessage());
             res.put("error", "Failed to open app: " + e.getMessage());
             call.resolve(res);
         }
@@ -1014,9 +1065,405 @@ public class DeviceControlPlugin extends Plugin {
         } catch (Exception e) {
             Log.e(TAG, "createReminder failed", e);
             JSObject res = new JSObject();
+            res.put("ok", false);
             res.put("success", false);
+            res.put("reason", "Failed to create calendar reminder: " + e.getMessage());
             res.put("error", "Failed to create calendar reminder: " + e.getMessage());
             call.resolve(res);
         }
+    }
+
+    /**
+     * Task 4: open_url — Opens a web page in the default browser via ACTION_VIEW.
+     * Accepts a URL or bare domain, adds https:// when no scheme is present, and rejects anything not http: or https:.
+     */
+    @PluginMethod
+    public void openUrl(PluginCall call) {
+        String rawUrl = call.getString("url", "").trim();
+        if (rawUrl.isEmpty()) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("reason", "URL is required for open_url.");
+            res.put("error", "URL is required for open_url.");
+            call.resolve(res);
+            return;
+        }
+
+        String candidate = rawUrl;
+        if (!candidate.matches("^[a-zA-Z][a-zA-Z0-9+.-]*:.*")) {
+            candidate = "https://" + candidate;
+        }
+
+        Uri uri = Uri.parse(candidate);
+        String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            String msg = "Rejected URL scheme \"" + scheme + ":\". Only http: and https: URLs are allowed.";
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("reason", msg);
+            res.put("error", msg);
+            call.resolve(res);
+            return;
+        }
+
+        try {
+            Intent viewIntent = new Intent(Intent.ACTION_VIEW, uri);
+            viewIntent.addCategory(Intent.CATEGORY_BROWSABLE);
+            viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(viewIntent);
+
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("success", true);
+            res.put("url", uri.toString());
+            res.put("message", "Opened " + uri.toString() + " in default browser.");
+            call.resolve(res);
+        } catch (Exception e) {
+            Log.e(TAG, "openUrl failed", e);
+            String msg = "Could not open URL in browser: " + e.getMessage();
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("reason", msg);
+            res.put("error", msg);
+            call.resolve(res);
+        }
+    }
+
+    /**
+     * Task 4: web_search — Takes a query and opens a browser search results page for it.
+     */
+    @PluginMethod
+    public void webSearch(PluginCall call) {
+        String query = call.getString("query", "").trim();
+        if (query.isEmpty()) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("reason", "Search query is required for web_search.");
+            res.put("error", "Search query is required for web_search.");
+            call.resolve(res);
+            return;
+        }
+
+        try {
+            String searchUrl = "https://www.google.com/search?q=" + Uri.encode(query);
+            Uri uri = Uri.parse(searchUrl);
+            Intent viewIntent = new Intent(Intent.ACTION_VIEW, uri);
+            viewIntent.addCategory(Intent.CATEGORY_BROWSABLE);
+            viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(viewIntent);
+
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("success", true);
+            res.put("query", query);
+            res.put("url", searchUrl);
+            res.put("message", "Opened browser search results for \"" + query + "\".");
+            call.resolve(res);
+        } catch (Exception e) {
+            Log.e(TAG, "webSearch failed", e);
+            String msg = "Could not open browser for web search: " + e.getMessage();
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("reason", msg);
+            res.put("error", msg);
+            call.resolve(res);
+        }
+    }
+
+    private String resolveContactDisplayNameByNumber(ContentResolver resolver, String phoneNumber) {
+        if (phoneNumber == null || phoneNumber.trim().isEmpty()) return "";
+        if (getPermissionState("contacts") != PermissionState.GRANTED) {
+            return "";
+        }
+        Uri lookupUri = Uri.withAppendedPath(
+                ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+                Uri.encode(phoneNumber.trim())
+        );
+        String[] projection = new String[] { ContactsContract.PhoneLookup.DISPLAY_NAME };
+        try (Cursor c = resolver.query(lookupUri, projection, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String name = c.getString(0);
+                if (name != null && !name.trim().isEmpty()) {
+                    return name.trim();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    /**
+     * Task 4: read_messages — Reads the user's SMS inbox via READ_SMS (Telephony.Sms.Inbox.CONTENT_URI).
+     * Parameters: optional contact (name or number filter), optional unreadOnly (boolean), optional maxResults (default 5, cap 20).
+     */
+    @PluginMethod
+    public void readMessages(PluginCall call) {
+        if (getPermissionState("read_sms") != PermissionState.GRANTED) {
+            requestPermissionForAlias("read_sms", call, "onReadMessagesPermissionResult");
+            return;
+        }
+        executeReadMessages(call);
+    }
+
+    @PermissionCallback
+    private void onReadMessagesPermissionResult(PluginCall call) {
+        if (getPermissionState("read_sms") != PermissionState.GRANTED) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("permissionDenied", true);
+            res.put("reason", "READ_SMS permission not granted");
+            res.put("error", "READ_SMS permission not granted");
+            call.resolve(res);
+            return;
+        }
+        executeReadMessages(call);
+    }
+
+    private void executeReadMessages(PluginCall call) {
+        String contactFilter = call.getString("contact", "").trim().toLowerCase(Locale.ROOT);
+        boolean unreadOnly = Boolean.TRUE.equals(call.getBoolean("unreadOnly", false));
+        Integer maxObj = call.getInt("maxResults", 5);
+        int maxResults = maxObj != null ? Math.max(1, Math.min(20, maxObj)) : 5;
+
+        ContentResolver resolver = getContext().getContentResolver();
+        JSArray messagesArr = new JSArray();
+
+        String selection = unreadOnly ? (Telephony.Sms.READ + " = 0") : null;
+        String[] projection = new String[] {
+            Telephony.Sms._ID,
+            Telephony.Sms.ADDRESS,
+            Telephony.Sms.DATE,
+            Telephony.Sms.READ,
+            Telephony.Sms.BODY
+        };
+
+        try (Cursor cursor = resolver.query(
+                Telephony.Sms.Inbox.CONTENT_URI,
+                projection,
+                selection,
+                null,
+                Telephony.Sms.DATE + " DESC"
+        )) {
+            if (cursor != null) {
+                int addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS);
+                int dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE);
+                int readIdx = cursor.getColumnIndex(Telephony.Sms.READ);
+                int bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY);
+
+                while (cursor.moveToNext() && messagesArr.length() < maxResults) {
+                    String address = addrIdx >= 0 && cursor.getString(addrIdx) != null ? cursor.getString(addrIdx).trim() : "";
+                    long timestamp = dateIdx >= 0 ? cursor.getLong(dateIdx) : 0L;
+                    boolean isRead = readIdx >= 0 && cursor.getInt(readIdx) == 1;
+                    String body = bodyIdx >= 0 && cursor.getString(bodyIdx) != null ? cursor.getString(bodyIdx) : "";
+
+                    String resolvedName = resolveContactDisplayNameByNumber(resolver, address);
+                    String senderDisplay = !resolvedName.isEmpty() ? resolvedName : (!address.isEmpty() ? address : "Unknown");
+
+                    if (!contactFilter.isEmpty()) {
+                        String combined = (senderDisplay + " " + address).toLowerCase(Locale.ROOT);
+                        String digitsFilter = contactFilter.replaceAll("[^0-9+]", "");
+                        String digitsAddr = address.replaceAll("[^0-9+]", "");
+                        boolean nameOrRawMatch = combined.contains(contactFilter);
+                        boolean digitMatch = !digitsFilter.isEmpty() && digitsAddr.contains(digitsFilter);
+                        if (!nameOrRawMatch && !digitMatch) {
+                            continue;
+                        }
+                    }
+
+                    JSObject msgObj = new JSObject();
+                    msgObj.put("sender", senderDisplay);
+                    msgObj.put("number", address);
+                    msgObj.put("timestamp", timestamp);
+                    msgObj.put("dateIso", formatMillisToIso(timestamp));
+                    msgObj.put("read", isRead);
+                    msgObj.put("body", body);
+                    messagesArr.put(msgObj);
+                }
+            }
+
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("success", true);
+            res.put("count", messagesArr.length());
+            res.put("messages", messagesArr);
+            call.resolve(res);
+        } catch (Exception e) {
+            Log.e(TAG, "readMessages failed", e);
+            String msg = "Failed to read SMS inbox: " + e.getMessage();
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("reason", msg);
+            res.put("error", msg);
+            call.resolve(res);
+        }
+    }
+
+    /**
+     * Task 4: read_call_log — Reads recent calls via READ_CALL_LOG (CallLog.Calls.CONTENT_URI).
+     * Parameters: optional contact filter, optional type (missed, incoming, outgoing), optional maxResults (default 5, cap 20).
+     */
+    @PluginMethod
+    public void readCallLog(PluginCall call) {
+        if (getPermissionState("call_log") != PermissionState.GRANTED) {
+            requestPermissionForAlias("call_log", call, "onReadCallLogPermissionResult");
+            return;
+        }
+        executeReadCallLog(call);
+    }
+
+    @PermissionCallback
+    private void onReadCallLogPermissionResult(PluginCall call) {
+        if (getPermissionState("call_log") != PermissionState.GRANTED) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("permissionDenied", true);
+            res.put("reason", "READ_CALL_LOG permission not granted");
+            res.put("error", "READ_CALL_LOG permission not granted");
+            call.resolve(res);
+            return;
+        }
+        executeReadCallLog(call);
+    }
+
+    private String mapCallLogType(int callType) {
+        if (callType == CallLog.Calls.INCOMING_TYPE) return "incoming";
+        if (callType == CallLog.Calls.OUTGOING_TYPE) return "outgoing";
+        if (callType == CallLog.Calls.MISSED_TYPE || callType == CallLog.Calls.REJECTED_TYPE) return "missed";
+        return "other";
+    }
+
+    private void executeReadCallLog(PluginCall call) {
+        String contactFilter = call.getString("contact", "").trim().toLowerCase(Locale.ROOT);
+        String typeFilter = call.getString("type", "").trim().toLowerCase(Locale.ROOT);
+        Integer maxObj = call.getInt("maxResults", 5);
+        int maxResults = maxObj != null ? Math.max(1, Math.min(20, maxObj)) : 5;
+
+        ContentResolver resolver = getContext().getContentResolver();
+        JSArray callsArr = new JSArray();
+
+        String[] projection = new String[] {
+            CallLog.Calls.NUMBER,
+            CallLog.Calls.CACHED_NAME,
+            CallLog.Calls.TYPE,
+            CallLog.Calls.DATE,
+            CallLog.Calls.DURATION
+        };
+
+        try (Cursor cursor = resolver.query(
+                CallLog.Calls.CONTENT_URI,
+                projection,
+                null,
+                null,
+                CallLog.Calls.DATE + " DESC"
+        )) {
+            if (cursor != null) {
+                int numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER);
+                int nameIdx = cursor.getColumnIndex(CallLog.Calls.CACHED_NAME);
+                int typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE);
+                int dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE);
+                int durIdx = cursor.getColumnIndex(CallLog.Calls.DURATION);
+
+                while (cursor.moveToNext() && callsArr.length() < maxResults) {
+                    String number = numIdx >= 0 && cursor.getString(numIdx) != null ? cursor.getString(numIdx).trim() : "";
+                    String cachedName = nameIdx >= 0 && cursor.getString(nameIdx) != null ? cursor.getString(nameIdx).trim() : "";
+                    int rawType = typeIdx >= 0 ? cursor.getInt(typeIdx) : 0;
+                    long timestamp = dateIdx >= 0 ? cursor.getLong(dateIdx) : 0L;
+                    long durationSeconds = durIdx >= 0 ? cursor.getLong(durIdx) : 0L;
+
+                    String mappedType = mapCallLogType(rawType);
+                    if (!typeFilter.isEmpty() && ("missed".equals(typeFilter) || "incoming".equals(typeFilter) || "outgoing".equals(typeFilter))) {
+                        if (!typeFilter.equals(mappedType)) {
+                            continue;
+                        }
+                    }
+
+                    String displayName = !cachedName.isEmpty() ? cachedName : resolveContactDisplayNameByNumber(resolver, number);
+                    String nameOrNumber = !displayName.isEmpty() ? displayName : (!number.isEmpty() ? number : "Unknown");
+
+                    if (!contactFilter.isEmpty()) {
+                        String combined = (nameOrNumber + " " + number).toLowerCase(Locale.ROOT);
+                        String digitsFilter = contactFilter.replaceAll("[^0-9+]", "");
+                        String digitsNum = number.replaceAll("[^0-9+]", "");
+                        boolean nameOrRawMatch = combined.contains(contactFilter);
+                        boolean digitMatch = !digitsFilter.isEmpty() && digitsNum.contains(digitsFilter);
+                        if (!nameOrRawMatch && !digitMatch) {
+                            continue;
+                        }
+                    }
+
+                    JSObject callObj = new JSObject();
+                    callObj.put("name", nameOrNumber);
+                    callObj.put("number", number);
+                    callObj.put("type", mappedType);
+                    callObj.put("timestamp", timestamp);
+                    callObj.put("dateIso", formatMillisToIso(timestamp));
+                    callObj.put("durationSeconds", durationSeconds);
+                    callsArr.put(callObj);
+                }
+            }
+
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("success", true);
+            res.put("count", callsArr.length());
+            res.put("calls", callsArr);
+            call.resolve(res);
+        } catch (Exception e) {
+            Log.e(TAG, "readCallLog failed", e);
+            String msg = "Failed to read call log: " + e.getMessage();
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("reason", msg);
+            res.put("error", msg);
+            call.resolve(res);
+        }
+    }
+
+    /**
+     * Task 4: get_current_time — Returns the device's current date, time, day of week, and timezone.
+     */
+    @PluginMethod
+    public void getCurrentTime(PluginCall call) {
+        long now = System.currentTimeMillis();
+        Date d = new Date(now);
+        TimeZone tz = TimeZone.getDefault();
+
+        SimpleDateFormat isoFmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US);
+        isoFmt.setTimeZone(tz);
+        SimpleDateFormat dateFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        dateFmt.setTimeZone(tz);
+        SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
+        timeFmt.setTimeZone(tz);
+        SimpleDateFormat dowFmt = new SimpleDateFormat("EEEE", Locale.US);
+        dowFmt.setTimeZone(tz);
+
+        String iso = isoFmt.format(d);
+        String dateStr = dateFmt.format(d);
+        String timeStr = timeFmt.format(d);
+        String dayOfWeek = dowFmt.format(d);
+        String tzId = tz.getID();
+        int offsetMinutes = tz.getOffset(now) / 60000;
+
+        JSObject res = new JSObject();
+        res.put("ok", true);
+        res.put("success", true);
+        res.put("timestampMs", now);
+        res.put("iso", iso);
+        res.put("date", dateStr);
+        res.put("time", timeStr);
+        res.put("dayOfWeek", dayOfWeek);
+        res.put("timezone", tzId);
+        res.put("timezoneOffsetMinutes", offsetMinutes);
+        res.put("message", "Current device time is " + dayOfWeek + ", " + dateStr + " " + timeStr + " (" + tzId + ").");
+        call.resolve(res);
     }
 }

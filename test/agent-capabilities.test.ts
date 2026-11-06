@@ -3737,12 +3737,309 @@ test("Tasks 3 & 4: Android device control tools wrapper, confirmation gates, per
   } finally {
     __setDeviceControlPluginForTests(null);
   }
+});
+
+test("Live Session Fixes & Assistant Tools Suite: Failure Shape, open_url Schemes, open_app Fuzzy Match, SMS/CallLog Clamping & Transcription Fallback", async () => {
+  const {
+    DEVICE_CONTROL_TOOL_NAMES,
+    DEVICE_CAPABILITY_DEFINITIONS,
+    normalizeAndValidateOpenUrl,
+    clampReadMaxResults,
+    matchInstalledApps,
+    sanitizeToolArgsForLog,
+    executeDeviceControlTool,
+    setReadMessagesAndCallLogEnabled,
+    getDeviceCapabilitiesConfig,
+    __setDeviceControlPluginForTests,
+  } = await import("../src/lib/deviceControl.ts");
+  const { executeSierraToolCall, getAllSierraDeclarations } = await import("../src/lib/toolRouter.ts");
+  const {
+    resolveAndBuildLiveSetupPayload,
+    buildSierraSystemInstruction,
+    LIVE_VAD_SILENCE_DURATION_MS,
+  } = await import("../src/lib/persona.ts");
+
+  // 1. All 16 device control tools + 2 voice tools (18 total declarations) registered
+  assert.strictEqual(DEVICE_CONTROL_TOOL_NAMES.length, 16);
+  assert.strictEqual(DEVICE_CAPABILITY_DEFINITIONS.length, 16);
+  const allDecls = getAllSierraDeclarations();
+  assert.strictEqual(allDecls.length, 18);
+  for (const toolName of ["open_url", "web_search", "read_messages", "read_call_log", "get_current_time"]) {
+    assert.ok(allDecls.some((d) => d.name === toolName), `Missing declaration for ${toolName}`);
+  }
+
+  // 2. open_url scheme handling (normalizeAndValidateOpenUrl)
+  const bareDomain = normalizeAndValidateOpenUrl("sydney.edu.au/news");
+  assert.strictEqual(bareDomain.ok, true);
+  assert.strictEqual(bareDomain.normalizedUrl, "https://sydney.edu.au/news");
+
+  const validHttps = normalizeAndValidateOpenUrl("https://www.google.com/maps");
+  assert.strictEqual(validHttps.ok, true);
+  assert.strictEqual(validHttps.normalizedUrl, "https://www.google.com/maps");
+
+  const validHttp = normalizeAndValidateOpenUrl("http://example.org/test");
+  assert.strictEqual(validHttp.ok, true);
+  assert.strictEqual(validHttp.normalizedUrl, "http://example.org/test");
+
+  const rejectedJs = normalizeAndValidateOpenUrl("javascript:alert(1)");
+  assert.strictEqual(rejectedJs.ok, false);
+  assert.ok(rejectedJs.reason?.includes("Only http: and https:"));
+
+  const rejectedFile = normalizeAndValidateOpenUrl("file:///sdcard/secret.txt");
+  assert.strictEqual(rejectedFile.ok, false);
+  assert.ok(rejectedFile.reason?.includes("Only http: and https:"));
+
+  const rejectedEmpty = normalizeAndValidateOpenUrl("   ");
+  assert.strictEqual(rejectedEmpty.ok, false);
+
+  // 3. open_app fuzzy matching (case-insensitive, ignores punctuation, label -> partial label -> package)
+  const sampleApps = [
+    { name: "YouTube", packageName: "com.google.android.youtube" },
+    { name: "YouTube Music", packageName: "com.google.android.apps.youtube.music" },
+    { name: "CommBank", packageName: "com.commbank.netbank" },
+    { name: "NAB Mobile Banking", packageName: "au.com.nab.mobile" },
+    { name: "ANZ Plus Banking", packageName: "com.anz.android" },
+  ];
+
+  // Exact label match takes priority over partial label match ("YouTube" vs "YouTube Music")
+  const exactYt = matchInstalledApps("youtube!", sampleApps);
+  assert.strictEqual(exactYt.matchStage, "exact_label");
+  assert.strictEqual(exactYt.matches.length, 1);
+  assert.strictEqual(exactYt.matches[0].packageName, "com.google.android.youtube");
+
+  // Punctuation-insensitive exact match ("youtube-music" -> "YouTube Music")
+  const exactYtm = matchInstalledApps("youtube-music", sampleApps);
+  assert.strictEqual(exactYtm.matchStage, "exact_label");
+  assert.strictEqual(exactYtm.matches.length, 1);
+  assert.strictEqual(exactYtm.matches[0].name, "YouTube Music");
+
+  // Partial label match with multiple results triggers clarification
+  const bankingMatches = matchInstalledApps("banking", sampleApps);
+  assert.strictEqual(bankingMatches.matchStage, "partial_label");
+  assert.strictEqual(bankingMatches.matches.length, 2);
+
+  // Package name fallback when label doesn't match ("netbank" in com.commbank.netbank)
+  const pkgMatch = matchInstalledApps("netbank", sampleApps);
+  assert.strictEqual(pkgMatch.matchStage, "package_name");
+  assert.strictEqual(pkgMatch.matches.length, 1);
+  assert.strictEqual(pkgMatch.matches[0].name, "CommBank");
+
+  // 4. read_messages and read_call_log parameter clamping (default 5, cap 20, floor 1)
+  assert.strictEqual(clampReadMaxResults(undefined), 5);
+  assert.strictEqual(clampReadMaxResults(null), 5);
+  assert.strictEqual(clampReadMaxResults("not-a-number"), 5);
+  assert.strictEqual(clampReadMaxResults(0), 1);
+  assert.strictEqual(clampReadMaxResults(-10), 1);
+  assert.strictEqual(clampReadMaxResults(8), 8);
+  assert.strictEqual(clampReadMaxResults(999), 20);
+
+  // 5. Log sanitization truncates phone numbers and message bodies
+  const sanitized = sanitizeToolArgsForLog({
+    number: "+61412345678",
+    message: "This is a long private SMS body that should be truncated in the debug log output",
+  });
+  assert.ok(String(sanitized.number).includes("..."));
+  assert.ok(String(sanitized.message).includes("...[truncated]"));
+
+  // 6. Structured tool result shape on failure ({ ok: false, reason, error }) and success ({ ok: true, data })
+  let capturedReadMessagesArgs: any = null;
+  let capturedReadCallLogArgs: any = null;
+  let simulateSmsPermissionDenied = true;
+
+  __setDeviceControlPluginForTests({
+    async openUrl(args: any) {
+      return {
+        ok: true,
+        success: true,
+        url: args.url,
+        data: { url: args.url },
+        message: `Opened ${args.url} in default browser.`,
+      };
+    },
+    async webSearch(args: any) {
+      const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(args.query)}`;
+      return {
+        ok: true,
+        success: true,
+        query: args.query,
+        url: searchUrl,
+        data: { query: args.query, url: searchUrl },
+        message: `Opened browser search results for "${args.query}".`,
+      };
+    },
+    async readMessages(args: any) {
+      capturedReadMessagesArgs = args;
+      if (simulateSmsPermissionDenied) {
+        return {
+          ok: false,
+          success: false,
+          permissionDenied: true,
+          reason: "READ_SMS permission not granted",
+          error: "READ_SMS permission not granted",
+        };
+      }
+      return {
+        ok: true,
+        success: true,
+        count: 1,
+        messages: [
+          {
+            sender: "Alice Smith",
+            number: "+61400111222",
+            timestamp: 1746500000000,
+            dateIso: "2025-05-06T02:53:20.000Z",
+            read: false,
+            body: "Are we still on for lunch at 1pm?",
+          },
+        ],
+        data: { count: 1 },
+        message: "Found 1 SMS message.",
+      };
+    },
+    async readCallLog(args: any) {
+      capturedReadCallLogArgs = args;
+      return {
+        ok: true,
+        success: true,
+        count: 1,
+        calls: [
+          {
+            name: "Bob Builder",
+            number: "+61400999888",
+            type: "missed",
+            timestamp: 1746500100000,
+            dateIso: "2025-05-06T02:55:00.000Z",
+            durationSeconds: 0,
+          },
+        ],
+        data: { count: 1 },
+        message: "Found 1 call log entry.",
+      };
+    },
+    async getCurrentTime() {
+      return {
+        ok: true,
+        success: true,
+        timestampMs: 1746500200000,
+        iso: "2025-05-06T12:56:40.000+10:00",
+        date: "2025-05-06",
+        time: "12:56:40",
+        dayOfWeek: "Tuesday",
+        timezone: "Australia/Sydney",
+        timezoneOffsetMinutes: 600,
+        message: "Current device time is Tuesday, 2025-05-06 12:56:40 (Australia/Sydney).",
+      };
+    },
+    async openApp() {
+      throw new Error("PackageManager query failed unexpectedly");
+    },
+  });
+
+  try {
+    // Failure shape when read_messages lacks READ_SMS permission
+    const deniedSmsRes = await executeSierraToolCall("read_messages", { maxResults: 50, unreadOnly: true });
+    assert.strictEqual(deniedSmsRes.response.ok, false);
+    assert.strictEqual(deniedSmsRes.response.success, false);
+    assert.strictEqual(deniedSmsRes.response.reason, "READ_SMS permission not granted");
+    // Verify maxResults was clamped to 20 before calling native plugin
+    assert.strictEqual(capturedReadMessagesArgs.maxResults, 20);
+    assert.strictEqual(capturedSmsUnreadFlag(capturedReadMessagesArgs), true);
+
+    // Grant permission and verify read_messages succeeds with structured data
+    simulateSmsPermissionDenied = false;
+    const okSmsRes = await executeSierraToolCall("read_messages", { contact: "Alice" });
+    assert.strictEqual(okSmsRes.response.ok, true);
+    assert.strictEqual(okSmsRes.response.success, true);
+    assert.strictEqual(capturedReadMessagesArgs.maxResults, 5);
+    assert.strictEqual(okSmsRes.response.messages[0].sender, "Alice Smith");
+
+    // Verify "Let Sierra read my messages and call log" toggle blocks both tools when switched off
+    setReadMessagesAndCallLogEnabled(false);
+    assert.strictEqual(getDeviceCapabilitiesConfig().readMessagesAndCallLogEnabled, false);
+    const toggledOffSms = await executeDeviceControlTool("read_messages", {});
+    assert.strictEqual(toggledOffSms.ok, false);
+    assert.ok(toggledOffSms.reason?.includes("Let Sierra read my messages and call log"));
+    const toggledOffCalls = await executeDeviceControlTool("read_call_log", {});
+    assert.strictEqual(toggledOffCalls.ok, false);
+    setReadMessagesAndCallLogEnabled(true);
+
+    // Verify read_call_log parameter clamping & type normalization
+    const okCallsRes = await executeSierraToolCall("read_call_log", { type: "MISSED", maxResults: 100 });
+    assert.strictEqual(okCallsRes.response.ok, true);
+    assert.strictEqual(capturedReadCallLogArgs.maxResults, 20);
+    assert.strictEqual(capturedReadCallLogArgs.type, "missed");
+
+    // Verify open_url scheme rejection and bare-domain normalization through tool executor
+    const badSchemeRes = await executeSierraToolCall("open_url", { url: "javascript:void(0)" });
+    assert.strictEqual(badSchemeRes.response.ok, false);
+    assert.ok(badSchemeRes.response.reason?.includes("Only http: and https:"));
+
+    const goodUrlRes = await executeSierraToolCall("open_url", { url: "bom.gov.au" });
+    assert.strictEqual(goodUrlRes.response.ok, true);
+    assert.strictEqual(goodUrlRes.response.url, "https://bom.gov.au");
+
+    // Verify web_search and get_current_time
+    const searchRes = await executeSierraToolCall("web_search", { query: "Sydney weather radar" });
+    assert.strictEqual(searchRes.response.ok, true);
+    assert.ok(String(searchRes.response.url).includes("Sydney%20weather%20radar"));
+
+    const timeRes = await executeSierraToolCall("get_current_time", {});
+    assert.strictEqual(timeRes.response.ok, true);
+    assert.strictEqual(timeRes.response.timezone, "Australia/Sydney");
+
+    // Verify exception in native plugin is caught and returned as { ok: false, reason }
+    const thrownRes = await executeSierraToolCall("open_app", { appName: "Maps" });
+    assert.strictEqual(thrownRes.response.ok, false);
+    assert.strictEqual(thrownRes.response.reason, "PackageManager query failed unexpectedly");
+
+    // Verify unknown tool returns { ok: false, reason }
+    const unknownRes = await executeSierraToolCall("non_existent_tool", {});
+    assert.strictEqual(unknownRes.response.ok, false);
+    assert.ok(String(unknownRes.response.reason).includes("Unknown tool"));
+  } finally {
+    __setDeviceControlPluginForTests(null);
+  }
+
+  // 7. Transcription language fallback path & session resumption in Live setup payload
+  const builtSetup = resolveAndBuildLiveSetupPayload({
+    model: "models/gemini-3.8-live",
+    languageCode: "en-AU",
+    systemInstructionText: buildSierraSystemInstruction("classy", "sfw", undefined, "en-AU"),
+    tools: [{ functionDeclarations: getAllSierraDeclarations() }],
+    sessionResumptionHandle: "resume-token-abc-123",
+  });
+
+  assert.strictEqual(builtSetup.appliedToTranscription, true);
+  assert.strictEqual(builtSetup.transcriptionLanguageMethod, "systemInstruction+speechConfig");
+  assert.strictEqual(builtSetup.setupPayload.setup.generationConfig.speechConfig.languageCode, "en-AU");
+  assert.deepStrictEqual(builtSetup.setupPayload.setup.inputAudioTranscription, {});
+  assert.deepStrictEqual(builtSetup.setupPayload.setup.sessionResumption, { handle: "resume-token-abc-123" });
+  assert.strictEqual(
+    builtSetup.setupPayload.setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs,
+    LIVE_VAD_SILENCE_DURATION_MS
+  );
+  assert.strictEqual(LIVE_VAD_SILENCE_DURATION_MS, 800);
+
+  const sysText = builtSetup.setupPayload.setup.systemInstruction.parts[0].text;
+  assert.ok(
+    sysText.includes("The user speaks English (en-AU, accept en-US). Input audio must be transcribed and understood as English"),
+    "System instruction must contain the English (en-AU / en-US) input transcription fallback directive"
+  );
+  assert.ok(
+    sysText.includes("NEVER say \"system error\" generically"),
+    "System instruction must forbid generic 'system error' claims"
+  );
 
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {
     process.exit(0);
   }, 250).unref();
 });
+
+function capturedSmsUnreadFlag(args: any): boolean {
+  return Boolean(args?.unreadOnly);
+}
+
 
 
 

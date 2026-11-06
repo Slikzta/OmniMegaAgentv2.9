@@ -127,6 +127,7 @@ import {
   getDeviceCapabilitiesConfig,
   setDeviceCapabilityEnabled,
   setDirectSmsEnabled,
+  setReadMessagesAndCallLogEnabled,
   getDevicePermissionsStatus,
   requestDeviceCapabilityPermission,
   type DevicePermissionsState,
@@ -2147,6 +2148,141 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                 </Button>
               </div>
 
+              {/* Single Toggle: "Let Sierra read my messages and call log" (on by default once permissions are granted) */}
+              <div className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1 max-w-xl">
+                  <div className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+                    <span>Let Sierra read my messages and call log</span>
+                    <span
+                      className={cn(
+                        'text-[10px] px-2 py-0.5 rounded-full border font-medium',
+                        deviceCaps.readMessagesAndCallLogEnabled
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                      )}
+                    >
+                      {deviceCaps.readMessagesAndCallLogEnabled ? 'ON (Default)' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                    Allows Sierra to read your incoming SMS messages (<code className="text-zinc-300">read_messages</code>) and recent phone call history (<code className="text-zinc-300">read_call_log</code>) aloud when you ask. Switch this off at any time without revoking Android system permissions.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    data-testid="toggle-read-messages-call-log-btn"
+                    size="sm"
+                    variant={deviceCaps.readMessagesAndCallLogEnabled ? 'default' : 'outline'}
+                    onClick={() => {
+                      const next = !deviceCaps.readMessagesAndCallLogEnabled;
+                      const updated = setReadMessagesAndCallLogEnabled(next);
+                      setDeviceCaps(updated);
+                      toast.success(
+                        next
+                          ? 'Sierra can now read your messages and call log when permitted.'
+                          : 'Turned off reading messages and call log.'
+                      );
+                    }}
+                    className={cn(
+                      'text-xs font-semibold h-8 px-3 rounded-xl',
+                      deviceCaps.readMessagesAndCallLogEnabled
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                        : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                    )}
+                  >
+                    {deviceCaps.readMessagesAndCallLogEnabled ? 'Enabled (ON)' : 'Disabled (OFF)'}
+                  </Button>
+                </div>
+              </div>
+
+              {/* Assistant Permissions Summary & Quick Request Row */}
+              <div
+                data-testid="assistant-permissions-summary"
+                className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 space-y-2.5"
+              >
+                <div className="text-xs font-bold text-zinc-200 uppercase tracking-wider">
+                  Assistant Android Permissions Status
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {[
+                    {
+                      key: 'read_sms',
+                      label: 'READ_SMS (Read Texts)',
+                      status: devicePerms.readSms || 'prompt',
+                      group: 'read_sms' as const,
+                    },
+                    {
+                      key: 'call_log',
+                      label: 'READ_CALL_LOG (Call History)',
+                      status: devicePerms.callLog || 'prompt',
+                      group: 'call_log' as const,
+                    },
+                    {
+                      key: 'contacts',
+                      label: 'READ_CONTACTS (Contacts)',
+                      status: devicePerms.contacts,
+                      group: 'contacts' as const,
+                    },
+                    {
+                      key: 'phone',
+                      label: 'CALL_PHONE (Direct Calls)',
+                      status: devicePerms.phone,
+                      group: 'phone' as const,
+                    },
+                    {
+                      key: 'sms',
+                      label: 'SEND_SMS (Direct SMS)',
+                      status: devicePerms.sms,
+                      group: 'sms' as const,
+                    },
+                    {
+                      key: 'calendar',
+                      label: 'READ/WRITE_CALENDAR',
+                      status: devicePerms.calendar,
+                      group: 'calendar' as const,
+                    },
+                  ].map((permItem) => {
+                    const isGranted = permItem.status === 'granted';
+                    return (
+                      <div
+                        key={permItem.key}
+                        data-testid={`permission-status-${permItem.key}`}
+                        className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-zinc-900/80 border border-zinc-800"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-semibold text-zinc-200 truncate">
+                            {permItem.label}
+                          </div>
+                          <div
+                            className={cn(
+                              'text-[10px] font-mono',
+                              isGranted ? 'text-emerald-400' : 'text-amber-400'
+                            )}
+                          >
+                            {isGranted ? 'Granted' : `Status: ${permItem.status}`}
+                          </div>
+                        </div>
+                        {!isGranted && (
+                          <Button
+                            data-testid={`request-assistant-perm-${permItem.key}`}
+                            size="sm"
+                            variant="outline"
+                            onClick={async () => {
+                              const nextPerms = await requestDeviceCapabilityPermission(permItem.group);
+                              setDevicePerms(nextPerms);
+                              toast.info(`Updated ${permItem.label} permission status`);
+                            }}
+                            className="border-indigo-500/40 bg-indigo-950/30 hover:bg-indigo-900/40 text-indigo-200 text-[10px] h-7 px-2.5 rounded-lg shrink-0"
+                          >
+                            Request
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Optional Direct SMS Toggle (off by default) */}
               <div className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1 max-w-xl">
@@ -2203,6 +2339,12 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                   if (cap.requiredPermissionGroup === 'contacts') {
                     permGranted = devicePerms.contacts === 'granted';
                     permLabel = permGranted ? 'READ_CONTACTS: Granted' : `READ_CONTACTS: ${devicePerms.contacts}`;
+                  } else if (cap.requiredPermissionGroup === 'read_sms') {
+                    permGranted = devicePerms.readSms === 'granted';
+                    permLabel = permGranted ? 'READ_SMS: Granted' : `READ_SMS: ${devicePerms.readSms || 'prompt'}`;
+                  } else if (cap.requiredPermissionGroup === 'call_log') {
+                    permGranted = devicePerms.callLog === 'granted';
+                    permLabel = permGranted ? 'READ_CALL_LOG: Granted' : `READ_CALL_LOG: ${devicePerms.callLog || 'prompt'}`;
                   } else if (cap.requiredPermissionGroup === 'phone') {
                     permGranted = devicePerms.phone === 'granted';
                     permLabel = permGranted ? 'CALL_PHONE: Granted' : `CALL_PHONE: ${devicePerms.phone} (falls back to dialer)`;

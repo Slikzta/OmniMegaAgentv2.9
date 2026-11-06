@@ -69,7 +69,8 @@ import {
   setGeminiThinkingLevel,
   validateThinkingLevel,
   isGeminiLiveExtendedThinkingModel,
-  STORAGE_KEY_GEMINI_THINKING_LEVEL
+  STORAGE_KEY_GEMINI_THINKING_LEVEL,
+  LIVE_VAD_SILENCE_DURATION_MS
 } from '../lib/persona';
 import {
   detectTranscriptLanguageMismatch,
@@ -315,7 +316,11 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const belowThresholdSinceRef = useRef<number>(0);
   const isVoiceActiveRef = useRef<boolean>(false);
   const firstTranscriptLoggedRef = useRef<boolean>(false);
+  const firstSessionInputTranscriptLoggedRef = useRef<boolean>(false);
   const firstAudioLoggedRef = useRef<boolean>(false);
+  const liveSessionResumptionHandleRef = useRef<string | null>(null);
+  const isReconnectingFromGoAwayRef = useRef<boolean>(false);
+  const liveSessionReconnectTimerRef = useRef<any>(null);
   const [mode, setMode] = useState<'continuous' | 'push'>('continuous');
   const [isPushing, setIsPushing] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
@@ -1934,6 +1939,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           languageCode: activeLanguage,
           customDirectives,
           audioOutputMode: audioOutputModeRef.current,
+          sessionResumptionHandle: liveSessionResumptionHandleRef.current,
           ...(isExtendedThinking ? { thinkingLevel: effectiveThinkingLevel } : {}),
         });
 
@@ -1983,6 +1989,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                   ? { thinkingConfig: resolvedSetup.setup.generationConfig.thinkingConfig }
                   : {}),
               },
+              sessionResumption: resolvedSetup.setup.sessionResumption,
               inputAudioTranscription: {},
               outputAudioTranscription: {},
             },
@@ -1993,7 +2000,16 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
           logSessionStartSummary('Live', identity, activePersonaId, activeMode, activeVoice);
           addDebugLog('Diag', `[Diag] AudioMode: ${audioOutputModeRef.current}`);
-          addDebugLog('Diag', `[Diag] SelectedLanguage: ${resolvedLanguageCode} (appliedToTranscription: false)`);
+          addDebugLog(
+            'Diag',
+            `[Diag] SelectedLanguage: ${resolvedLanguageCode} (appliedToTranscription: ${preValidatedSetup.appliedToTranscription} [via ${preValidatedSetup.transcriptionLanguageMethod}; inputAudioTranscription has no language field])`
+          );
+          if (liveSessionResumptionHandleRef.current) {
+            addDebugLog(
+              'LiveWS:SessionResumption',
+              `[LiveWS:SessionResumption] Sending setup with resumption handle (${liveSessionResumptionHandleRef.current.slice(0, 16)}...)`
+            );
+          }
           addDebugLog(
             'LiveWS:VoiceConfig',
             `[LiveVoiceConfig] savedConfigVoice="${savedConfigVoice}" | sentVoiceName="${activeVoice}" | selectedGender="${selectedGender}" | resolvedVoiceGender="${resolvedVoiceGender}" | identity=${identity}, persona=${activePersonaId}, accent="${liveCfg.accent || 'default'}", tone="${liveCfg.tone || 'natural'}", languageCode="${resolvedLanguageCode}", audioMode="${audioOutputModeRef.current}"`
@@ -2142,6 +2158,10 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               } else if (actType.includes('END') || va.endOfSpeech === true || va.active === false) {
                 setUserSpeechDetected(false);
                 userSpeechEndTimeRef.current = Date.now();
+                addDebugLog(
+                  'LiveWS:VADSilenceEnd',
+                  `[LiveWS:VADSilenceEnd] Server VAD ended user turn after silenceDurationMs=${LIVE_VAD_SILENCE_DURATION_MS}ms`
+                );
                 // Do not finalize immediately on ACTIVITY_END; wait 1.5s so short pauses merge into one bubble
                 if (userPauseMergeTimerRef.current) {
                   clearTimeout(userPauseMergeTimerRef.current);
@@ -2154,14 +2174,62 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
             // Handle sessionResumptionUpdate
             if (parsed.sessionResumptionUpdate) {
-              addDebugLog('Diag', `[Diag] sessionResumptionUpdate: ${JSON.stringify(parsed.sessionResumptionUpdate)}`);
+              const updateObj = parsed.sessionResumptionUpdate;
+              const newHandle = typeof updateObj.newHandle === 'string' && updateObj.newHandle.trim()
+                ? updateObj.newHandle.trim()
+                : null;
+              const resumable = Boolean(updateObj.resumable);
+              if (newHandle) {
+                liveSessionResumptionHandleRef.current = newHandle;
+              }
+              addDebugLog(
+                'LiveWS:SessionResumptionUpdate',
+                `[LiveWS:SessionResumptionUpdate] resumable=${resumable}, hasNewHandle=${Boolean(newHandle)}`
+              );
+              addDebugLog('Diag', `[Diag] sessionResumptionUpdate: ${JSON.stringify(updateObj)}`);
             }
 
             if (parsed.goAway) {
+              const timeLeft = parsed.goAway?.timeLeft || 'unknown';
+              addDebugLog(
+                'LiveWS:GoAway',
+                `[LiveWS:GoAway] Server sent goAway (timeLeft=${timeLeft}, hasResumptionHandle=${Boolean(liveSessionResumptionHandleRef.current)}). Reconnecting seamlessly without flushing playback.`
+              );
               addDebugLog('Diag', `[Diag] Server sent goAway: ${JSON.stringify(parsed.goAway)}`);
+              if (isActiveRef.current && !isReconnectingFromGoAwayRef.current) {
+                isReconnectingFromGoAwayRef.current = true;
+                if (liveSessionReconnectTimerRef.current) {
+                  clearTimeout(liveSessionReconnectTimerRef.current);
+                }
+                liveSessionReconnectTimerRef.current = setTimeout(() => {
+                  liveSessionReconnectTimerRef.current = null;
+                  if (!isActiveRef.current) {
+                    isReconnectingFromGoAwayRef.current = false;
+                    return;
+                  }
+                  const effectiveModel = customVoiceModel.trim() || voiceModel || 'gemini-3.8-live';
+                  try {
+                    if (liveWsRef.current === ws) {
+                      liveWsReadyRef.current = false;
+                      liveWsConnectPromiseRef.current = null;
+                      ws.onclose = null;
+                      ws.close(1000, 'Reconnecting after goAway with sessionResumption');
+                      liveWsRef.current = null;
+                    }
+                  } catch (_) {}
+                  ensureLiveWebSocket(effectiveModel)
+                    .catch((err) => {
+                      addDebugLog('LiveWS:ReconnectError', `Seamless goAway reconnect failed: ${err?.message || String(err)}`);
+                    })
+                    .finally(() => {
+                      isReconnectingFromGoAwayRef.current = false;
+                    });
+                }, 150);
+              }
             }
 
             if (parsed.setupComplete !== undefined) {
+              isReconnectingFromGoAwayRef.current = false;
               addDebugLog('LiveWS:SetupComplete', `Gemini Live session ready for turns (${formattedModel})`);
               addDebugLog('Diag', `[Diag] setupComplete received for model: ${formattedModel}`);
               console.log("[LiveWS] setupComplete received");
@@ -2297,6 +2365,14 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                     const elapsedLatency = Date.now() - userSpeechEndTimeRef.current;
                     addDebugLog('Diag', `[Diag] Real latency mic-end to first transcript: ${elapsedLatency}ms`);
                     firstTranscriptLoggedRef.current = true;
+                  }
+                  if (!firstSessionInputTranscriptLoggedRef.current) {
+                    firstSessionInputTranscriptLoggedRef.current = true;
+                    addDebugLog(
+                      'LiveWS:FirstInputTranscript',
+                      `[LiveWS:FirstInputTranscript] First input transcription of session (${selectedLanguageRef.current}): "${userTranscriptText}"`
+                    );
+                    addDebugLog('Diag', `[Diag] First input transcription of session: "${userTranscriptText}"`);
                   }
                   // Transition state to "thinking"
                   setIsThinking(true);
@@ -2509,6 +2585,38 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           liveWsConnectPromiseRef.current = null;
           liveWsTurnCompleteRef.current = false;
           isRespondingRef.current = false; // Never leave isResponding stuck true
+
+          // If the session is still active and we have a sessionResumption handle (and this wasn't a config rejection),
+          // reconnect seamlessly without flushing the 24kHz playback queue so speech doesn't cut off mid-sentence.
+          const isConfigRejection = code === 1007 || code >= 4000;
+          if (
+            isActiveRef.current &&
+            setupResolved &&
+            !isConfigRejection &&
+            liveSessionResumptionHandleRef.current &&
+            !isReconnectingFromGoAwayRef.current
+          ) {
+            isReconnectingFromGoAwayRef.current = true;
+            addDebugLog(
+              'LiveWS:SessionResumption',
+              `[LiveWS:SessionResumption] Socket closed mid-session (code ${code}); reconnecting seamlessly with resumption handle without stopping playback.`
+            );
+            const effectiveModel = customVoiceModel.trim() || voiceModel || 'gemini-3.8-live';
+            setTimeout(() => {
+              if (!isActiveRef.current) {
+                isReconnectingFromGoAwayRef.current = false;
+                return;
+              }
+              ensureLiveWebSocket(effectiveModel)
+                .catch((err) => {
+                  addDebugLog('LiveWS:ReconnectError', `Auto-resumption reconnect failed: ${err?.message || String(err)}`);
+                })
+                .finally(() => {
+                  isReconnectingFromGoAwayRef.current = false;
+                });
+            }, 250);
+            return;
+          }
 
           let userMsg = `Gemini Live connection closed (code ${code}${reason ? `: ${reason}` : ''})`;
           logQuotaOrRateLimitError('LiveWS', formattedModel, `${code} ${reason}`);
@@ -2726,9 +2834,13 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
   const startSession = async () => {
     const sessionStartTime = new Date().toISOString();
+    firstSessionInputTranscriptLoggedRef.current = false;
     addDebugLog('Session', `Starting voice session... [${sessionStartTime}]`);
     addDebugLog('Diag', `[Diag] AudioMode: ${audioOutputModeRef.current}`);
-    addDebugLog('Diag', `[Diag] SelectedLanguage: ${selectedLanguageRef.current} (appliedToTranscription: false)`);
+    addDebugLog(
+      'Diag',
+      `[Diag] SelectedLanguage: ${selectedLanguageRef.current} (appliedToTranscription: true [via systemInstruction+speechConfig; inputAudioTranscription has no language field])`
+    );
     console.log(`[Session] Starting voice session... [${sessionStartTime}]`);
     chunksReceivedCountRef.current = 0;
     chunksSentCountRef.current = 0;
@@ -2915,6 +3027,13 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
       clearTimeout(userPauseMergeTimerRef.current);
       userPauseMergeTimerRef.current = null;
     }
+    if (liveSessionReconnectTimerRef.current) {
+      clearTimeout(liveSessionReconnectTimerRef.current);
+      liveSessionReconnectTimerRef.current = null;
+    }
+    isReconnectingFromGoAwayRef.current = false;
+    liveSessionResumptionHandleRef.current = null;
+    firstSessionInputTranscriptLoggedRef.current = false;
     if (reason === 'user') {
       addDebugLog('Session', '[Session] Stopped by user');
     } else if (reason === 'recovery_failed') {

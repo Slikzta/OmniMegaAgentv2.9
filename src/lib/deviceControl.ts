@@ -12,16 +12,32 @@ export type DeviceCapabilityId =
   | 'find_calendar_events'
   | 'set_alarm'
   | 'set_timer'
-  | 'create_reminder';
+  | 'create_reminder'
+  | 'open_url'
+  | 'web_search'
+  | 'read_messages'
+  | 'read_call_log'
+  | 'get_current_time';
 
 export type PermissionStatusValue = 'granted' | 'denied' | 'prompt' | 'not_required' | 'unavailable';
+
+export type DevicePermissionGroup =
+  | 'none'
+  | 'contacts'
+  | 'phone'
+  | 'sms'
+  | 'read_sms'
+  | 'call_log'
+  | 'call_screening'
+  | 'calendar'
+  | 'alarm';
 
 export interface DeviceCapabilityMetadata {
   id: DeviceCapabilityId;
   label: string;
   description: string;
   requiresConfirmation: boolean;
-  requiredPermissionGroup: 'none' | 'contacts' | 'phone' | 'sms' | 'call_screening' | 'calendar' | 'alarm';
+  requiredPermissionGroup: DevicePermissionGroup;
   permissionLabel: string;
   rationale: string;
 }
@@ -35,6 +51,51 @@ export const DEVICE_CAPABILITIES: DeviceCapabilityMetadata[] = [
     requiredPermissionGroup: 'none',
     permissionLabel: 'Package Queries (Manifest)',
     rationale: 'Uses Android PackageManager launcher intents to find and open apps you ask for.',
+  },
+  {
+    id: 'open_url',
+    label: 'Open Web URLs',
+    description: 'Open web pages in your default browser (http:// or https://).',
+    requiresConfirmation: false,
+    requiredPermissionGroup: 'none',
+    permissionLabel: 'Browser Intent (Manifest)',
+    rationale: 'Uses Android ACTION_VIEW browser intents to open websites you ask for.',
+  },
+  {
+    id: 'web_search',
+    label: 'Search the Web in Browser',
+    description: 'Open a web search results page in your default browser for any search query.',
+    requiresConfirmation: false,
+    requiredPermissionGroup: 'none',
+    permissionLabel: 'Browser Intent (Manifest)',
+    rationale: 'Opens your default browser to search results for your query.',
+  },
+  {
+    id: 'read_messages',
+    label: 'Read SMS Messages',
+    description: 'Read recent or unread incoming SMS text messages from your inbox aloud when asked.',
+    requiresConfirmation: false,
+    requiredPermissionGroup: 'read_sms',
+    permissionLabel: 'READ_SMS',
+    rationale: 'Sierra needs READ_SMS permission to read your incoming text messages aloud when you ask.',
+  },
+  {
+    id: 'read_call_log',
+    label: 'Read Call Log History',
+    description: 'Read recent missed, incoming, or outgoing phone calls from your call history.',
+    requiresConfirmation: false,
+    requiredPermissionGroup: 'call_log',
+    permissionLabel: 'READ_CALL_LOG',
+    rationale: 'Sierra needs READ_CALL_LOG permission to check your recent or missed calls when you ask.',
+  },
+  {
+    id: 'get_current_time',
+    label: 'Get Current Device Time',
+    description: 'Check the device current date, time, day of week, and timezone for accurate scheduling.',
+    requiresConfirmation: false,
+    requiredPermissionGroup: 'none',
+    permissionLabel: 'No Runtime Permission Needed',
+    rationale: 'Reads the system clock and timezone so relative times like "tomorrow at 3pm" are computed accurately.',
   },
   {
     id: 'find_contact',
@@ -128,9 +189,13 @@ export const DEVICE_CAPABILITIES: DeviceCapabilityMetadata[] = [
   },
 ];
 
+export const DEVICE_CAPABILITY_DEFINITIONS = DEVICE_CAPABILITIES;
+export const DEVICE_CONTROL_TOOL_NAMES: DeviceCapabilityId[] = DEVICE_CAPABILITIES.map((c) => c.id);
+
 export interface DeviceCapabilitiesConfig {
   enabled: Record<DeviceCapabilityId, boolean>;
   directSmsEnabled: boolean;
+  readMessagesAndCallLogEnabled: boolean;
 }
 
 export const STORAGE_KEY_DEVICE_CAPABILITIES = 'sierra_device_capabilities_v1';
@@ -138,6 +203,11 @@ export const STORAGE_KEY_BLOCKED_NUMBERS = 'sierra_blocked_numbers_v1';
 
 const DEFAULT_ENABLED_MAP: Record<DeviceCapabilityId, boolean> = {
   open_app: true,
+  open_url: true,
+  web_search: true,
+  read_messages: true,
+  read_call_log: true,
+  get_current_time: true,
   find_contact: true,
   make_call: true,
   send_text: true,
@@ -152,12 +222,20 @@ const DEFAULT_ENABLED_MAP: Record<DeviceCapabilityId, boolean> = {
 
 export function getDeviceCapabilitiesConfig(): DeviceCapabilitiesConfig {
   if (typeof localStorage === 'undefined') {
-    return { enabled: { ...DEFAULT_ENABLED_MAP }, directSmsEnabled: false };
+    return {
+      enabled: { ...DEFAULT_ENABLED_MAP },
+      directSmsEnabled: false,
+      readMessagesAndCallLogEnabled: true,
+    };
   }
   try {
     const raw = localStorage.getItem(STORAGE_KEY_DEVICE_CAPABILITIES);
     if (!raw) {
-      return { enabled: { ...DEFAULT_ENABLED_MAP }, directSmsEnabled: false };
+      return {
+        enabled: { ...DEFAULT_ENABLED_MAP },
+        directSmsEnabled: false,
+        readMessagesAndCallLogEnabled: true,
+      };
     }
     const parsed = JSON.parse(raw);
     return {
@@ -166,9 +244,17 @@ export function getDeviceCapabilitiesConfig(): DeviceCapabilitiesConfig {
         ...(parsed?.enabled || {}),
       },
       directSmsEnabled: Boolean(parsed?.directSmsEnabled),
+      readMessagesAndCallLogEnabled:
+        parsed?.readMessagesAndCallLogEnabled !== undefined
+          ? Boolean(parsed.readMessagesAndCallLogEnabled)
+          : true,
     };
   } catch {
-    return { enabled: { ...DEFAULT_ENABLED_MAP }, directSmsEnabled: false };
+    return {
+      enabled: { ...DEFAULT_ENABLED_MAP },
+      directSmsEnabled: false,
+      readMessagesAndCallLogEnabled: true,
+    };
   }
 }
 
@@ -209,6 +295,25 @@ export function setDirectSmsEnabled(directSmsEnabled: boolean): DeviceCapabiliti
   return next;
 }
 
+export function setReadMessagesAndCallLogEnabled(readMessagesAndCallLogEnabled: boolean): DeviceCapabilitiesConfig {
+  const current = getDeviceCapabilitiesConfig();
+  const next: DeviceCapabilitiesConfig = {
+    ...current,
+    readMessagesAndCallLogEnabled,
+    enabled: {
+      ...current.enabled,
+      read_messages: readMessagesAndCallLogEnabled,
+      read_call_log: readMessagesAndCallLogEnabled,
+    },
+  };
+  saveDeviceCapabilitiesConfig(next);
+  addDebugLog(
+    'DeviceControl:Setting',
+    `"Let Sierra read my messages and call log" set to ${readMessagesAndCallLogEnabled ? 'ENABLED' : 'DISABLED'}`
+  );
+  return next;
+}
+
 export function getLocalBlockedNumbers(): string[] {
   if (typeof localStorage === 'undefined') return [];
   try {
@@ -242,13 +347,167 @@ export interface DevicePermissionsState {
   contacts: PermissionStatusValue;
   phone: PermissionStatusValue;
   sms: PermissionStatusValue;
+  readSms?: PermissionStatusValue;
+  callLog?: PermissionStatusValue;
   calendar: PermissionStatusValue;
   callScreeningRole: boolean;
   alarm: PermissionStatusValue;
 }
 
+export interface InstalledAppCandidate {
+  name?: string;
+  label?: string;
+  packageName: string;
+}
+
+/**
+ * Pure helper for open_url validation and scheme normalization.
+ * Adds https:// when no scheme is present and rejects any non-http/https scheme.
+ */
+export function normalizeAndValidateOpenUrl(rawInput?: string | null): {
+  ok: boolean;
+  normalizedUrl?: string;
+  reason?: string;
+} {
+  const trimmed = String(rawInput ?? '').trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      reason: 'URL is empty. Please provide a valid website URL or domain.',
+    };
+  }
+
+  const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+  let candidate = trimmed;
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') {
+      return {
+        ok: false,
+        reason: `Rejected URL scheme "${scheme}:". Only http: and https: URLs are allowed.`,
+      };
+    }
+  } else {
+    candidate = `https://${trimmed.replace(/^\/+/, '')}`;
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return {
+        ok: false,
+        reason: `Rejected URL protocol "${parsed.protocol}". Only http: and https: URLs are allowed.`,
+      };
+    }
+    if (!parsed.hostname || !parsed.hostname.includes('.')) {
+      return {
+        ok: false,
+        reason: `Invalid hostname "${parsed.hostname || trimmed}". Please provide a valid web domain or URL.`,
+      };
+    }
+    return {
+      ok: true,
+      normalizedUrl: candidate,
+    };
+  } catch {
+    return {
+      ok: false,
+      reason: `Invalid URL "${trimmed}". Only valid http: and https: web addresses are allowed.`,
+    };
+  }
+}
+
+/**
+ * Clamps maxResults for read_messages and read_call_log: default 5, floor 1, cap 20.
+ */
+export function clampReadMaxResults(value: unknown, defaultVal = 5, maxCap = 20): number {
+  if (value === undefined || value === null || value === '') return defaultVal;
+  const num = Number(value);
+  if (!Number.isFinite(num) || isNaN(num)) return defaultVal;
+  const intVal = Math.floor(num);
+  return Math.max(1, Math.min(maxCap, intVal));
+}
+
+function normalizeAppToken(str: string): string {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+/**
+ * Pure fuzzy matcher for open_app:
+ * Case-insensitive, ignores punctuation, matches on:
+ * 1) exact normalized app label
+ * 2) partial normalized app label
+ * 3) package name
+ */
+export function matchInstalledApps<T extends InstalledAppCandidate>(
+  query: string,
+  apps: T[],
+): {
+  matchStage: 'exact_label' | 'partial_label' | 'package_name' | 'none';
+  matches: T[];
+} {
+  const normQuery = normalizeAppToken(query);
+  if (!normQuery || !Array.isArray(apps) || apps.length === 0) {
+    return { matchStage: 'none', matches: [] };
+  }
+
+  const exactLabelMatches: T[] = [];
+  const partialLabelMatches: T[] = [];
+  const packageMatches: T[] = [];
+
+  for (const app of apps) {
+    const rawLabel = app.label ?? app.name ?? '';
+    const normLabel = normalizeAppToken(rawLabel);
+    const normPkg = normalizeAppToken(app.packageName || '');
+    const rawPkgLower = String(app.packageName || '').toLowerCase();
+    const rawQueryLower = String(query || '').trim().toLowerCase();
+
+    if (normLabel && normLabel === normQuery) {
+      exactLabelMatches.push(app);
+    } else if (normLabel && (normLabel.includes(normQuery) || (normLabel.length >= 3 && normQuery.includes(normLabel)))) {
+      partialLabelMatches.push(app);
+    } else if ((normPkg && normPkg.includes(normQuery)) || (rawPkgLower && rawPkgLower.includes(rawQueryLower))) {
+      packageMatches.push(app);
+    }
+  }
+
+  if (exactLabelMatches.length > 0) {
+    return { matchStage: 'exact_label', matches: exactLabelMatches };
+  }
+  if (partialLabelMatches.length > 0) {
+    return { matchStage: 'partial_label', matches: partialLabelMatches };
+  }
+  if (packageMatches.length > 0) {
+    return { matchStage: 'package_name', matches: packageMatches };
+  }
+  return { matchStage: 'none', matches: [] };
+}
+
+/**
+ * Truncates sensitive phone numbers and SMS/message bodies before writing to the debug log.
+ */
+export function sanitizeToolArgsForLog(args: Record<string, any> = {}): Record<string, any> {
+  if (!args || typeof args !== 'object') return {};
+  const copy: Record<string, any> = { ...args };
+  for (const key of ['phoneNumber', 'number', 'contact']) {
+    if (typeof copy[key] === 'string' && copy[key].length > 5) {
+      const s = copy[key].trim();
+      copy[key] = `${s.slice(0, 3)}...${s.slice(-2)}`;
+    }
+  }
+  for (const key of ['message', 'body', 'notes', 'description']) {
+    if (typeof copy[key] === 'string' && copy[key].length > 24) {
+      copy[key] = `${copy[key].slice(0, 24)}...[truncated]`;
+    }
+  }
+  return copy;
+}
+
 export interface DeviceControlNativePlugin {
   openApp(options: { appName?: string; packageName?: string }): Promise<{
+    ok?: boolean;
     success: boolean;
     launchedPackage?: string;
     launchedLabel?: string;
@@ -256,16 +515,85 @@ export interface DeviceControlNativePlugin {
     needsClarification?: boolean;
     matches?: { label: string; packageName: string }[];
     message?: string;
+    reason?: string;
+    error?: string;
+  }>;
+  openUrl(options: { url: string }): Promise<{
+    ok?: boolean;
+    success: boolean;
+    url?: string;
+    message?: string;
+    reason?: string;
+    error?: string;
+  }>;
+  webSearch(options: { query: string; url?: string }): Promise<{
+    ok?: boolean;
+    success: boolean;
+    query?: string;
+    url?: string;
+    message?: string;
+    reason?: string;
+    error?: string;
+  }>;
+  readMessages(options: { contact?: string; unreadOnly?: boolean; maxResults?: number }): Promise<{
+    ok?: boolean;
+    success: boolean;
+    count?: number;
+    messages?: {
+      sender: string;
+      number?: string;
+      timestamp: number;
+      dateIso?: string;
+      read?: boolean;
+      body: string;
+    }[];
+    permissionDenied?: boolean;
+    message?: string;
+    reason?: string;
+    error?: string;
+  }>;
+  readCallLog(options: { contact?: string; type?: 'missed' | 'incoming' | 'outgoing' | string; maxResults?: number }): Promise<{
+    ok?: boolean;
+    success: boolean;
+    count?: number;
+    calls?: {
+      name?: string;
+      number: string;
+      type: string;
+      timestamp: number;
+      dateIso?: string;
+      durationSeconds: number;
+    }[];
+    permissionDenied?: boolean;
+    message?: string;
+    reason?: string;
+    error?: string;
+  }>;
+  getCurrentTime(): Promise<{
+    ok?: boolean;
+    success: boolean;
+    timestampMs?: number;
+    iso?: string;
+    date?: string;
+    time?: string;
+    dayOfWeek?: string;
+    timezone?: string;
+    timezoneOffsetMinutes?: number;
+    message?: string;
+    reason?: string;
     error?: string;
   }>;
   findContact(options: { query: string }): Promise<{
+    ok?: boolean;
     success: boolean;
     contacts?: { name: string; number: string }[];
     permissionDenied?: boolean;
     message?: string;
+    reason?: string;
     error?: string;
   }>;
   makeCall(options: { phoneNumber: string; number?: string; contactName?: string; recipientName?: string }): Promise<{
+    ok?: boolean;
     success: boolean;
     actionUsed?: 'ACTION_CALL' | 'ACTION_DIAL';
     action?: string;
@@ -274,9 +602,11 @@ export interface DeviceControlNativePlugin {
     fallbackToDialer?: boolean;
     phoneNumber?: string;
     message?: string;
+    reason?: string;
     error?: string;
   }>;
   sendText(options: { phoneNumber: string; number?: string; message: string; directSend?: boolean }): Promise<{
+    ok?: boolean;
     success: boolean;
     method?: 'ACTION_SENDTO' | 'DIRECT_SMS';
     mode?: string;
@@ -284,9 +614,11 @@ export interface DeviceControlNativePlugin {
     number?: string;
     permissionDenied?: boolean;
     message?: string;
+    reason?: string;
     error?: string;
   }>;
   blockNumber(options: { phoneNumber: string; number?: string; label?: string }): Promise<{
+    ok?: boolean;
     success: boolean;
     blockedNumber?: string;
     number?: string;
@@ -295,19 +627,23 @@ export interface DeviceControlNativePlugin {
     roleGuideMessage?: string;
     blockedList?: string[];
     message?: string;
+    reason?: string;
     error?: string;
   }>;
   requestCallScreeningRole(): Promise<{
+    ok?: boolean;
     success: boolean;
     roleGranted: boolean;
     message?: string;
   }>;
   openMaps(options: { destination: string; travelMode?: 'driving' | 'walking' | 'transit' | string }): Promise<{
+    ok?: boolean;
     success: boolean;
     uriUsed?: string;
     destination?: string;
     travelMode?: string;
     message?: string;
+    reason?: string;
     error?: string;
   }>;
   addCalendarEvent(options: {
@@ -317,6 +653,7 @@ export interface DeviceControlNativePlugin {
     description?: string;
     location?: string;
   }): Promise<{
+    ok?: boolean;
     success: boolean;
     eventId?: number | string;
     title?: string;
@@ -324,6 +661,7 @@ export interface DeviceControlNativePlugin {
     endTimeIso?: string;
     permissionDenied?: boolean;
     message?: string;
+    reason?: string;
     error?: string;
   }>;
   findCalendarEvents(options: {
@@ -332,6 +670,7 @@ export interface DeviceControlNativePlugin {
     endTimeIso?: string;
     maxResults?: number;
   }): Promise<{
+    ok?: boolean;
     success: boolean;
     events?: {
       id: string | number;
@@ -343,19 +682,24 @@ export interface DeviceControlNativePlugin {
     }[];
     permissionDenied?: boolean;
     message?: string;
+    reason?: string;
     error?: string;
   }>;
   setAlarm(options: { hour: number; minute: number; message?: string; label?: string }): Promise<{
+    ok?: boolean;
     success: boolean;
     hour?: number;
     minute?: number;
     message?: string;
+    reason?: string;
     error?: string;
   }>;
   setTimer(options: { durationSeconds: number; message?: string; label?: string }): Promise<{
+    ok?: boolean;
     success: boolean;
     durationSeconds?: number;
     message?: string;
+    reason?: string;
     error?: string;
   }>;
   createReminder(options: {
@@ -364,6 +708,7 @@ export interface DeviceControlNativePlugin {
     notes?: string;
     minutesBeforeAlert?: number;
   }): Promise<{
+    ok?: boolean;
     success: boolean;
     eventId?: number | string;
     title?: string;
@@ -372,11 +717,12 @@ export interface DeviceControlNativePlugin {
     storedInCalendar?: boolean;
     permissionDenied?: boolean;
     message?: string;
+    reason?: string;
     error?: string;
   }>;
   getPermissionsStatus(): Promise<DevicePermissionsState>;
   requestCapabilityPermission(options: {
-    group: 'contacts' | 'phone' | 'sms' | 'calendar' | 'call_screening' | 'alarm' | 'none';
+    group: DevicePermissionGroup;
   }): Promise<DevicePermissionsState>;
 }
 
@@ -412,6 +758,8 @@ export async function getDevicePermissionsStatus(): Promise<DevicePermissionsSta
       contacts: 'unavailable',
       phone: 'unavailable',
       sms: 'unavailable',
+      readSms: 'unavailable',
+      callLog: 'unavailable',
       calendar: 'unavailable',
       callScreeningRole: false,
       alarm: 'unavailable',
@@ -423,13 +771,19 @@ export async function getDevicePermissionsStatus(): Promise<DevicePermissionsSta
       throw new Error('DeviceControl.getPermissionsStatus not implemented');
     }
     const status = await plugin.getPermissionsStatus();
-    return status;
+    return {
+      ...status,
+      readSms: status.readSms || 'prompt',
+      callLog: status.callLog || 'prompt',
+    };
   } catch (err: any) {
     addDebugLog('DeviceControl:PermStatusError', err?.message || String(err));
     return {
       contacts: 'prompt',
       phone: 'prompt',
       sms: 'prompt',
+      readSms: 'prompt',
+      callLog: 'prompt',
       calendar: 'prompt',
       callScreeningRole: false,
       alarm: 'granted',
@@ -438,7 +792,7 @@ export async function getDevicePermissionsStatus(): Promise<DevicePermissionsSta
 }
 
 export async function requestDeviceCapabilityPermission(
-  group: 'contacts' | 'phone' | 'sms' | 'calendar' | 'call_screening' | 'alarm' | 'none',
+  group: DevicePermissionGroup,
 ): Promise<DevicePermissionsState> {
   addDebugLog('DeviceControl:PermRequest', `Requesting permission for group="${group}"`);
   if (!isAndroidNativeAvailable()) {
@@ -471,19 +825,102 @@ export function getDeviceControlToolsDeclarations(): any[] {
     {
       name: 'open_app',
       description:
-        'Launch an installed Android app by spoken name (e.g. "Spotify", "YouTube", "Settings") or package name. Does not require confirmation. If multiple apps match, returns the matches so you can ask the user to clarify.',
+        'Launch an installed Android app by spoken name (e.g. "Spotify", "YouTube", "Settings") or package name. Case-insensitive and ignores punctuation. Does not require confirmation. If multiple apps match, returns the matches so you can ask the user which one to open.',
       parameters: {
         type: 'OBJECT',
         properties: {
           appName: {
             type: 'STRING',
-            description: 'Spoken name of the application to open (e.g., "Spotify", "Calculator").',
+            description: 'Spoken name of the application to open (e.g., "Spotify", "YouTube Music", "Calculator").',
           },
           packageName: {
             type: 'STRING',
             description: 'Optional exact Android package name if known (e.g., "com.spotify.music").',
           },
         },
+      },
+    },
+    {
+      name: 'open_url',
+      description:
+        'Open a web page in the default browser. Accepts a full URL or bare domain (adds https:// when no scheme is present) and rejects any non-http/https scheme. Does not require confirmation.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          url: {
+            type: 'STRING',
+            description: 'The website URL or bare domain to open (e.g., "https://www.abc.net.au" or "bom.gov.au").',
+          },
+        },
+        required: ['url'],
+      },
+    },
+    {
+      name: 'web_search',
+      description:
+        'Open a browser search results page for a search query in the default browser. Does not require confirmation.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          query: {
+            type: 'STRING',
+            description: 'The search query to look up in the browser.',
+          },
+        },
+        required: ['query'],
+      },
+    },
+    {
+      name: 'read_messages',
+      description:
+        'Read the user SMS inbox via Android READ_SMS permission. Returns sender (resolved to contact name where possible), timestamp, and body. Does not require confirmation.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          contact: {
+            type: 'STRING',
+            description: 'Optional contact name or phone number filter.',
+          },
+          unreadOnly: {
+            type: 'BOOLEAN',
+            description: 'Optional filter: set true to only return unread SMS messages.',
+          },
+          maxResults: {
+            type: 'NUMBER',
+            description: 'Optional maximum number of messages to return (default 5, max 20).',
+          },
+        },
+      },
+    },
+    {
+      name: 'read_call_log',
+      description:
+        'Read recent phone calls via Android READ_CALL_LOG permission. Returns contact name or number, call type (missed, incoming, outgoing), timestamp, and durationSeconds. Does not require confirmation.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          contact: {
+            type: 'STRING',
+            description: 'Optional contact name or phone number filter.',
+          },
+          type: {
+            type: 'STRING',
+            description: 'Optional call type filter: "missed", "incoming", or "outgoing".',
+          },
+          maxResults: {
+            type: 'NUMBER',
+            description: 'Optional maximum number of call log entries to return (default 5, max 20).',
+          },
+        },
+      },
+    },
+    {
+      name: 'get_current_time',
+      description:
+        'Get the device current date, time, day of week, ISO-8601 timestamp, and timezone so relative times ("tomorrow at 3pm", "in 2 hours") are computed accurately. Does not require confirmation.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {},
       },
     },
     {
@@ -742,19 +1179,27 @@ export function buildDeviceControlSystemPromptSection(): string {
   const disabledList = DEVICE_CAPABILITIES.filter((c) => !cfg.enabled[c.id]).map((c) => c.id);
 
   return `ANDROID DEVICE CONTROL & HONESTY RULES:
-- You have Android device control tools: \`open_app\`, \`find_contact\`, \`make_call\`, \`send_text\`, \`block_number\`, \`open_maps\`, \`add_calendar_event\`, \`find_calendar_events\`, \`set_alarm\`, \`set_timer\`, and \`create_reminder\`.
+- You have Android device control tools: \`open_app\`, \`open_url\`, \`web_search\`, \`read_messages\`, \`read_call_log\`, \`get_current_time\`, \`find_contact\`, \`make_call\`, \`send_text\`, \`block_number\`, \`open_maps\`, \`add_calendar_event\`, \`find_calendar_events\`, \`set_alarm\`, \`set_timer\`, and \`create_reminder\`.
 - Currently Enabled Capabilities in Settings: ${enabledList.length > 0 ? enabledList.join(', ') : 'none'}.
 ${disabledList.length > 0 ? `- Currently Disabled Capabilities in Settings: ${disabledList.join(', ')} (if the user asks for these, tell them plainly that the capability is currently turned off in Settings > Device Control).` : ''}
+- Read Messages & Call Log toggle: ${cfg.readMessagesAndCallLogEnabled ? 'ON (permitted when READ_SMS / READ_CALL_LOG are granted)' : 'OFF (user switched off "Let Sierra read my messages and call log" in Settings)'}.
 - Direct SMS setting: ${cfg.directSmsEnabled ? 'ON (uses SEND_SMS permission)' : 'OFF (opens the default messaging app with the message pre-filled)'}.
+- CHAINING & MULTI-STEP ACTIONS:
+  - You MAY chain harmless, non-confirmation tools in a single turn when helpful (for example: calling \`get_current_time\` before scheduling a reminder or calendar event for "tomorrow at 3pm", or calling \`find_contact\` to resolve a name before asking to confirm a call or text, or opening an app / URL).
 - SAFETY & CONFIRMATION RULES:
   1. For \`make_call\`, \`send_text\`, \`block_number\`, \`add_calendar_event\`, \`set_alarm\`, and \`create_reminder\`, you MUST read back the exact action, recipient/title, and time/message to the user and wait for the user to say "yes" before calling the tool with \`confirmed: true\`.
-  2. \`open_app\`, \`find_contact\`, \`open_maps\`, \`find_calendar_events\`, and \`set_timer\` do NOT need confirmation—call them right away.
+  2. \`open_app\`, \`open_url\`, \`web_search\`, \`read_messages\`, \`read_call_log\`, \`get_current_time\`, \`find_contact\`, \`open_maps\`, \`find_calendar_events\`, and \`set_timer\` do NOT need confirmation—call them right away.
   3. For \`create_reminder\`, always tell the user honestly that their reminder is saved in their device Calendar with an alert notification because Android has no universal reminders app.
   4. For \`block_number\`, if Android's Call Screening Role (\`ROLE_CALL_SCREENING\`) is not yet granted, guide the user to grant it in Settings > Device Control.
-- STRICT HONESTY RULE: You can ONLY perform actions that are enabled and permitted. If a permission is missing, denied, or an action fails, state it plainly and honestly. NEVER claim to have called, texted, blocked, scheduled, or opened anything unless the tool returned \`success: true\`.`;
+- STRICT HONESTY & TOOL FAILURE RULES:
+  - Every tool returns \`{ ok: boolean, data?: any, error?: string, reason?: string }\`.
+  - NEVER claim to have completed an action and NEVER claim to have called, texted, blocked, scheduled, read messages/calls, or opened anything unless the tool returned \`ok: true\` (and \`success: true\`).
+  - If a tool fails (\`ok: false\`), state the specific \`reason\` in one plain sentence and offer the next step (for example, granting the missing permission in Settings > Device Control).
+  - NEVER say "system error" generically, and NEVER pretend to have a capability that is not in your tool list.`;
 }
 
 export interface DeviceToolExecutionResult {
+  ok: boolean;
   success: boolean;
   toolName: DeviceCapabilityId;
   requiresConfirmation?: boolean;
@@ -762,6 +1207,7 @@ export interface DeviceToolExecutionResult {
   capabilityDisabled?: boolean;
   permissionDenied?: boolean;
   message: string;
+  reason?: string;
   data?: Record<string, any>;
   error?: string;
 }
@@ -783,8 +1229,9 @@ export async function executeDeviceControlToolCall(
   const resolvedMessage = args.message || args.label;
   const resolvedRemindAtIso = String(args.remindAtIso || args.timeIso || '').trim();
 
-  addDebugLog('Tool:DeviceControl:Call', `Invoked ${toolName} with args: ${JSON.stringify(args)}`);
-  addDebugLog(`DeviceTool:${toolName}:Call`, `Invoked ${toolName} with args: ${JSON.stringify(args)}`);
+  const safeLogArgs = sanitizeToolArgsForLog(args);
+  addDebugLog('Tool:DeviceControl:Call', `Invoked ${toolName} with args: ${JSON.stringify(safeLogArgs)}`);
+  addDebugLog(`DeviceTool:${toolName}:Call`, `Invoked ${toolName} with args: ${JSON.stringify(safeLogArgs)}`);
 
   const config = getDeviceCapabilitiesConfig();
   const meta = DEVICE_CAPABILITIES.find((c) => c.id === toolName);
@@ -793,9 +1240,28 @@ export async function executeDeviceControlToolCall(
     const msg = `Unknown device control tool "${toolName}".`;
     addDebugLog('Tool:DeviceControl:Error', msg);
     return {
+      ok: false,
       success: false,
       toolName,
       message: msg,
+      reason: msg,
+      error: msg,
+    };
+  }
+
+  // Check "Let Sierra read my messages and call log" master toggle
+  if ((toolName === 'read_messages' || toolName === 'read_call_log') && !config.readMessagesAndCallLogEnabled) {
+    const msg =
+      'Reading messages and call log is currently turned off via the "Let Sierra read my messages and call log" toggle in Settings > Device Control.';
+    addDebugLog('Tool:DeviceControl:Disabled', msg);
+    addDebugLog(`DeviceTool:${toolName}:Disabled`, msg);
+    return {
+      ok: false,
+      success: false,
+      toolName,
+      capabilityDisabled: true,
+      message: msg,
+      reason: msg,
       error: msg,
     };
   }
@@ -806,10 +1272,12 @@ export async function executeDeviceControlToolCall(
     addDebugLog('Tool:DeviceControl:Disabled', msg);
     addDebugLog(`DeviceTool:${toolName}:Disabled`, msg);
     return {
+      ok: false,
       success: false,
       toolName,
       capabilityDisabled: true,
       message: msg,
+      reason: msg,
       error: msg,
     };
   }
@@ -837,11 +1305,62 @@ export async function executeDeviceControlToolCall(
     addDebugLog('Tool:DeviceControl:ConfirmGate', `${toolName} awaiting user confirmation (${details})`);
     addDebugLog(`DeviceTool:${toolName}:NeedsConfirmation`, promptMsg);
     return {
+      ok: false,
       success: false,
       toolName,
       requiresConfirmation: true,
       confirmationPrompt: promptMsg,
       message: promptMsg,
+      reason: promptMsg,
+    };
+  }
+
+  // Validate open_url scheme before invoking native or web fallback
+  if (toolName === 'open_url') {
+    const urlCheck = normalizeAndValidateOpenUrl(args.url);
+    if (!urlCheck.ok || !urlCheck.normalizedUrl) {
+      const reason = urlCheck.reason || 'Invalid URL provided to open_url.';
+      addDebugLog('Tool:DeviceControl:Error', `open_url rejected: ${reason}`);
+      addDebugLog(`DeviceTool:${toolName}:Result`, `ok=false reason="${reason}"`);
+      return {
+        ok: false,
+        success: false,
+        toolName,
+        message: reason,
+        reason,
+        error: reason,
+      };
+    }
+    args.url = urlCheck.normalizedUrl;
+  }
+
+  // get_current_time can always succeed using device/JS clock if native plugin isn't overriding it
+  if (toolName === 'get_current_time' && !isAndroidNativeAvailable()) {
+    const now = new Date();
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const dayOfWeek = days[now.getDay()];
+    const iso = now.toISOString();
+    const date = iso.slice(0, 10);
+    const time = now.toTimeString().slice(0, 8);
+    const data = {
+      timestampMs: now.getTime(),
+      iso,
+      date,
+      time,
+      dayOfWeek,
+      timezone: tz,
+      timezoneOffsetMinutes: -now.getTimezoneOffset(),
+    };
+    const okMsg = `Current device time is ${dayOfWeek}, ${date} ${time} (${tz}).`;
+    addDebugLog('Tool:DeviceControl:Result', okMsg);
+    addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
+    return {
+      ok: true,
+      success: true,
+      toolName,
+      message: okMsg,
+      data,
     };
   }
 
@@ -853,20 +1372,24 @@ export async function executeDeviceControlToolCall(
       addDebugLog('Tool:DeviceControl:Result', msg);
       addDebugLog(`DeviceTool:${toolName}:Result`, msg);
       return {
+        ok: false,
         success: false,
         toolName,
         message: msg,
+        reason: msg,
         error: msg,
         data: { blockedList: updated, roleGranted: false, roleHeld: false },
       };
     }
 
-    const msg = `Cannot execute ${toolName} because Android native device control is only available on an Android phone/emulator.`;
+    const msg = `Cannot execute ${toolName} because Android native device control is only available on an Android phone.`;
     addDebugLog('Tool:DeviceControl:Unavailable', msg);
     return {
+      ok: false,
       success: false,
       toolName,
       message: msg,
+      reason: msg,
       error: msg,
     };
   }
@@ -887,25 +1410,230 @@ export async function executeDeviceControlToolCall(
           addDebugLog('Tool:DeviceControl:Clarify', msg);
           addDebugLog(`DeviceTool:${toolName}:Result`, msg);
           return {
+            ok: false,
             success: false,
             toolName,
             message: msg,
+            reason: msg,
             data: { needsClarification: true, matches: res.matches },
           };
         }
         if (!res.success) {
-          const errMsg = res.error || `Could not find or launch app "${args.appName || args.packageName}".`;
+          const errMsg = res.reason || res.error || `No installed app found matching "${args.appName || args.packageName}".`;
           addDebugLog('Tool:DeviceControl:Error', errMsg);
-          return { success: false, toolName, message: errMsg, error: errMsg };
+          addDebugLog(`DeviceTool:${toolName}:Result`, `ok=false reason="${errMsg}"`);
+          return { ok: false, success: false, toolName, message: errMsg, reason: errMsg, error: errMsg };
         }
         const okMsg = `Launched ${res.launchedLabel || res.launched?.label || args.appName || res.launchedPackage} (${res.launchedPackage || res.launched?.packageName}).`;
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
           data: res,
+        };
+      }
+
+      case 'open_url': {
+        const normalizedUrl = String(args.url);
+        if (!plugin.openUrl) throw new Error('Native openUrl not available');
+        const res = await plugin.openUrl({ url: normalizedUrl });
+        if (!res.success) {
+          const errMsg = res.reason || res.error || `Could not open URL "${normalizedUrl}" in browser.`;
+          addDebugLog('Tool:DeviceControl:Error', errMsg);
+          addDebugLog(`DeviceTool:${toolName}:Result`, `ok=false reason="${errMsg}"`);
+          return { ok: false, success: false, toolName, message: errMsg, reason: errMsg, error: errMsg };
+        }
+        const okMsg = res.message || `Opened ${normalizedUrl} in your default browser.`;
+        addDebugLog('Tool:DeviceControl:Result', okMsg);
+        addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
+        return {
+          ok: true,
+          success: true,
+          toolName,
+          message: okMsg,
+          data: { ...res, url: res.url || normalizedUrl },
+        };
+      }
+
+      case 'web_search': {
+        const query = String(args.query || '').trim();
+        if (!query) {
+          const errMsg = 'Search query cannot be empty.';
+          return { ok: false, success: false, toolName, message: errMsg, reason: errMsg, error: errMsg };
+        }
+        const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+        if (plugin.webSearch) {
+          const res = await plugin.webSearch({ query, url: searchUrl });
+          if (!res.success) {
+            const errMsg = res.reason || res.error || `Could not open web search for "${query}".`;
+            addDebugLog('Tool:DeviceControl:Error', errMsg);
+            return { ok: false, success: false, toolName, message: errMsg, reason: errMsg, error: errMsg };
+          }
+          const okMsg = res.message || `Opened browser search results for "${query}".`;
+          addDebugLog('Tool:DeviceControl:Result', okMsg);
+          addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
+          return {
+            ok: true,
+            success: true,
+            toolName,
+            message: okMsg,
+            data: { ...res, query, url: res.url || searchUrl },
+          };
+        }
+        if (plugin.openUrl) {
+          const res = await plugin.openUrl({ url: searchUrl });
+          if (!res.success) {
+            const errMsg = res.reason || res.error || `Could not open browser search for "${query}".`;
+            return { ok: false, success: false, toolName, message: errMsg, reason: errMsg, error: errMsg };
+          }
+          const okMsg = `Opened browser search results for "${query}".`;
+          addDebugLog('Tool:DeviceControl:Result', okMsg);
+          addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
+          return {
+            ok: true,
+            success: true,
+            toolName,
+            message: okMsg,
+            data: { query, url: searchUrl },
+          };
+        }
+        throw new Error('Native webSearch not available');
+      }
+
+      case 'read_messages': {
+        if (!plugin.readMessages) throw new Error('Native readMessages not available');
+        const clampedMax = clampReadMaxResults(args.maxResults, 5, 20);
+        const unreadOnly = Boolean(args.unreadOnly);
+        const contact = args.contact ? String(args.contact).trim() : undefined;
+        const res = await plugin.readMessages({
+          contact,
+          unreadOnly,
+          maxResults: clampedMax,
+        });
+        if (!res.success) {
+          const errMsg =
+            res.reason ||
+            res.error ||
+            (res.permissionDenied ? 'READ_SMS permission not granted' : 'Failed to read SMS messages.');
+          addDebugLog('Tool:DeviceControl:Error', errMsg);
+          addDebugLog(`DeviceTool:${toolName}:Result`, `ok=false reason="${errMsg}"`);
+          return {
+            ok: false,
+            success: false,
+            toolName,
+            permissionDenied: Boolean(res.permissionDenied),
+            message: errMsg,
+            reason: errMsg,
+            error: errMsg,
+          };
+        }
+        const messages = res.messages || [];
+        const okMsg =
+          messages.length > 0
+            ? `Read ${messages.length} SMS message(s) from inbox.`
+            : 'No matching SMS messages found in your inbox.';
+        addDebugLog('Tool:DeviceControl:Result', okMsg);
+        addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
+        return {
+          ok: true,
+          success: true,
+          toolName,
+          message: okMsg,
+          data: { messages, count: messages.length },
+        };
+      }
+
+      case 'read_call_log': {
+        if (!plugin.readCallLog) throw new Error('Native readCallLog not available');
+        const clampedMax = clampReadMaxResults(args.maxResults, 5, 20);
+        const contact = args.contact ? String(args.contact).trim() : undefined;
+        const rawType = args.type ? String(args.type).trim().toLowerCase() : undefined;
+        const normalizedType =
+          rawType === 'missed' || rawType === 'incoming' || rawType === 'outgoing' ? rawType : undefined;
+        const res = await plugin.readCallLog({
+          contact,
+          type: normalizedType,
+          maxResults: clampedMax,
+        });
+        if (!res.success) {
+          const errMsg =
+            res.reason ||
+            res.error ||
+            (res.permissionDenied ? 'READ_CALL_LOG permission not granted' : 'Failed to read call log.');
+          addDebugLog('Tool:DeviceControl:Error', errMsg);
+          addDebugLog(`DeviceTool:${toolName}:Result`, `ok=false reason="${errMsg}"`);
+          return {
+            ok: false,
+            success: false,
+            toolName,
+            permissionDenied: Boolean(res.permissionDenied),
+            message: errMsg,
+            reason: errMsg,
+            error: errMsg,
+          };
+        }
+        const calls = res.calls || [];
+        const okMsg =
+          calls.length > 0
+            ? `Read ${calls.length} call log entry/entries.`
+            : 'No matching call log entries found.';
+        addDebugLog('Tool:DeviceControl:Result', okMsg);
+        addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
+        return {
+          ok: true,
+          success: true,
+          toolName,
+          message: okMsg,
+          data: { calls, count: calls.length },
+        };
+      }
+
+      case 'get_current_time': {
+        if (plugin.getCurrentTime) {
+          const res = await plugin.getCurrentTime();
+          if (res.success) {
+            const okMsg =
+              res.message ||
+              `Current device time is ${res.dayOfWeek || ''}, ${res.date || ''} ${res.time || ''} (${res.timezone || 'local'}).`;
+            addDebugLog('Tool:DeviceControl:Result', okMsg);
+            addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
+            return {
+              ok: true,
+              success: true,
+              toolName,
+              message: okMsg,
+              data: res,
+            };
+          }
+        }
+        const now = new Date();
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+        const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+        const dayOfWeek = days[now.getDay()];
+        const iso = now.toISOString();
+        const date = iso.slice(0, 10);
+        const time = now.toTimeString().slice(0, 8);
+        const data = {
+          timestampMs: now.getTime(),
+          iso,
+          date,
+          time,
+          dayOfWeek,
+          timezone: tz,
+          timezoneOffsetMinutes: -now.getTimezoneOffset(),
+        };
+        const okMsg = `Current device time is ${dayOfWeek}, ${date} ${time} (${tz}).`;
+        addDebugLog('Tool:DeviceControl:Result', okMsg);
+        addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
+        return {
+          ok: true,
+          success: true,
+          toolName,
+          message: okMsg,
+          data,
         };
       }
 
@@ -914,16 +1642,19 @@ export async function executeDeviceControlToolCall(
         const res = await plugin.findContact({ query: String(args.query || '') });
         if (!res.success) {
           const errMsg =
+            res.reason ||
             res.error ||
             (res.permissionDenied
-              ? 'READ_CONTACTS permission was denied. Please grant Contacts permission in Settings > Device Control.'
+              ? 'READ_CONTACTS permission not granted'
               : `Failed to search contacts for "${args.query}".`);
           addDebugLog('Tool:DeviceControl:Error', errMsg);
           return {
+            ok: false,
             success: false,
             toolName,
             permissionDenied: Boolean(res.permissionDenied),
             message: errMsg,
+            reason: errMsg,
             error: errMsg,
           };
         }
@@ -937,6 +1668,7 @@ export async function executeDeviceControlToolCall(
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
@@ -952,9 +1684,9 @@ export async function executeDeviceControlToolCall(
           contactName: resolvedContactName ? String(resolvedContactName) : undefined,
         });
         if (!res.success) {
-          const errMsg = res.error || `Failed to place call to ${resolvedPhoneNumber}.`;
+          const errMsg = res.reason || res.error || `Failed to place call to ${resolvedPhoneNumber}.`;
           addDebugLog('Tool:DeviceControl:Error', errMsg);
-          return { success: false, toolName, message: errMsg, error: errMsg };
+          return { ok: false, success: false, toolName, message: errMsg, reason: errMsg, error: errMsg };
         }
         const okMsg = res.fallbackToDialer
           ? `CALL_PHONE permission was not granted, so opened the phone dialer (ACTION_DIAL) with ${resolvedPhoneNumber} pre-filled.`
@@ -962,6 +1694,7 @@ export async function executeDeviceControlToolCall(
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
@@ -980,16 +1713,19 @@ export async function executeDeviceControlToolCall(
         });
         if (!res.success) {
           const errMsg =
+            res.reason ||
             res.error ||
             (res.permissionDenied
-              ? 'SEND_SMS permission was denied for direct SMS sending.'
+              ? 'SEND_SMS permission not granted'
               : `Failed to send text to ${resolvedPhoneNumber}.`);
           addDebugLog('Tool:DeviceControl:Error', errMsg);
           return {
+            ok: false,
             success: false,
             toolName,
             permissionDenied: Boolean(res.permissionDenied),
             message: errMsg,
+            reason: errMsg,
             error: errMsg,
           };
         }
@@ -1003,6 +1739,7 @@ export async function executeDeviceControlToolCall(
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
@@ -1019,9 +1756,9 @@ export async function executeDeviceControlToolCall(
           label: args.label ? String(args.label) : undefined,
         });
         if (!res.success) {
-          const errMsg = res.error || `Failed to block number ${resolvedPhoneNumber}.`;
+          const errMsg = res.reason || res.error || `Failed to block number ${resolvedPhoneNumber}.`;
           addDebugLog('Tool:DeviceControl:Error', errMsg);
-          return { success: false, toolName, message: errMsg, error: errMsg };
+          return { ok: false, success: false, toolName, message: errMsg, reason: errMsg, error: errMsg };
         }
         const roleGranted = Boolean(res.roleGranted ?? res.roleHeld);
         const okMsg = roleGranted
@@ -1033,6 +1770,7 @@ export async function executeDeviceControlToolCall(
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
@@ -1047,14 +1785,15 @@ export async function executeDeviceControlToolCall(
           travelMode: args.travelMode ? String(args.travelMode) : undefined,
         });
         if (!res.success) {
-          const errMsg = res.error || `Failed to open Maps for "${args.destination}".`;
+          const errMsg = res.reason || res.error || `Failed to open Maps for "${args.destination}".`;
           addDebugLog('Tool:DeviceControl:Error', errMsg);
-          return { success: false, toolName, message: errMsg, error: errMsg };
+          return { ok: false, success: false, toolName, message: errMsg, reason: errMsg, error: errMsg };
         }
         const okMsg = `Opened Maps for "${args.destination}"${args.travelMode ? ` (${args.travelMode})` : ''}.`;
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
@@ -1073,16 +1812,19 @@ export async function executeDeviceControlToolCall(
         });
         if (!res.success) {
           const errMsg =
+            res.reason ||
             res.error ||
             (res.permissionDenied
-              ? 'READ_CALENDAR / WRITE_CALENDAR permission was denied. Please grant Calendar permissions in Settings > Device Control.'
+              ? 'READ_CALENDAR / WRITE_CALENDAR permission not granted'
               : `Failed to create calendar event "${args.title}".`);
           addDebugLog('Tool:DeviceControl:Error', errMsg);
           return {
+            ok: false,
             success: false,
             toolName,
             permissionDenied: Boolean(res.permissionDenied),
             message: errMsg,
+            reason: errMsg,
             error: errMsg,
           };
         }
@@ -1090,6 +1832,7 @@ export async function executeDeviceControlToolCall(
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
@@ -1107,16 +1850,19 @@ export async function executeDeviceControlToolCall(
         });
         if (!res.success) {
           const errMsg =
+            res.reason ||
             res.error ||
             (res.permissionDenied
-              ? 'READ_CALENDAR permission was denied. Please grant Calendar permission in Settings > Device Control.'
+              ? 'READ_CALENDAR permission not granted'
               : 'Failed to look up upcoming calendar events.');
           addDebugLog('Tool:DeviceControl:Error', errMsg);
           return {
+            ok: false,
             success: false,
             toolName,
             permissionDenied: Boolean(res.permissionDenied),
             message: errMsg,
+            reason: errMsg,
             error: errMsg,
           };
         }
@@ -1130,6 +1876,7 @@ export async function executeDeviceControlToolCall(
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
@@ -1147,9 +1894,9 @@ export async function executeDeviceControlToolCall(
           message: resolvedMessage ? String(resolvedMessage) : undefined,
         });
         if (!res.success) {
-          const errMsg = res.error || `Failed to set alarm for ${hour}:${String(minute).padStart(2, '0')}.`;
+          const errMsg = res.reason || res.error || `Failed to set alarm for ${hour}:${String(minute).padStart(2, '0')}.`;
           addDebugLog('Tool:DeviceControl:Error', errMsg);
-          return { success: false, toolName, message: errMsg, error: errMsg };
+          return { ok: false, success: false, toolName, message: errMsg, reason: errMsg, error: errMsg };
         }
         const hh = String(hour).padStart(2, '0');
         const mm = String(minute).padStart(2, '0');
@@ -1157,6 +1904,7 @@ export async function executeDeviceControlToolCall(
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
@@ -1172,9 +1920,9 @@ export async function executeDeviceControlToolCall(
           message: resolvedMessage ? String(resolvedMessage) : undefined,
         });
         if (!res.success) {
-          const errMsg = res.error || `Failed to start timer for ${durationSeconds} seconds.`;
+          const errMsg = res.reason || res.error || `Failed to start timer for ${durationSeconds} seconds.`;
           addDebugLog('Tool:DeviceControl:Error', errMsg);
-          return { success: false, toolName, message: errMsg, error: errMsg };
+          return { ok: false, success: false, toolName, message: errMsg, reason: errMsg, error: errMsg };
         }
         const okMsg = `Started a timer in the Clock app for ${durationSeconds} seconds${
           resolvedMessage ? ` ("${resolvedMessage}")` : ''
@@ -1182,6 +1930,7 @@ export async function executeDeviceControlToolCall(
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
@@ -1199,16 +1948,19 @@ export async function executeDeviceControlToolCall(
         });
         if (!res.success) {
           const errMsg =
+            res.reason ||
             res.error ||
             (res.permissionDenied
-              ? 'READ_CALENDAR / WRITE_CALENDAR permission was denied. Please grant Calendar permission in Settings > Device Control.'
+              ? 'READ_CALENDAR / WRITE_CALENDAR permission not granted'
               : `Failed to create calendar reminder "${args.title}".`);
           addDebugLog('Tool:DeviceControl:Error', errMsg);
           return {
+            ok: false,
             success: false,
             toolName,
             permissionDenied: Boolean(res.permissionDenied),
             message: errMsg,
+            reason: errMsg,
             error: errMsg,
           };
         }
@@ -1216,6 +1968,7 @@ export async function executeDeviceControlToolCall(
         addDebugLog('Tool:DeviceControl:Result', okMsg);
         addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
         return {
+          ok: true,
           success: true,
           toolName,
           message: okMsg,
@@ -1227,9 +1980,11 @@ export async function executeDeviceControlToolCall(
     const errMsg = err?.message || String(err);
     addDebugLog('Tool:DeviceControl:Exception', `${toolName} threw exception: ${errMsg}`);
     return {
+      ok: false,
       success: false,
       toolName,
-      message: `Action ${toolName} failed: ${errMsg}`,
+      message: errMsg,
+      reason: errMsg,
       error: errMsg,
     };
   }

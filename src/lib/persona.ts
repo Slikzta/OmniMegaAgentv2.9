@@ -973,6 +973,9 @@ export function deriveLanguageCodeFromAccent(accent?: string, fallbackLanguage?:
   if (norm === 'australian' || norm.includes('australian') || norm === 'en-au') return 'en-AU';
   if (norm === 'british' || norm.includes('british') || norm === 'en-gb') return 'en-GB';
   if (norm === 'indian' || norm.includes('indian') || norm === 'en-in') return 'en-IN';
+  if ((!norm || norm === 'default' || norm === 'all') && fallbackLanguage && fallbackLanguage.trim()) {
+    return fallbackLanguage.trim();
+  }
   return 'en-US';
 }
 
@@ -1133,6 +1136,13 @@ export function buildLiveThinkingConfig(level?: string | null): {
   };
 }
 
+/**
+ * Tunable silence duration (ms) for Gemini Live automaticActivityDetection.
+ * Exposed as a named constant so end-of-turn silence detection can be tuned easily while
+ * keeping START_SENSITIVITY_LOW, END_SENSITIVITY_LOW, and NO_INTERRUPTION in speaker mode.
+ */
+export const LIVE_VAD_SILENCE_DURATION_MS = 800;
+
 export function resolveAndBuildLiveSetupPayload(options?: {
   model?: string;
   identity?: CompanionIdentity;
@@ -1141,8 +1151,11 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   languageCode?: string;
   customDirectives?: string;
   systemInstruction?: string;
+  systemInstructionText?: string;
   audioOutputMode?: AudioOutputMode;
   thinkingLevel?: ThinkingLevel | string | null;
+  sessionResumptionHandle?: string | null;
+  tools?: Array<{ functionDeclarations: any[] }>;
 }): {
   setupMessage: {
     setup: {
@@ -1163,6 +1176,38 @@ export function resolveAndBuildLiveSetupPayload(options?: {
       };
       inputAudioTranscription: Record<string, never>;
       outputAudioTranscription: Record<string, never>;
+      sessionResumption: {
+        handle?: string;
+      };
+      realtimeInputConfig: Record<string, any>;
+      tools?: Array<{ functionDeclarations: any[] }>;
+      systemInstruction: {
+        parts: Array<{ text: string }>;
+      };
+    };
+  };
+  setupPayload: {
+    setup: {
+      model: string;
+      generationConfig: {
+        responseModalities: string[];
+        thinkingConfig?: {
+          thinkingLevel: ThinkingLevel;
+        };
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: {
+              voiceName: LiveVoiceName;
+            };
+          };
+          languageCode: string;
+        };
+      };
+      inputAudioTranscription: Record<string, never>;
+      outputAudioTranscription: Record<string, never>;
+      sessionResumption: {
+        handle?: string;
+      };
       realtimeInputConfig: Record<string, any>;
       tools?: Array<{ functionDeclarations: any[] }>;
       systemInstruction: {
@@ -1173,6 +1218,8 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   savedConfigVoice: string;
   sentVoiceName: LiveVoiceName;
   resolvedLanguageCode: string;
+  appliedToTranscription: boolean;
+  transcriptionLanguageMethod: 'systemInstruction+speechConfig';
   selectedGender: 'female' | 'male';
   resolvedVoiceGender: 'female' | 'male';
   liveConfig: LiveVoiceConfig;
@@ -1256,6 +1303,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   const identityName = identity === 'tyler' ? 'Tyler' : 'Sierra';
   const baseInstruction =
     options?.systemInstruction ||
+    options?.systemInstructionText ||
     buildSierraSystemInstruction(
       safePersona,
       activeMode,
@@ -1308,30 +1356,38 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
     },
   };
 
+  const trimmedHandle = options?.sessionResumptionHandle?.trim();
+  const sessionResumption: { handle?: string } = trimmedHandle ? { handle: trimmedHandle } : {};
+
+  // Note: Gemini Live BidiGenerateContent AudioTranscriptionConfig (inputAudioTranscription) does not
+  // accept a languageCode field in the wire protocol. We therefore keep inputAudioTranscription: {}
+  // and hint the input transcription language via speechConfig.languageCode + explicit systemInstruction.
   const setupMessage = {
     setup: {
       model: formattedModel,
       generationConfig,
       inputAudioTranscription: {},
       outputAudioTranscription: {},
+      sessionResumption,
       realtimeInputConfig: {
         automaticActivityDetection: {
           disabled: false,
           startOfSpeechSensitivity: "START_SENSITIVITY_LOW",
           endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
           prefixPaddingMs: 500,
-          silenceDurationMs: 800,
+          silenceDurationMs: LIVE_VAD_SILENCE_DURATION_MS,
         },
         activityHandling: audioOutputMode === 'speaker' ? "NO_INTERRUPTION" : "START_OF_ACTIVITY_INTERRUPTS",
       },
-      tools: [
-        {
-          functionDeclarations: [
-            ...getVoiceToolsDeclarations(),
-            ...getDeviceControlToolsDeclarations(),
-          ],
-        },
-      ],
+      tools:
+        options?.tools || [
+          {
+            functionDeclarations: [
+              ...getVoiceToolsDeclarations(),
+              ...getDeviceControlToolsDeclarations(),
+            ],
+          },
+        ],
       systemInstruction: {
         parts: [
           {
@@ -1344,9 +1400,12 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
 
   return {
     setupMessage,
+    setupPayload: setupMessage,
     savedConfigVoice,
     sentVoiceName,
     resolvedLanguageCode,
+    appliedToTranscription: true,
+    transcriptionLanguageMethod: 'systemInstruction+speechConfig',
     selectedGender,
     resolvedVoiceGender,
     liveConfig: liveCfg,
@@ -1975,7 +2034,9 @@ export function buildCapabilityHonestyDirective(
   return `Memory & Capability Honesty Directives:
 - You only know what is in the injected summaries and current chat.
 - You must NOT claim to remember everything or invent past conversations that are not in the injected summaries or current chat.
-- You must NOT claim abilities you lack (for example, a wake word, background listening, or assistant mode when they are disabled in Settings, or access to external device data not shared here).
+- You MAY truthfully claim and use your real Android assistant tools: opening installed apps (\`open_app\`), opening web pages (\`open_url\`), searching the web in the browser (\`web_search\`), reading incoming SMS text messages aloud (\`read_messages\`) and reading recent/missed call history aloud (\`read_call_log\`) when permitted, looking up contacts (\`find_contact\`), making phone calls (\`make_call\`), sending SMS texts (\`send_text\`), blocking phone numbers (\`block_number\`), opening maps and navigation (\`open_maps\`), adding or finding calendar events (\`add_calendar_event\`, \`find_calendar_events\`), setting alarms and timers (\`set_alarm\`, \`set_timer\`), creating calendar reminders (\`create_reminder\`), checking the current device time and timezone (\`get_current_time\`), and changing your own voice/accent/tone/persona (\`change_voice\`, \`list_voice_options\`).
+- You must NOT claim abilities you lack (for example, a wake word, background listening, or assistant mode when they are disabled in Settings, or any capability not in your tool list).
+- Never claim to have completed an action unless the tool returned \`ok: true\`. If a tool fails (\`ok: false\`), state the specific \`reason\` in one plain sentence and offer the next step. NEVER say "system error" generically.
 ${wakeLine}
 ${bgLine}
 ${assistantLine}`;
@@ -2082,13 +2143,13 @@ export function buildSierraSystemInstruction(
   if (!languageCode || resolvedLocale.toLowerCase().startsWith('en')) {
     const englishAccentPhrase = `English with a ${cleanAccent} accent (${resolvedLocale})`;
     sections.push(
-      `\n---\nLanguage Lock Directives:\n- You MUST respond exclusively in ${englishAccentPhrase}.\n- Maintain your ${cleanAccent} accent in every sentence (${resolvedLocale}) as required by the Voice Style Directive.\n- Never announce, describe, or claim an accent—just speak that way.\n- Do NOT auto-detect other languages or switch away from ${englishAccentPhrase} unless the user explicitly tells you to change your language.\n- Strict Anti-Drift Rule: If what the user said looks garbled, non-English, appears in another language, or does not make sense in context, do NOT guess or answer in another language. Keep your reply strictly locked to ${englishAccentPhrase} and ask them to repeat it in a short, natural line (for example saying you didn't catch that and asking them to say it again).`
+      `\n---\nLanguage Lock Directives:\n- The user speaks English (en-AU, accept en-US). Input audio must be transcribed and understood as English (${resolvedLocale}, accepting en-AU and en-US), never French, Spanish, or any other language.\n- You MUST respond exclusively in ${englishAccentPhrase}.\n- Maintain your ${cleanAccent} accent in every sentence (${resolvedLocale}) as required by the Voice Style Directive.\n- Never announce, describe, or claim an accent—just speak that way.\n- Do NOT auto-detect other languages or switch away from ${englishAccentPhrase} unless the user explicitly tells you to change your language.\n- Strict Anti-Drift Rule: If what the user said looks garbled, non-English, appears in another language, or does not make sense in context, do NOT guess or answer in another language. Keep your reply strictly locked to ${englishAccentPhrase} and ask them to repeat it in a short, natural line (for example saying you didn't catch that and asking them to say it again).`
     );
   } else {
     const langObj = SUPPORTED_LIVE_LANGUAGES.find((l) => l.code.toLowerCase() === resolvedLocale.toLowerCase());
     const langLabel = langObj ? `${langObj.name} (${langObj.code})` : resolvedLocale;
     sections.push(
-      `\n---\nLanguage Lock Directives:\n- You MUST respond exclusively in ${langLabel}.\n- Do NOT auto-detect other languages or switch away from ${langLabel} unless the user explicitly tells you to change your language.\n- Strict Anti-Drift Rule: If what the user said looks garbled, appears in another language, or does not make sense in context, do NOT guess or answer in another language. Keep your reply strictly locked to ${langLabel} and ask them to repeat it in a short, natural line in ${langLabel} (for example saying you didn't catch that and asking them to say it again).`
+      `\n---\nLanguage Lock Directives:\n- Input audio must be transcribed and understood as ${langLabel}.\n- You MUST respond exclusively in ${langLabel}.\n- Do NOT auto-detect other languages or switch away from ${langLabel} unless the user explicitly tells you to change your language.\n- Strict Anti-Drift Rule: If what the user said looks garbled, appears in another language, or does not make sense in context, do NOT guess or answer in another language. Keep your reply strictly locked to ${langLabel} and ask them to repeat it in a short, natural line in ${langLabel} (for example saying you didn't catch that and asking them to say it again).`
     );
   }
 

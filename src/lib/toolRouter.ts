@@ -8,6 +8,7 @@ import {
   isDeviceControlToolName,
   executeDeviceControlToolCall,
   DeviceToolExecutionResult,
+  sanitizeToolArgsForLog,
 } from './deviceControl';
 import { addDebugLog } from './debugLogStore';
 
@@ -18,6 +19,8 @@ export function getAllSierraFunctionDeclarations(): any[] {
   ];
 }
 
+export const getAllSierraDeclarations = getAllSierraFunctionDeclarations;
+
 export function isSierraToolName(name?: string | null): boolean {
   if (!name) return false;
   if (name === 'change_voice' || name === 'list_voice_options') return true;
@@ -25,9 +28,13 @@ export function isSierraToolName(name?: string | null): boolean {
 }
 
 export interface UnifiedToolExecutionOutcome {
+  ok: boolean;
   toolName: string;
   success: boolean;
   message: string;
+  reason?: string;
+  error?: string;
+  data?: any;
   requiresLiveReconnect?: boolean;
   appliedVoice?: VoiceToolExecutionResult['applied'];
   responsePayload: Record<string, any>;
@@ -38,62 +45,118 @@ export async function executeSierraToolCall(
   toolName: string,
   args: Record<string, any> = {},
 ): Promise<UnifiedToolExecutionOutcome> {
-  addDebugLog('ToolRouter:Dispatch', `Dispatching tool="${toolName}" args=${JSON.stringify(args)}`);
+  const safeLogArgs = sanitizeToolArgsForLog(args || {});
+  addDebugLog('ToolRouter:Dispatch', `Dispatching tool="${toolName}" args=${JSON.stringify(safeLogArgs)}`);
 
-  if (toolName === 'change_voice' || toolName === 'list_voice_options') {
-    const res: VoiceToolExecutionResult = executeVoiceToolCall(toolName, args);
-    const payload = {
-      success: res.success,
-      message: res.message,
-      ...(res.applied ? { applied: res.applied } : {}),
-      ...(res.error ? { error: res.error } : {}),
-      ...(res.errors ? { errors: res.errors } : {}),
-      ...(res.closestMatches ? { closestMatches: res.closestMatches } : {}),
-      ...(res.availableOptions ? { availableOptions: res.availableOptions } : {}),
+  try {
+    if (toolName === 'change_voice' || toolName === 'list_voice_options') {
+      const res: VoiceToolExecutionResult = executeVoiceToolCall(toolName, args);
+      const ok = Boolean(res.ok ?? res.success);
+      const reason = !ok ? (res.reason || res.error || res.message) : undefined;
+      const payload = {
+        ok,
+        success: res.success,
+        message: res.message,
+        ...(res.data ? { data: res.data } : {}),
+        ...(res.applied ? { applied: res.applied } : {}),
+        ...(reason ? { reason } : {}),
+        ...(res.error ? { error: res.error } : {}),
+        ...(res.errors ? { errors: res.errors } : {}),
+        ...(res.closestMatches ? { closestMatches: res.closestMatches } : {}),
+        ...(res.availableOptions ? { availableOptions: res.availableOptions } : {}),
+      };
+      addDebugLog(
+        'ToolRouter:Result',
+        `Completed tool="${toolName}" ok=${ok} ${reason ? `reason="${reason}"` : `message="${res.message}"`}`
+      );
+      return {
+        ok,
+        toolName,
+        success: res.success,
+        message: res.message,
+        reason,
+        error: res.error,
+        data: res.data,
+        requiresLiveReconnect: Boolean(res.requiresLiveReconnect),
+        appliedVoice: res.applied,
+        responsePayload: payload,
+        response: payload,
+      };
+    }
+
+    if (isDeviceControlToolName(toolName)) {
+      const res: DeviceToolExecutionResult = await executeDeviceControlToolCall(toolName, args);
+      const ok = Boolean(res.ok ?? res.success);
+      const reason = !ok ? (res.reason || res.error || res.message) : undefined;
+      const payload = {
+        ...(res.data || {}),
+        ok,
+        success: res.success,
+        message: res.message,
+        ...(res.requiresConfirmation
+          ? { requiresConfirmation: true, confirmationPrompt: res.confirmationPrompt }
+          : {}),
+        ...(res.capabilityDisabled ? { capabilityDisabled: true } : {}),
+        ...(res.permissionDenied ? { permissionDenied: true } : {}),
+        ...(res.data ? { data: res.data } : {}),
+        ...(reason ? { reason } : {}),
+        ...(res.error ? { error: res.error } : {}),
+      };
+      addDebugLog(
+        'ToolRouter:Result',
+        `Completed tool="${toolName}" ok=${ok} ${reason ? `reason="${reason}"` : `message="${res.message}"`}`
+      );
+      return {
+        ok,
+        toolName,
+        success: res.success,
+        message: res.message,
+        reason,
+        error: res.error,
+        data: res.data,
+        responsePayload: payload,
+        response: payload,
+      };
+    }
+
+    const unknownMsg = `Unknown tool "${toolName}". This capability is not in Sierra's supported tool list.`;
+    addDebugLog('ToolRouter:Error', unknownMsg);
+    const errPayload = {
+      ok: false,
+      success: false,
+      reason: unknownMsg,
+      error: unknownMsg,
+      message: unknownMsg,
     };
     return {
+      ok: false,
       toolName,
-      success: res.success,
-      message: res.message,
-      requiresLiveReconnect: Boolean(res.requiresLiveReconnect),
-      appliedVoice: res.applied,
-      responsePayload: payload,
-      response: payload,
+      success: false,
+      message: unknownMsg,
+      reason: unknownMsg,
+      error: unknownMsg,
+      responsePayload: errPayload,
+      response: errPayload,
     };
-  }
-
-  if (isDeviceControlToolName(toolName)) {
-    const res: DeviceToolExecutionResult = await executeDeviceControlToolCall(toolName, args);
-    const payload = {
-      ...(res.data || {}),
-      success: res.success,
-      message: res.message,
-      ...(res.requiresConfirmation ? { requiresConfirmation: true, confirmationPrompt: res.confirmationPrompt } : {}),
-      ...(res.capabilityDisabled ? { capabilityDisabled: true } : {}),
-      ...(res.permissionDenied ? { permissionDenied: true } : {}),
-      ...(res.data ? { data: res.data } : {}),
-      ...(res.error ? { error: res.error } : {}),
+  } catch (err: any) {
+    const reason = err?.message || String(err) || `Unexpected failure in tool "${toolName}"`;
+    addDebugLog('ToolRouter:Exception', `Tool "${toolName}" threw exception: ${reason}`);
+    const errPayload = {
+      ok: false,
+      success: false,
+      reason,
+      error: reason,
+      message: reason,
     };
     return {
+      ok: false,
       toolName,
-      success: res.success,
-      message: res.message,
-      responsePayload: payload,
-      response: payload,
+      success: false,
+      message: reason,
+      reason,
+      error: reason,
+      responsePayload: errPayload,
+      response: errPayload,
     };
   }
-
-  const unknownMsg = `Unsupported tool "${toolName}".`;
-  addDebugLog('ToolRouter:Error', unknownMsg);
-  const errPayload = {
-    success: false,
-    error: unknownMsg,
-  };
-  return {
-    toolName,
-    success: false,
-    message: unknownMsg,
-    responsePayload: errPayload,
-    response: errPayload,
-  };
 }

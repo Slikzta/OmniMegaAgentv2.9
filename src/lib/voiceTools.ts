@@ -360,9 +360,12 @@ export interface ChangeVoiceToolArgs {
 }
 
 export interface VoiceToolExecutionResult {
+  ok: boolean;
   success: boolean;
   toolName: 'change_voice' | 'list_voice_options';
   message: string;
+  reason?: string;
+  data?: Record<string, any>;
   applied?: {
     identity: CompanionIdentity;
     identityName: string;
@@ -478,9 +481,11 @@ export function executeVoiceToolCall(
     )}. Personas: ${availableOptions.personas.map((p) => p.name).join(', ')}.`;
 
     const result: VoiceToolExecutionResult = {
+      ok: true,
       success: true,
       toolName: 'list_voice_options',
       message: summary,
+      data: { availableOptions },
       availableOptions,
       liveVoices: availableOptions.liveVoices,
       accents: availableOptions.accents,
@@ -518,9 +523,11 @@ export function executeVoiceToolCall(
       'No voice, accent, style/tone, persona, or identity parameter was provided to change_voice.';
     addDebugLog('Tool:Voice:Error', errMsg);
     return {
+      ok: false,
       success: false,
       toolName: 'change_voice',
       message: errMsg,
+      reason: errMsg,
       error: errMsg,
       availableOptions,
     };
@@ -560,12 +567,6 @@ export function executeVoiceToolCall(
   if (!voiceResolution.matched) {
     errors.push(`Voice "${cArgs.voice}" does not exist in supported voices.`);
     closestMatches.voice = voiceResolution.suggestions;
-  } else if (voiceResolution.liveVoiceId && !cArgs.identity?.trim()) {
-    // If user explicitly picked a male voice like Fenrir/Puck/Charon/Orus/Zephyr without specifying identity, keep identity consistent or allow cross-voice
-    const liveVoiceDef = GEMINI_LIVE_VOICES.find((v) => v.id === voiceResolution.liveVoiceId);
-    if (liveVoiceDef) {
-      // Both Sierra and Tyler can use the selected voice; if user explicitly named a voice, we apply it directly
-    }
   }
 
   // 4. Validate accent
@@ -591,9 +592,11 @@ export function executeVoiceToolCall(
     addDebugLog('Tool:Voice:InvalidOption', fullError);
     addDebugLog('Tool:change_voice:InvalidOption', fullError);
     return {
+      ok: false,
       success: false,
       toolName: 'change_voice',
       message: fullError,
+      reason: fullError,
       error: fullError,
       errors,
       closestMatches,
@@ -695,9 +698,11 @@ export function executeVoiceToolCall(
   addDebugLog('Tool:change_voice:Success', msg);
 
   return {
+    ok: true,
     success: true,
     toolName: 'change_voice',
     message: msg,
+    data: { applied },
     applied,
     requiresLiveReconnect,
   };
