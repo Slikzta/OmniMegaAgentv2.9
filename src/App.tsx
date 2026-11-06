@@ -12,6 +12,9 @@ import { toast } from 'sonner';
 
 import ErrorBoundary from './components/ErrorBoundary';
 import { UIProvider } from './contexts/UIContext';
+import { ActionConfirmDialog } from './components/ActionConfirmDialog';
+import { hydratePersistentStateFromNative } from './config/models';
+import { auditDevicePermissionsOnLaunch } from './lib/deviceControl';
 import {
   isBackgroundLiveEnabled,
   isWakeWordEnabled,
@@ -31,6 +34,8 @@ export default function App() {
   const [bgLiveStatus, setBgLiveStatus] = useState(() => getBackgroundLiveSessionStatus());
 
   useEffect(() => {
+    void hydratePersistentStateFromNative();
+    void auditDevicePermissionsOnLaunch();
     return subscribeBackgroundLiveStatus(setBgLiveStatus);
   }, []);
 
@@ -133,6 +138,7 @@ export default function App() {
             )}
             {activeTab !== 'live' && renderNonLiveContent()}
           </Layout>
+          <ActionConfirmDialog />
           <Toaster position="top-right" theme="dark" />
           <SpeedInsights />
         </TooltipProvider>

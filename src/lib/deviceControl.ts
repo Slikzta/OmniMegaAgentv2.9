@@ -1,5 +1,10 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { addDebugLog } from './debugLogStore';
+import {
+  requestAppUserConfirmation,
+  consumeUserApprovalToken,
+} from './actionConfirmationStore';
+import { syncNonSecretStateToNative } from './emailTools';
 
 export type DeviceCapabilityId =
   | 'open_app'
@@ -13,6 +18,7 @@ export type DeviceCapabilityId =
   | 'set_alarm'
   | 'set_timer'
   | 'create_reminder'
+  | 'list_reminders'
   | 'open_url'
   | 'web_search'
   | 'read_messages'
@@ -187,6 +193,15 @@ export const DEVICE_CAPABILITIES: DeviceCapabilityMetadata[] = [
     permissionLabel: 'READ_CALENDAR & WRITE_CALENDAR',
     rationale: 'Because Android has no universal reminders provider, reminders are stored as calendar events with an alert notification in your device calendar.',
   },
+  {
+    id: 'list_reminders',
+    label: 'List Reminders (Calendar Alerts)',
+    description: 'List upcoming reminders stored in your device calendar.',
+    requiresConfirmation: false,
+    requiredPermissionGroup: 'calendar',
+    permissionLabel: 'READ_CALENDAR',
+    rationale: 'Sierra needs Calendar read permission to list your upcoming reminders.',
+  },
 ];
 
 export const DEVICE_CAPABILITY_DEFINITIONS = DEVICE_CAPABILITIES;
@@ -218,6 +233,7 @@ const DEFAULT_ENABLED_MAP: Record<DeviceCapabilityId, boolean> = {
   set_alarm: true,
   set_timer: true,
   create_reminder: true,
+  list_reminders: true,
 };
 
 export function getDeviceCapabilitiesConfig(): DeviceCapabilitiesConfig {
@@ -261,7 +277,9 @@ export function getDeviceCapabilitiesConfig(): DeviceCapabilitiesConfig {
 export function saveDeviceCapabilitiesConfig(config: DeviceCapabilitiesConfig): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_KEY_DEVICE_CAPABILITIES, JSON.stringify(config));
+    const serialized = JSON.stringify(config);
+    localStorage.setItem(STORAGE_KEY_DEVICE_CAPABILITIES, serialized);
+    void syncNonSecretStateToNative(STORAGE_KEY_DEVICE_CAPABILITIES, serialized);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('sierra_device_capabilities_updated', { detail: config }));
     }
@@ -491,6 +509,11 @@ export function matchInstalledApps<T extends InstalledAppCandidate>(
 export function sanitizeToolArgsForLog(args: Record<string, any> = {}): Record<string, any> {
   if (!args || typeof args !== 'object') return {};
   const copy: Record<string, any> = { ...args };
+  for (const secretKey of ['appPassword', 'accessToken', 'refreshToken', 'clientSecret', 'password', 'token']) {
+    if (secretKey in copy) {
+      copy[secretKey] = '[REDACTED]';
+    }
+  }
   for (const key of ['phoneNumber', 'number', 'contact']) {
     if (typeof copy[key] === 'string' && copy[key].length > 5) {
       const s = copy[key].trim();
@@ -710,11 +733,32 @@ export interface DeviceControlNativePlugin {
   }): Promise<{
     ok?: boolean;
     success: boolean;
+    status?: string;
     eventId?: number | string;
     title?: string;
     remindAtIso?: string;
     storedIn?: string;
     storedInCalendar?: boolean;
+    permissionDenied?: boolean;
+    message?: string;
+    reason?: string;
+    error?: string;
+  }>;
+  listReminders(options: {
+    query?: string;
+    includePast?: boolean;
+    maxResults?: number;
+  }): Promise<{
+    ok?: boolean;
+    success: boolean;
+    status?: string;
+    count?: number;
+    reminders?: Array<{
+      id: string;
+      title: string;
+      remindAtIso: string;
+      notes?: string;
+    }>;
     permissionDenied?: boolean;
     message?: string;
     reason?: string;
@@ -818,6 +862,28 @@ export async function requestDeviceCapabilityPermission(
     addDebugLog('DeviceControl:PermError', `Permission request failed for ${group}: ${err?.message || String(err)}`);
   }
   return getDevicePermissionsStatus();
+}
+
+/**
+ * Checks all needed Android permissions at app launch and logs any missing/revoked permissions
+ * so permission states are known immediately and never fail silently.
+ */
+export async function auditDevicePermissionsOnLaunch(): Promise<DevicePermissionsState> {
+  const status = await getDevicePermissionsStatus();
+  const missing: string[] = [];
+  if (status.contacts !== 'granted') missing.push(`READ_CONTACTS (${status.contacts})`);
+  if (status.phone !== 'granted') missing.push(`CALL_PHONE (${status.phone})`);
+  if (status.sms !== 'granted') missing.push(`SEND_SMS (${status.sms})`);
+  if (status.readSms !== 'granted') missing.push(`READ_SMS (${status.readSms})`);
+  if (status.callLog !== 'granted') missing.push(`READ_CALL_LOG (${status.callLog})`);
+  if (status.calendar !== 'granted') missing.push(`READ_CALENDAR/WRITE_CALENDAR (${status.calendar})`);
+  addDebugLog(
+    'DeviceControl:LaunchAudit',
+    missing.length > 0
+      ? `Permissions needing grant on use: ${missing.join(', ')}`
+      : 'All Android device permissions are granted.',
+  );
+  return status;
 }
 
 export function getDeviceControlToolsDeclarations(): any[] {
@@ -941,7 +1007,7 @@ export function getDeviceControlToolsDeclarations(): any[] {
     {
       name: 'make_call',
       description:
-        'Start a phone call to a contact or phone number. SAFETY REQUIREMENT: You MUST first read back the recipient name and phone number to the user and wait for them to say "yes" before calling this tool with confirmed=true.',
+        'Start a phone call to a contact or phone number. The app will automatically present an on-screen confirmation dialog to the user before placing the call.',
       parameters: {
         type: 'OBJECT',
         properties: {
@@ -951,12 +1017,7 @@ export function getDeviceControlToolsDeclarations(): any[] {
           },
           contactName: {
             type: 'STRING',
-            description: 'Optional contact name for display and read-back.',
-          },
-          confirmed: {
-            type: 'BOOLEAN',
-            description:
-              'Set to true ONLY AFTER you have read back the recipient and phone number to the user and the user explicitly confirmed ("yes").',
+            description: 'Optional contact name for display.',
           },
         },
         required: ['phoneNumber'],
@@ -965,7 +1026,7 @@ export function getDeviceControlToolsDeclarations(): any[] {
     {
       name: 'send_text',
       description:
-        'Send an SMS text message to a contact or phone number (opens the default messaging app pre-filled by default, or sends directly if direct SMS is enabled in Settings). SAFETY REQUIREMENT: You MUST first read back the recipient and the message text and wait for the user to say "yes" before calling this tool with confirmed=true.',
+        'Send an SMS text message to a contact or phone number. The app will automatically present an on-screen confirmation dialog to the user before sending.',
       parameters: {
         type: 'OBJECT',
         properties: {
@@ -980,11 +1041,6 @@ export function getDeviceControlToolsDeclarations(): any[] {
           message: {
             type: 'STRING',
             description: 'The SMS text body to send.',
-          },
-          confirmed: {
-            type: 'BOOLEAN',
-            description:
-              'Set to true ONLY AFTER you have read back the recipient and exact text message and the user explicitly confirmed ("yes").',
           },
         },
         required: ['phoneNumber', 'message'],
@@ -1170,6 +1226,28 @@ export function getDeviceControlToolsDeclarations(): any[] {
         required: ['title', 'remindAtIso'],
       },
     },
+    {
+      name: 'list_reminders',
+      description:
+        'List upcoming reminders stored in the user Android Calendar (events with reminder alerts). Requests READ_CALENDAR permission if needed. Does not require confirmation.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          query: {
+            type: 'STRING',
+            description: 'Optional text filter for reminder title or notes.',
+          },
+          includePast: {
+            type: 'BOOLEAN',
+            description: 'Optional: set true to include reminders from the past 30 days.',
+          },
+          maxResults: {
+            type: 'NUMBER',
+            description: 'Optional maximum number of reminders to return (default 10, max 50).',
+          },
+        },
+      },
+    },
   ];
 }
 
@@ -1201,6 +1279,7 @@ ${disabledList.length > 0 ? `- Currently Disabled Capabilities in Settings: ${di
 export interface DeviceToolExecutionResult {
   ok: boolean;
   success: boolean;
+  status?: string;
   toolName: DeviceCapabilityId;
   requiresConfirmation?: boolean;
   confirmationPrompt?: string;
@@ -1282,14 +1361,68 @@ export async function executeDeviceControlToolCall(
     };
   }
 
-  // 2. Check confirmation gate for sensitive actions
-  if (meta.requiresConfirmation && args.confirmed !== true) {
+  // 2. Confirmation gate:
+  // HARD RULE 1: For make_call and send_text, confirmations MUST come from the user through the app-owned
+  // confirm dialog. The model can NEVER set confirmed:true itself.
+  if (toolName === 'make_call' || toolName === 'send_text') {
+    // Strip any model-supplied confirmed flag
+    delete (args as Record<string, any>).confirmed;
+
+    if (!resolvedPhoneNumber) {
+      const msg = `Phone number is required for ${toolName}.`;
+      return { ok: false, success: false, status: 'invalid_args', toolName, message: msg, reason: msg, error: msg };
+    }
+    if (toolName === 'send_text' && !String(args.message ?? '').trim()) {
+      const msg = 'Message body is required for send_text.';
+      return { ok: false, success: false, status: 'invalid_args', toolName, message: msg, reason: msg, error: msg };
+    }
+
+    const decision = await requestAppUserConfirmation(
+      toolName === 'make_call'
+        ? {
+            toolName: 'make_call',
+            title: 'Confirm Phone Call',
+            summary: `Allow Sierra to place a call to ${
+              resolvedContactName ? `${resolvedContactName} (${resolvedPhoneNumber})` : resolvedPhoneNumber
+            }?`,
+            details: {
+              Recipient: resolvedContactName ? String(resolvedContactName) : 'Phone Number',
+              Number: resolvedPhoneNumber,
+            },
+          }
+        : {
+            toolName: 'send_text',
+            title: 'Confirm Send Text Message',
+            summary: `Allow Sierra to send this SMS to ${
+              resolvedContactName ? `${resolvedContactName} (${resolvedPhoneNumber})` : resolvedPhoneNumber
+            }?`,
+            details: {
+              Recipient: resolvedContactName ? `${resolvedContactName} (${resolvedPhoneNumber})` : resolvedPhoneNumber,
+              Message: String(args.message || ''),
+              Mode: config.directSmsEnabled ? 'Direct SMS (SEND_SMS)' : 'Default Messaging App',
+            },
+          },
+    );
+
+    if (!decision.approved || !consumeUserApprovalToken(decision.userApprovalToken)) {
+      const cancelMsg = `User declined ${toolName} in the app confirmation dialog.`;
+      addDebugLog('Tool:DeviceControl:ConfirmGate', cancelMsg);
+      addDebugLog(`DeviceTool:${toolName}:NeedsConfirmation`, cancelMsg);
+      return {
+        ok: false,
+        success: false,
+        status: 'user_cancelled',
+        toolName,
+        requiresConfirmation: true,
+        confirmationPrompt: cancelMsg,
+        message: cancelMsg,
+        reason: cancelMsg,
+        error: cancelMsg,
+      };
+    }
+  } else if (meta.requiresConfirmation && args.confirmed !== true) {
     let details = '';
-    if (toolName === 'make_call') {
-      details = `call ${resolvedContactName ? `${resolvedContactName} (${resolvedPhoneNumber})` : resolvedPhoneNumber}`;
-    } else if (toolName === 'send_text') {
-      details = `text ${resolvedContactName ? `${resolvedContactName} (${resolvedPhoneNumber})` : resolvedPhoneNumber} with message: "${args.message}"`;
-    } else if (toolName === 'block_number') {
+    if (toolName === 'block_number') {
       details = `block phone number ${resolvedPhoneNumber}${args.label ? ` (${args.label})` : ''}`;
     } else if (toolName === 'add_calendar_event') {
       details = `create calendar event "${args.title}" at ${args.startTimeIso}`;
@@ -1514,20 +1647,23 @@ export async function executeDeviceControlToolCall(
           maxResults: clampedMax,
         });
         if (!res.success) {
+          const isPerm = Boolean(res.permissionDenied) || /permission/i.test(res.reason || res.error || '');
           const errMsg =
             res.reason ||
             res.error ||
-            (res.permissionDenied ? 'READ_SMS permission not granted' : 'Failed to read SMS messages.');
-          addDebugLog('Tool:DeviceControl:Error', errMsg);
-          addDebugLog(`DeviceTool:${toolName}:Result`, `ok=false reason="${errMsg}"`);
+            (isPerm ? 'needs permission: READ_SMS' : 'Failed to read SMS messages.');
+          const normalizedReason = isPerm && !/needs permission/i.test(errMsg) ? `needs permission: ${errMsg}` : errMsg;
+          addDebugLog('Tool:DeviceControl:Error', normalizedReason);
+          addDebugLog(`DeviceTool:${toolName}:Result`, `ok=false reason="${normalizedReason}"`);
           return {
             ok: false,
             success: false,
+            status: isPerm ? 'needs_permission' : 'error',
             toolName,
-            permissionDenied: Boolean(res.permissionDenied),
-            message: errMsg,
-            reason: errMsg,
-            error: errMsg,
+            permissionDenied: isPerm,
+            message: normalizedReason,
+            reason: normalizedReason,
+            error: normalizedReason,
           };
         }
         const messages = res.messages || [];
@@ -1559,20 +1695,23 @@ export async function executeDeviceControlToolCall(
           maxResults: clampedMax,
         });
         if (!res.success) {
+          const isPerm = Boolean(res.permissionDenied) || /permission/i.test(res.reason || res.error || '');
           const errMsg =
             res.reason ||
             res.error ||
-            (res.permissionDenied ? 'READ_CALL_LOG permission not granted' : 'Failed to read call log.');
-          addDebugLog('Tool:DeviceControl:Error', errMsg);
-          addDebugLog(`DeviceTool:${toolName}:Result`, `ok=false reason="${errMsg}"`);
+            (isPerm ? 'needs permission: READ_CALL_LOG' : 'Failed to read call log.');
+          const normalizedReason = isPerm && !/needs permission/i.test(errMsg) ? `needs permission: ${errMsg}` : errMsg;
+          addDebugLog('Tool:DeviceControl:Error', normalizedReason);
+          addDebugLog(`DeviceTool:${toolName}:Result`, `ok=false reason="${normalizedReason}"`);
           return {
             ok: false,
             success: false,
+            status: isPerm ? 'needs_permission' : 'error',
             toolName,
-            permissionDenied: Boolean(res.permissionDenied),
-            message: errMsg,
-            reason: errMsg,
-            error: errMsg,
+            permissionDenied: isPerm,
+            message: normalizedReason,
+            reason: normalizedReason,
+            error: normalizedReason,
           };
         }
         const calls = res.calls || [];
@@ -1641,21 +1780,24 @@ export async function executeDeviceControlToolCall(
         if (!plugin.findContact) throw new Error('Native findContact not available');
         const res = await plugin.findContact({ query: String(args.query || '') });
         if (!res.success) {
+          const isPerm = Boolean(res.permissionDenied) || /permission/i.test(res.reason || res.error || '');
           const errMsg =
             res.reason ||
             res.error ||
-            (res.permissionDenied
-              ? 'READ_CONTACTS permission not granted'
+            (isPerm
+              ? 'needs permission: READ_CONTACTS'
               : `Failed to search contacts for "${args.query}".`);
-          addDebugLog('Tool:DeviceControl:Error', errMsg);
+          const normalizedReason = isPerm && !/needs permission/i.test(errMsg) ? `needs permission: ${errMsg}` : errMsg;
+          addDebugLog('Tool:DeviceControl:Error', normalizedReason);
           return {
             ok: false,
             success: false,
+            status: isPerm ? 'needs_permission' : 'error',
             toolName,
-            permissionDenied: Boolean(res.permissionDenied),
-            message: errMsg,
-            reason: errMsg,
-            error: errMsg,
+            permissionDenied: isPerm,
+            message: normalizedReason,
+            reason: normalizedReason,
+            error: normalizedReason,
           };
         }
         const contacts = res.contacts || [];
@@ -1712,21 +1854,24 @@ export async function executeDeviceControlToolCall(
           directSend: useDirect,
         });
         if (!res.success) {
+          const isPerm = Boolean(res.permissionDenied) || /permission/i.test(res.reason || res.error || '');
           const errMsg =
             res.reason ||
             res.error ||
-            (res.permissionDenied
-              ? 'SEND_SMS permission not granted'
+            (isPerm
+              ? 'needs permission: SEND_SMS'
               : `Failed to send text to ${resolvedPhoneNumber}.`);
-          addDebugLog('Tool:DeviceControl:Error', errMsg);
+          const normalizedReason = isPerm && !/needs permission/i.test(errMsg) ? `needs permission: ${errMsg}` : errMsg;
+          addDebugLog('Tool:DeviceControl:Error', normalizedReason);
           return {
             ok: false,
             success: false,
+            status: isPerm ? 'needs_permission' : 'error',
             toolName,
-            permissionDenied: Boolean(res.permissionDenied),
-            message: errMsg,
-            reason: errMsg,
-            error: errMsg,
+            permissionDenied: isPerm,
+            message: normalizedReason,
+            reason: normalizedReason,
+            error: normalizedReason,
           };
         }
         const modeUsed = res.mode || (res.method === 'DIRECT_SMS' || useDirect ? 'DIRECT_SMS' : 'INTENT_PREFILLED');
@@ -1947,21 +2092,24 @@ export async function executeDeviceControlToolCall(
           minutesBeforeAlert: typeof args.minutesBeforeAlert === 'number' ? args.minutesBeforeAlert : 0,
         });
         if (!res.success) {
+          const isPerm = Boolean(res.permissionDenied) || /permission/i.test(res.reason || res.error || '');
           const errMsg =
             res.reason ||
             res.error ||
-            (res.permissionDenied
-              ? 'READ_CALENDAR / WRITE_CALENDAR permission not granted'
+            (isPerm
+              ? 'needs permission: READ_CALENDAR / WRITE_CALENDAR'
               : `Failed to create calendar reminder "${args.title}".`);
-          addDebugLog('Tool:DeviceControl:Error', errMsg);
+          const normalizedReason = isPerm && !/needs permission/i.test(errMsg) ? `needs permission: ${errMsg}` : errMsg;
+          addDebugLog('Tool:DeviceControl:Error', normalizedReason);
           return {
             ok: false,
             success: false,
+            status: isPerm ? 'needs_permission' : 'error',
             toolName,
-            permissionDenied: Boolean(res.permissionDenied),
-            message: errMsg,
-            reason: errMsg,
-            error: errMsg,
+            permissionDenied: isPerm,
+            message: normalizedReason,
+            reason: normalizedReason,
+            error: normalizedReason,
           };
         }
         const okMsg = `Created reminder "${args.title}" for ${resolvedRemindAtIso} as a Calendar event with a reminder notification in your phone's Calendar app (since Android has no universal reminders app).`;
@@ -1973,6 +2121,52 @@ export async function executeDeviceControlToolCall(
           toolName,
           message: okMsg,
           data: { ...res, storedInCalendar: true },
+        };
+      }
+
+      case 'list_reminders': {
+        if (!plugin.listReminders) throw new Error('Native listReminders not available');
+        const clampedMax = clampReadMaxResults(args.maxResults, 10, 50);
+        const res = await plugin.listReminders({
+          query: args.query ? String(args.query) : undefined,
+          includePast: Boolean(args.includePast),
+          maxResults: clampedMax,
+        });
+        if (!res.success) {
+          const isPerm = Boolean(res.permissionDenied) || /permission/i.test(res.reason || res.error || '');
+          const errMsg =
+            res.reason ||
+            res.error ||
+            (isPerm ? 'needs permission: READ_CALENDAR' : 'Failed to list reminders.');
+          const normalizedReason = isPerm && !/needs permission/i.test(errMsg) ? `needs permission: ${errMsg}` : errMsg;
+          addDebugLog('Tool:DeviceControl:Error', normalizedReason);
+          addDebugLog(`DeviceTool:${toolName}:Result`, `ok=false reason="${normalizedReason}"`);
+          return {
+            ok: false,
+            success: false,
+            status: isPerm ? 'needs_permission' : 'error',
+            toolName,
+            permissionDenied: isPerm,
+            message: normalizedReason,
+            reason: normalizedReason,
+            error: normalizedReason,
+          };
+        }
+        const reminders = res.reminders || [];
+        const okMsg =
+          reminders.length > 0
+            ? `Found ${reminders.length} reminder(s): ${reminders
+                .map((r) => `"${r.title}" at ${r.remindAtIso}`)
+                .join('; ')}.`
+            : 'No upcoming reminders found in your Calendar.';
+        addDebugLog('Tool:DeviceControl:Result', okMsg);
+        addDebugLog(`DeviceTool:${toolName}:Result`, okMsg);
+        return {
+          ok: true,
+          success: true,
+          toolName,
+          message: okMsg,
+          data: { reminders, count: reminders.length },
         };
       }
     }

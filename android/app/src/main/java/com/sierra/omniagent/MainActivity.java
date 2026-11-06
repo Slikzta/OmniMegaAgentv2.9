@@ -12,6 +12,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ScreenCapturePlugin.class);
         registerPlugin(SierraBackgroundVoicePlugin.class);
         registerPlugin(DeviceControlPlugin.class);
+        registerPlugin(EmailPlugin.class);
         super.onCreate(savedInstanceState);
         configureWebViewForBackgroundAudio();
         checkAssistantIntent(getIntent());

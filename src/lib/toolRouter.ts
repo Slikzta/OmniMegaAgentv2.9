@@ -10,12 +10,18 @@ import {
   DeviceToolExecutionResult,
   sanitizeToolArgsForLog,
 } from './deviceControl';
+import {
+  getEmailToolsDeclarations,
+  isEmailToolName,
+  executeEmailToolCall,
+} from './emailTools';
 import { addDebugLog } from './debugLogStore';
 
 export function getAllSierraFunctionDeclarations(): any[] {
   return [
     ...getVoiceToolsDeclarations(),
     ...getDeviceControlToolsDeclarations(),
+    ...getEmailToolsDeclarations(),
   ];
 }
 
@@ -24,11 +30,13 @@ export const getAllSierraDeclarations = getAllSierraFunctionDeclarations;
 export function isSierraToolName(name?: string | null): boolean {
   if (!name) return false;
   if (name === 'change_voice' || name === 'list_voice_options') return true;
+  if (isEmailToolName(name)) return true;
   return isDeviceControlToolName(name);
 }
 
 export interface UnifiedToolExecutionOutcome {
   ok: boolean;
+  status?: string;
   toolName: string;
   success: boolean;
   message: string;
@@ -84,6 +92,39 @@ export async function executeSierraToolCall(
       };
     }
 
+    if (isEmailToolName(toolName)) {
+      const res = await executeEmailToolCall(toolName, args);
+      const ok = Boolean(res.ok);
+      const reason = !ok ? (res.reason || res.error || `Email tool ${toolName} failed.`) : undefined;
+      const msg = ok
+        ? `Executed ${toolName} on ${res.provider || 'email'} (${res.account || 'connected account'}).`
+        : reason || `Email tool ${toolName} failed.`;
+      const payload = {
+        ...res,
+        ok,
+        success: ok,
+        summaryMessage: msg,
+        ...(res.message === undefined ? { message: msg } : {}),
+        ...(reason ? { reason, error: reason } : {}),
+      };
+      addDebugLog(
+        'ToolRouter:Result',
+        `Completed tool="${toolName}" ok=${ok} status="${res.status || ''}" ${reason ? `reason="${reason}"` : ''}`,
+      );
+      return {
+        ok,
+        status: res.status,
+        toolName,
+        success: ok,
+        message: msg,
+        reason,
+        error: reason,
+        data: res,
+        responsePayload: payload,
+        response: payload,
+      };
+    }
+
     if (isDeviceControlToolName(toolName)) {
       const res: DeviceToolExecutionResult = await executeDeviceControlToolCall(toolName, args);
       const ok = Boolean(res.ok ?? res.success);
@@ -92,6 +133,7 @@ export async function executeSierraToolCall(
         ...(res.data || {}),
         ok,
         success: res.success,
+        ...(res.status ? { status: res.status } : {}),
         message: res.message,
         ...(res.requiresConfirmation
           ? { requiresConfirmation: true, confirmationPrompt: res.confirmationPrompt }
@@ -108,6 +150,7 @@ export async function executeSierraToolCall(
       );
       return {
         ok,
+        status: res.status,
         toolName,
         success: res.success,
         message: res.message,

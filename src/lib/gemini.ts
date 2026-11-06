@@ -12,7 +12,14 @@ import {
   DEFAULT_LIVE_MODEL,
   isLiveModelId,
   logQuotaOrRateLimitError,
+  doesModelSupportFunctionCalling,
+  recordModelFunctionCallingSupportFromApi,
+  inspectApiErrorForToolSupport,
 } from '../config/models';
+import {
+  getAllSierraFunctionDeclarations,
+  executeSierraToolCall,
+} from './toolRouter';
 
 export { isGeminiLiveExtendedThinkingModel };
 
@@ -351,6 +358,8 @@ export async function streamGeminiLiveWebSocket(params: {
   try {
     ws = new WebSocketClass(wsUrl);
 
+    const modelSupportsTools = doesModelSupportFunctionCalling(formattedModel);
+
     ws.onopen = () => {
       const generationConfig: Record<string, any> = {
         responseModalities: ["AUDIO"],
@@ -367,6 +376,15 @@ export async function streamGeminiLiveWebSocket(params: {
           model: formattedModel,
           generationConfig,
           outputAudioTranscription: {},
+          ...(modelSupportsTools
+            ? {
+                tools: [
+                  {
+                    functionDeclarations: getAllSierraFunctionDeclarations(),
+                  },
+                ],
+              }
+            : {}),
         },
       };
       if (params.systemInstruction) {
@@ -382,6 +400,25 @@ export async function streamGeminiLiveWebSocket(params: {
           params.callbacks.onError(new Error(`Failed to send setup message: ${sendErr?.message || sendErr}`));
           closeWs();
         }
+      }
+    };
+
+    const handleLiveFunctionCalls = async (functionCalls: any[]) => {
+      if (!Array.isArray(functionCalls) || functionCalls.length === 0) return;
+      const functionResponses: any[] = [];
+      for (const call of functionCalls) {
+        const fnName = call?.name || '';
+        const fnId = call?.id;
+        const fnArgs = (call?.args && typeof call.args === 'object' ? call.args : {}) as Record<string, any>;
+        const outcome = await executeSierraToolCall(fnName, fnArgs);
+        functionResponses.push({
+          ...(fnId ? { id: fnId } : {}),
+          name: fnName,
+          response: outcome.responsePayload,
+        });
+      }
+      if (ws && ws.readyState === (ws.OPEN || 1) && functionResponses.length > 0) {
+        ws.send(JSON.stringify({ toolResponse: { functionResponses } }));
       }
     };
 
@@ -404,6 +441,7 @@ export async function streamGeminiLiveWebSocket(params: {
 
         if (parsed.error) {
           const errMsg = parsed.error.message || JSON.stringify(parsed.error);
+          inspectApiErrorForToolSupport(formattedModel, errMsg);
           if (!isDone) {
             isDone = true;
             params.callbacks.onError(new Error(`Gemini Live WebSocket error: ${errMsg}`));
@@ -414,6 +452,9 @@ export async function streamGeminiLiveWebSocket(params: {
 
         if (parsed.setupComplete !== undefined) {
           setupCompleteReceived = true;
+          if (modelSupportsTools) {
+            recordModelFunctionCallingSupportFromApi(formattedModel, true, 'bidi.setup');
+          }
           const turns = params.messages.map((m) => ({
             role: m.role === 'assistant' || m.role === 'model' ? 'model' : 'user',
             parts: [{ text: m.content || '' }],
@@ -425,6 +466,12 @@ export async function streamGeminiLiveWebSocket(params: {
             },
           };
           ws.send(JSON.stringify(clientContentMessage));
+          return;
+        }
+
+        // Top-level toolCall (regular Live & Extended Thinking)
+        if (parsed.toolCall && Array.isArray(parsed.toolCall.functionCalls)) {
+          await handleLiveFunctionCalls(parsed.toolCall.functionCalls);
           return;
         }
 
@@ -440,7 +487,15 @@ export async function streamGeminiLiveWebSocket(params: {
 
           const parts = parsed.serverContent.modelTurn?.parts;
           if (Array.isArray(parts)) {
+            const inlineFunctionCalls: any[] = [];
             for (const part of parts) {
+              if (part?.functionCall) {
+                inlineFunctionCalls.push(part.functionCall);
+                continue;
+              }
+              if (part?.thought === true) {
+                continue;
+              }
               if (part?.text) {
                 receivedAnyText = true;
                 params.callbacks.onChunk(part.text);
@@ -448,6 +503,10 @@ export async function streamGeminiLiveWebSocket(params: {
               if (part?.inlineData?.data && params.callbacks.onAudio) {
                 params.callbacks.onAudio(part.inlineData.data);
               }
+            }
+            if (inlineFunctionCalls.length > 0) {
+              await handleLiveFunctionCalls(inlineFunctionCalls);
+              return;
             }
           }
 

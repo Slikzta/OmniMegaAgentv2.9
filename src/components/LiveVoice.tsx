@@ -15,8 +15,13 @@ import {
   getStoredLiveModel,
   getStoredLiveCustomModel,
   logQuotaOrRateLimitError,
+  doesModelSupportFunctionCalling,
+  recordModelFunctionCallingSupportFromApi,
+  inspectApiErrorForToolSupport,
+  hydratePersistentStateFromNative,
 } from '../config/models';
 import { executeSierraToolCall } from '../lib/toolRouter';
+import { auditDevicePermissionsOnLaunch } from '../lib/deviceControl';
 import { 
   Mic, MicOff, Loader2, Sparkles, AlertCircle, RefreshCw, Volume2, Headphones, MessageSquare,
   Copy, FileText, Trash2, Check, X, AlertTriangle, ChevronDown,
@@ -1357,6 +1362,12 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     }
   }, [voiceModel]);
 
+  // On launch: hydrate non-secret persistent state from Android SharedPreferences and audit all Android permissions
+  useEffect(() => {
+    void hydratePersistentStateFromNative();
+    void auditDevicePermissionsOnLaunch();
+  }, []);
+
   const persistVoiceMessage = async (sender: 'user' | 'sierra', text: string) => {
     if (!text.trim() || !user || !db) return;
     const effectiveModel = customVoiceModel.trim() || voiceModel || 'gemini-3.8-live';
@@ -2230,6 +2241,9 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
             if (parsed.setupComplete !== undefined) {
               isReconnectingFromGoAwayRef.current = false;
+              if (doesModelSupportFunctionCalling(formattedModel)) {
+                recordModelFunctionCallingSupportFromApi(formattedModel, true, 'bidi.setup');
+              }
               addDebugLog('LiveWS:SetupComplete', `Gemini Live session ready for turns (${formattedModel})`);
               addDebugLog('Diag', `[Diag] setupComplete received for model: ${formattedModel}`);
               console.log("[LiveWS] setupComplete received");
@@ -2248,53 +2262,56 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               return;
             }
 
+            const executeLiveFunctionCalls = async (functionCalls: any[]) => {
+              if (!Array.isArray(functionCalls) || functionCalls.length === 0) return;
+              addDebugLog(
+                'LiveWS:ToolCall',
+                `[LiveWS:ToolCall] Received ${functionCalls.length} tool call(s) on ${formattedModel}: ${functionCalls.map((f: any) => f?.name).join(', ')}`
+              );
+              const functionResponses: any[] = [];
+              let shouldReconnectForVoice = false;
+              for (const fc of functionCalls) {
+                const callName = String(fc?.name || '');
+                const callArgs = fc?.args && typeof fc.args === 'object' ? fc.args : {};
+                const execRes = await executeSierraToolCall(callName, callArgs);
+                if (execRes.requiresLiveReconnect) {
+                  shouldReconnectForVoice = true;
+                }
+                functionResponses.push({
+                  ...(fc?.id ? { id: fc.id } : {}),
+                  name: callName,
+                  response: execRes.response,
+                });
+              }
+              if (ws.readyState === 1) {
+                const toolRespPayload = {
+                  toolResponse: {
+                    functionResponses,
+                  },
+                };
+                ws.send(JSON.stringify(toolRespPayload));
+                addDebugLog(
+                  'LiveWS:ToolResponse',
+                  `[LiveWS:ToolResponse] Sent ${functionResponses.length} tool response(s)`
+                );
+              }
+              if (shouldReconnectForVoice) {
+                addDebugLog(
+                  'LiveWS:VoiceChangeReconnect',
+                  `[LiveWS] Reconnecting Live session cleanly to apply new voice without dropping session or memory summaries.`
+                );
+                setTimeout(() => {
+                  flushAndSaveLiveMemorySummary('voice_change_reconnect');
+                  restartLiveSessionIfActive();
+                }, 350);
+              }
+            };
+
             if (parsed.toolCall) {
               const functionCalls = Array.isArray(parsed.toolCall.functionCalls)
                 ? parsed.toolCall.functionCalls
                 : [];
-              addDebugLog(
-                'LiveWS:ToolCall',
-                `[LiveWS:ToolCall] Received ${functionCalls.length} tool call(s): ${functionCalls.map((f: any) => f?.name).join(', ')}`
-              );
-              if (functionCalls.length > 0) {
-                const functionResponses: any[] = [];
-                let shouldReconnectForVoice = false;
-                for (const fc of functionCalls) {
-                  const callName = String(fc?.name || '');
-                  const callArgs = fc?.args && typeof fc.args === 'object' ? fc.args : {};
-                  const execRes = await executeSierraToolCall(callName, callArgs);
-                  if (execRes.requiresLiveReconnect) {
-                    shouldReconnectForVoice = true;
-                  }
-                  functionResponses.push({
-                    id: fc?.id,
-                    name: callName,
-                    response: execRes.response,
-                  });
-                }
-                if (ws.readyState === 1) {
-                  const toolRespPayload = {
-                    toolResponse: {
-                      functionResponses,
-                    },
-                  };
-                  ws.send(JSON.stringify(toolRespPayload));
-                  addDebugLog(
-                    'LiveWS:ToolResponse',
-                    `[LiveWS:ToolResponse] Sent ${functionResponses.length} tool response(s)`
-                  );
-                }
-                if (shouldReconnectForVoice) {
-                  addDebugLog(
-                    'LiveWS:VoiceChangeReconnect',
-                    `[LiveWS] Reconnecting Live session cleanly to apply new voice without dropping session or memory summaries.`
-                  );
-                  setTimeout(() => {
-                    flushAndSaveLiveMemorySummary('voice_change_reconnect');
-                    restartLiveSessionIfActive();
-                  }, 350);
-                }
-              }
+              await executeLiveFunctionCalls(functionCalls);
               return;
             }
 
@@ -2411,10 +2428,19 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                 liveWsTextAccumulatedRef.current += outText;
               }
 
-              // Model Turn Parts (text and PCM16 24kHz audio)
+              // Model Turn Parts (text, functionCall, thought, and PCM16 24kHz audio)
               const parts = parsed.serverContent.modelTurn?.parts;
               if (Array.isArray(parts)) {
+                const inlineFunctionCalls: any[] = [];
                 for (const part of parts) {
+                  if (part?.functionCall) {
+                    inlineFunctionCalls.push(part.functionCall);
+                    continue;
+                  }
+                  if (part?.thought === true) {
+                    addDebugLog('LiveWS:ThoughtPart', `[ExtendedThinking] Reasoning part (${(part.text || '').length} chars)`);
+                    continue;
+                  }
                   if (part?.text) {
                     addDebugLog('LiveWS:ModelText', `"${part.text}"`);
                     addDebugLog('Diag', `[Diag] Model text chunk: "${part.text}"`);
@@ -2447,6 +2473,9 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                     // Play gaplessly via Web Audio AudioContext + AudioBufferSource scheduling
                     playAudio(part.inlineData.data);
                   }
+                }
+                if (inlineFunctionCalls.length > 0) {
+                  await executeLiveFunctionCalls(inlineFunctionCalls);
                 }
               }
 
@@ -2538,6 +2567,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
             if (parsed.error) {
               const errMsg = parsed.error.message || JSON.stringify(parsed.error);
+              inspectApiErrorForToolSupport(formattedModel, errMsg);
               logQuotaOrRateLimitError('LiveWS', formattedModel, errMsg);
               addDebugLog('LiveWS:APIError', `Server API error (${formattedModel}): ${errMsg}`);
               addDebugLog('Diag', `[Diag] LiveWS:APIError (${formattedModel}): ${errMsg}`);
@@ -4654,13 +4684,21 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                       <SelectValue placeholder="Model" />
                     </SelectTrigger>
                     <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-200 text-xs">
-                      {LIVE_VOICE_MODELS.map((m) => (
-                        <SelectItem key={m.id} value={m.id} className="text-xs">
-                          {m.name}
-                        </SelectItem>
-                      ))}
+                      {LIVE_VOICE_MODELS.map((m) => {
+                        const supportsTools = doesModelSupportFunctionCalling(m.id);
+                        return (
+                          <SelectItem key={m.id} value={m.id} className="text-xs">
+                            {m.name}{!supportsTools ? ' — no tool support' : ''}
+                          </SelectItem>
+                        );
+                      })}
                     </SelectContent>
                   </Select>
+                  {!doesModelSupportFunctionCalling(customVoiceModel.trim() || voiceModel) && (
+                    <span className="mt-1 inline-block text-[9.5px] font-semibold text-amber-400">
+                      no tool support
+                    </span>
+                  )}
                 </div>
                 <div>
                   <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">

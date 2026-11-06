@@ -121,6 +121,7 @@ import {
   setStoredLiveCustomModel,
   getStoredTextCustomModel,
   setStoredTextCustomModel,
+  doesModelSupportFunctionCalling,
 } from '../config/models';
 import {
   DEVICE_CAPABILITIES,
@@ -133,6 +134,19 @@ import {
   type DevicePermissionsState,
   type DeviceCapabilityId,
 } from '../lib/deviceControl';
+import {
+  EMAIL_TOOL_NAMES,
+  EMAIL_PROVIDER_SETUP_GUIDES,
+  getConnectedEmailAccounts,
+  connectEmailAccountWithKeystore,
+  disconnectEmailAccount,
+  getEmailToolsEnabledConfig,
+  setEmailToolEnabled,
+  buildOAuthAuthorizeUrl,
+  getSierraEmailPlugin,
+  type EmailProviderType,
+  type EmailActionName,
+} from '../lib/emailTools';
 
 interface SettingsProps {
   onNavigateToChat?: () => void;
@@ -240,6 +254,20 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
     callScreeningRole: false,
     alarm: 'granted',
   });
+
+  // Email Accounts (Gmail, Outlook, Yahoo) & Email Tools state (non-secret metadata only)
+  const [emailAccounts, setEmailAccounts] = useState(() => getConnectedEmailAccounts());
+  const [emailToolsEnabled, setEmailToolsEnabledState] = useState(() => getEmailToolsEnabledConfig());
+  const [emailFormProvider, setEmailFormProvider] = useState<EmailProviderType>('gmail');
+  const [emailFormAddress, setEmailFormAddress] = useState('');
+  const [emailFormDisplayName, setEmailFormDisplayName] = useState('');
+  const [emailFormClientId, setEmailFormClientId] = useState('');
+  const [emailFormRedirectUri, setEmailFormRedirectUri] = useState('com.sierra.omniagent:/oauth2redirect');
+  const [emailFormAuthCode, setEmailFormAuthCode] = useState('');
+  const [emailFormAccessToken, setEmailFormAccessToken] = useState('');
+  const [emailFormRefreshToken, setEmailFormRefreshToken] = useState('');
+  const [emailFormYahooAppPassword, setEmailFormYahooAppPassword] = useState('');
+  const [showEmailSetupGuides, setShowEmailSetupGuides] = useState(false);
 
   // OpenRouter TTS Voice API Key (masked, stored locally on the device)
   const [openRouterKey, setOpenRouterKey] = useState<string>(() => getOpenRouterApiKey());
@@ -822,13 +850,23 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                             <SelectValue placeholder="Select model" />
                           </SelectTrigger>
                           <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
-                            {metadata?.models.map((m) => (
-                              <SelectItem key={m.id} value={m.id}>
-                                {m.name}
-                              </SelectItem>
-                            ))}
+                            {metadata?.models.map((m) => {
+                              const supportsTools =
+                                selectedProviderId !== 'gemini' || doesModelSupportFunctionCalling(m.id, 'gemini');
+                              return (
+                                <SelectItem key={m.id} value={m.id}>
+                                  {m.name}{!supportsTools ? ' — no tool support' : ''}
+                                </SelectItem>
+                              );
+                            })}
                           </SelectContent>
                         </Select>
+                        {selectedProviderId === 'gemini' &&
+                          !doesModelSupportFunctionCalling(customModelInput.trim() || formModel, 'gemini') && (
+                            <p className="text-[10px] font-semibold text-amber-400 mt-1">
+                              no tool support
+                            </p>
+                          )}
                         <p className="text-[10px] text-zinc-500 mt-1">
                           Preset catalog models including Gemini 3.8 Live variants.
                         </p>
@@ -1424,13 +1462,21 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                         <SelectValue placeholder="Select Live model" />
                       </SelectTrigger>
                       <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
-                        {LIVE_MODELS.map((m) => (
-                          <SelectItem key={m.id} value={m.id} className="text-xs">
-                            {m.label}
-                          </SelectItem>
-                        ))}
+                        {LIVE_MODELS.map((m) => {
+                          const supportsTools = doesModelSupportFunctionCalling(m.id);
+                          return (
+                            <SelectItem key={m.id} value={m.id} className="text-xs">
+                              {m.label}{!supportsTools ? ' — no tool support' : ''}
+                            </SelectItem>
+                          );
+                        })}
                       </SelectContent>
                     </Select>
+                    {!doesModelSupportFunctionCalling(liveVoiceCustomModel.trim() || liveVoiceModel) && (
+                      <p className="text-[10px] font-semibold text-amber-400 mt-1">
+                        no tool support
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
@@ -2450,6 +2496,345 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                     </div>
                   );
                 })}
+              </div>
+            </Card>
+
+            {/* 6b. Unified Email Layer (Gmail, Outlook, Yahoo — Android Keystore Encrypted) */}
+            <Card
+              data-testid="email-accounts-settings-card"
+              className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
+                    <Lock className="w-5 h-5 text-emerald-400" />
+                    Unified Email Layer (Gmail, Outlook, Yahoo)
+                  </CardTitle>
+                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                    100% on-device email access across Gmail (REST OAuth), Outlook (Microsoft Graph OAuth), and Yahoo (SSL IMAP/SMTP App Password). OAuth tokens and Yahoo app passwords are stored strictly in Android Keystore encrypted storage—never in localStorage and never logged.
+                  </CardDescription>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setShowEmailSetupGuides(!showEmailSetupGuides)}
+                  className="border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-200 h-8 rounded-xl"
+                >
+                  {showEmailSetupGuides ? 'Hide OAuth & Yahoo Setup Steps' : 'Show OAuth & Yahoo Setup Steps'}
+                </Button>
+              </div>
+
+              {showEmailSetupGuides && (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 rounded-xl bg-zinc-950/90 border border-zinc-800 text-xs">
+                  {(['gmail', 'outlook', 'yahoo'] as const).map((prov) => {
+                    const guide = EMAIL_PROVIDER_SETUP_GUIDES[prov];
+                    return (
+                      <div key={prov} className="space-y-2 p-3 rounded-lg bg-zinc-900/70 border border-zinc-800">
+                        <div className="font-bold text-zinc-100">{guide.title}</div>
+                        <ul className="space-y-1 text-[11px] text-zinc-400 leading-relaxed">
+                          {guide.steps.map((step, idx) => (
+                            <li key={idx}>{step}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Connected Email Accounts List */}
+              <div className="space-y-2">
+                <div className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                  Connected Accounts ({emailAccounts.length})
+                </div>
+                {emailAccounts.length === 0 ? (
+                  <p className="text-xs text-zinc-500 bg-zinc-950/60 border border-zinc-800 rounded-xl p-3">
+                    No email accounts connected yet. Connect Gmail, Outlook, or Yahoo below.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {emailAccounts.map((acc) => (
+                      <div
+                        key={acc.id}
+                        className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-zinc-950/70 border border-zinc-800"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                            {acc.provider}
+                          </span>
+                          <span className="text-xs font-semibold text-white">{acc.displayName}</span>
+                          <span className="text-xs font-mono text-zinc-400">&lt;{acc.email}&gt;</span>
+                          <span className="text-[10px] text-emerald-400 font-mono">Keystore-Vaulted</span>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={async () => {
+                            await disconnectEmailAccount(acc.id);
+                            setEmailAccounts(getConnectedEmailAccounts());
+                            toast.info(`Disconnected ${acc.email} and wiped Keystore credentials.`);
+                          }}
+                          className="border-red-800/60 text-red-300 hover:bg-red-950/50 text-[11px] h-7 px-2.5 rounded-lg"
+                        >
+                          Disconnect
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Connect Account Form */}
+              <div className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 space-y-3">
+                <div className="text-xs font-bold text-zinc-200 uppercase tracking-wider">
+                  Connect Email Account (Stored in Android Keystore)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">Provider</label>
+                    <select
+                      value={emailFormProvider}
+                      onChange={(e) => {
+                        const next = e.target.value as EmailProviderType;
+                        setEmailFormProvider(next);
+                        setEmailFormRedirectUri(
+                          next === 'outlook'
+                            ? EMAIL_PROVIDER_SETUP_GUIDES.outlook.redirectUri
+                            : EMAIL_PROVIDER_SETUP_GUIDES.gmail.redirectUri
+                        );
+                      }}
+                      className="w-full bg-zinc-900 border border-zinc-800 text-white rounded-lg h-9 px-2.5 text-xs"
+                    >
+                      <option value="gmail">Gmail (Google OAuth)</option>
+                      <option value="outlook">Outlook (Microsoft Graph OAuth)</option>
+                      <option value="yahoo">Yahoo Mail (IMAP/SMTP App Password)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">Email Address</label>
+                    <Input
+                      placeholder="you@example.com"
+                      value={emailFormAddress}
+                      onChange={(e) => setEmailFormAddress(e.target.value)}
+                      className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">Display Label</label>
+                    <Input
+                      placeholder="Personal Gmail"
+                      value={emailFormDisplayName}
+                      onChange={(e) => setEmailFormDisplayName(e.target.value)}
+                      className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs"
+                    />
+                  </div>
+                </div>
+
+                {emailFormProvider === 'yahoo' ? (
+                  <div>
+                    <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
+                      Yahoo 16-Character App Password (Saved Only to Android Keystore)
+                    </label>
+                    <Input
+                      type="password"
+                      placeholder="xxxx xxxx xxxx xxxx"
+                      value={emailFormYahooAppPassword}
+                      onChange={(e) => setEmailFormYahooAppPassword(e.target.value)}
+                      className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
+                    />
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
+                          OAuth Client ID
+                        </label>
+                        <Input
+                          placeholder={emailFormProvider === 'gmail' ? 'xxxx.apps.googleusercontent.com' : 'Microsoft Application (client) ID'}
+                          value={emailFormClientId}
+                          onChange={(e) => setEmailFormClientId(e.target.value)}
+                          className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
+                          Redirect URI
+                        </label>
+                        <Input
+                          value={emailFormRedirectUri}
+                          onChange={(e) => setEmailFormRedirectUri(e.target.value)}
+                          className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
+                          OAuth Auth Code (Optional if pasting token)
+                        </label>
+                        <Input
+                          type="password"
+                          placeholder="Authorization code"
+                          value={emailFormAuthCode}
+                          onChange={(e) => setEmailFormAuthCode(e.target.value)}
+                          className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
+                          Access Token (Keystore Only)
+                        </label>
+                        <Input
+                          type="password"
+                          placeholder="ya29... / eyJ..."
+                          value={emailFormAccessToken}
+                          onChange={(e) => setEmailFormAccessToken(e.target.value)}
+                          className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
+                          Refresh Token (Keystore Only)
+                        </label>
+                        <Input
+                          type="password"
+                          placeholder="1//... / M.C..."
+                          value={emailFormRefreshToken}
+                          onChange={(e) => setEmailFormRefreshToken(e.target.value)}
+                          className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {emailFormProvider !== 'yahoo' && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        if (!emailFormClientId.trim()) {
+                          toast.error('Enter your OAuth Client ID first.');
+                          return;
+                        }
+                        const url = buildOAuthAuthorizeUrl({
+                          provider: emailFormProvider,
+                          clientId: emailFormClientId,
+                          redirectUri: emailFormRedirectUri,
+                          loginHint: emailFormAddress,
+                        });
+                        window.open(url, '_blank', 'noopener,noreferrer');
+                      }}
+                      className="border-purple-500/40 text-purple-200 hover:bg-purple-950/40 text-xs h-8 rounded-lg"
+                    >
+                      Open {emailFormProvider === 'gmail' ? 'Google' : 'Microsoft'} OAuth Sign-In
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    onClick={async () => {
+                      const cleanEmail = emailFormAddress.trim();
+                      if (!cleanEmail) {
+                        toast.error('Please enter your email address.');
+                        return;
+                      }
+                      const accountId = `${emailFormProvider}-${cleanEmail.toLowerCase()}`;
+                      if (emailFormProvider !== 'yahoo' && emailFormAuthCode.trim() && !emailFormAccessToken.trim()) {
+                        try {
+                          const ex = await getSierraEmailPlugin().exchangeOAuthCode({
+                            accountId,
+                            provider: emailFormProvider,
+                            email: cleanEmail,
+                            code: emailFormAuthCode.trim(),
+                            clientId: emailFormClientId.trim(),
+                            redirectUri: emailFormRedirectUri.trim(),
+                          });
+                          if (!ex.ok) {
+                            toast.error(ex.reason || 'OAuth code exchange failed.');
+                            return;
+                          }
+                        } catch (err: any) {
+                          toast.error(err?.message || 'OAuth code exchange failed.');
+                          return;
+                        }
+                      }
+
+                      const res = await connectEmailAccountWithKeystore(
+                        {
+                          id: accountId,
+                          provider: emailFormProvider,
+                          email: cleanEmail,
+                          displayName: emailFormDisplayName.trim() || cleanEmail,
+                          oauthClientId: emailFormClientId.trim() || undefined,
+                          redirectUri: emailFormRedirectUri.trim() || undefined,
+                          enabled: true,
+                        },
+                        {
+                          accessToken: emailFormAccessToken.trim() || undefined,
+                          refreshToken: emailFormRefreshToken.trim() || undefined,
+                          appPassword: emailFormYahooAppPassword.trim() || undefined,
+                          clientId: emailFormClientId.trim() || undefined,
+                        },
+                      );
+                      if (!res.ok) {
+                        toast.error(res.reason || 'Failed to save credentials to Android Keystore.');
+                        return;
+                      }
+                      setEmailAccounts(getConnectedEmailAccounts());
+                      setEmailFormAuthCode('');
+                      setEmailFormAccessToken('');
+                      setEmailFormRefreshToken('');
+                      setEmailFormYahooAppPassword('');
+                      toast.success(`Connected ${cleanEmail} (${emailFormProvider}) in Android Keystore!`);
+                    }}
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold h-8 px-3.5 rounded-lg"
+                  >
+                    Save Account to Keystore
+                  </Button>
+                </div>
+              </div>
+
+              {/* Email Actions Enable/Disable Toggles */}
+              <div className="space-y-2">
+                <div className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                  Unified Email Actions (All Live &amp; Text Models)
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {EMAIL_TOOL_NAMES.map((toolName: EmailActionName) => {
+                    const enabled = emailToolsEnabled[toolName] !== false;
+                    const needsConfirm = toolName === 'email_send' || toolName === 'email_delete';
+                    return (
+                      <div
+                        key={toolName}
+                        className="p-2.5 rounded-xl bg-zinc-950/60 border border-zinc-800 flex items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div className="text-xs font-mono font-semibold text-white">{toolName}</div>
+                          <div className="text-[10px] text-zinc-400">
+                            {needsConfirm ? 'App Confirm Dialog' : 'No Confirm Needed'}
+                          </div>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant={enabled ? 'default' : 'outline'}
+                          onClick={() => {
+                            const next = !enabled;
+                            setEmailToolEnabled(toolName, next);
+                            setEmailToolsEnabledState(getEmailToolsEnabledConfig());
+                          }}
+                          className={cn(
+                            'text-[10px] h-7 px-2.5 rounded-lg',
+                            enabled ? 'bg-emerald-600 text-white' : 'border-zinc-700 text-zinc-400'
+                          )}
+                        >
+                          {enabled ? 'ON' : 'OFF'}
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </Card>
 

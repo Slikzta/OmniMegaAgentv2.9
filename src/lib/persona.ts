@@ -13,6 +13,9 @@ import {
   buildDeviceControlSystemPromptSection,
   getDeviceControlToolsDeclarations,
 } from './deviceControl';
+import { buildEmailToolsSystemPromptSection } from './emailTools';
+import { getAllSierraFunctionDeclarations } from './toolRouter';
+import { doesModelSupportFunctionCalling } from '../config/models';
 
 export type ContentMode = 'sfw' | 'mature';
 
@@ -1359,6 +1362,15 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
   const trimmedHandle = options?.sessionResumptionHandle?.trim();
   const sessionResumption: { handle?: string } = trimmedHandle ? { handle: trimmedHandle } : {};
 
+  const modelSupportsTools = doesModelSupportFunctionCalling(formattedModel);
+  const resolvedTools = modelSupportsTools
+    ? options?.tools || [
+        {
+          functionDeclarations: getAllSierraFunctionDeclarations(),
+        },
+      ]
+    : undefined;
+
   // Note: Gemini Live BidiGenerateContent AudioTranscriptionConfig (inputAudioTranscription) does not
   // accept a languageCode field in the wire protocol. We therefore keep inputAudioTranscription: {}
   // and hint the input transcription language via speechConfig.languageCode + explicit systemInstruction.
@@ -1379,15 +1391,7 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
         },
         activityHandling: audioOutputMode === 'speaker' ? "NO_INTERRUPTION" : "START_OF_ACTIVITY_INTERRUPTS",
       },
-      tools:
-        options?.tools || [
-          {
-            functionDeclarations: [
-              ...getVoiceToolsDeclarations(),
-              ...getDeviceControlToolsDeclarations(),
-            ],
-          },
-        ],
+      ...(resolvedTools ? { tools: resolvedTools } : {}),
       systemInstruction: {
         parts: [
           {
@@ -2098,6 +2102,7 @@ export function buildSierraSystemInstruction(
   const honestyDirective = buildCapabilityHonestyDirective(capabilitiesOverride);
   const voiceToolsPrompt = buildVoiceToolsSystemPromptSection();
   const deviceToolsPrompt = buildDeviceControlSystemPromptSection();
+  const emailToolsPrompt = buildEmailToolsSystemPromptSection();
 
   const sections: string[] = [
     instructionWithVoiceStyle,
@@ -2105,6 +2110,7 @@ export function buildSierraSystemInstruction(
     `\n---\n${honestyDirective}`,
     `\n---\n${voiceToolsPrompt}`,
     `\n---\n${deviceToolsPrompt}`,
+    `\n---\n${emailToolsPrompt}`,
   ];
 
   // Re-read summaries fresh from localStorage at each session start (already filtered of non-Latin script)

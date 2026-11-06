@@ -342,9 +342,12 @@ public class DeviceControlPlugin extends Plugin {
     private void onFindContactPermissionResult(PluginCall call) {
         if (getPermissionState("contacts") != PermissionState.GRANTED) {
             JSObject res = new JSObject();
+            res.put("ok", false);
             res.put("success", false);
+            res.put("status", "needs_permission");
             res.put("permissionDenied", true);
-            res.put("error", "READ_CONTACTS permission was denied.");
+            res.put("reason", "needs permission: READ_CONTACTS");
+            res.put("error", "needs permission: READ_CONTACTS");
             call.resolve(res);
             return;
         }
@@ -514,9 +517,12 @@ public class DeviceControlPlugin extends Plugin {
             executeDirectSms(call, phoneNumber, message);
         } else {
             JSObject res = new JSObject();
+            res.put("ok", false);
             res.put("success", false);
+            res.put("status", "needs_permission");
             res.put("permissionDenied", true);
-            res.put("error", "SEND_SMS permission was denied for direct SMS sending.");
+            res.put("reason", "needs permission: SEND_SMS");
+            res.put("error", "needs permission: SEND_SMS");
             call.resolve(res);
         }
     }
@@ -747,9 +753,12 @@ public class DeviceControlPlugin extends Plugin {
     private void onAddCalendarEventPermissionResult(PluginCall call) {
         if (getPermissionState("calendar") != PermissionState.GRANTED) {
             JSObject res = new JSObject();
+            res.put("ok", false);
             res.put("success", false);
+            res.put("status", "needs_permission");
             res.put("permissionDenied", true);
-            res.put("error", "READ_CALENDAR / WRITE_CALENDAR permission was denied.");
+            res.put("reason", "needs permission: READ_CALENDAR / WRITE_CALENDAR");
+            res.put("error", "needs permission: READ_CALENDAR / WRITE_CALENDAR");
             call.resolve(res);
             return;
         }
@@ -829,9 +838,12 @@ public class DeviceControlPlugin extends Plugin {
     private void onFindCalendarEventsPermissionResult(PluginCall call) {
         if (getPermissionState("calendar") != PermissionState.GRANTED) {
             JSObject res = new JSObject();
+            res.put("ok", false);
             res.put("success", false);
+            res.put("status", "needs_permission");
             res.put("permissionDenied", true);
-            res.put("error", "READ_CALENDAR permission was denied.");
+            res.put("reason", "needs permission: READ_CALENDAR");
+            res.put("error", "needs permission: READ_CALENDAR");
             call.resolve(res);
             return;
         }
@@ -1000,9 +1012,12 @@ public class DeviceControlPlugin extends Plugin {
     private void onCreateReminderPermissionResult(PluginCall call) {
         if (getPermissionState("calendar") != PermissionState.GRANTED) {
             JSObject res = new JSObject();
+            res.put("ok", false);
             res.put("success", false);
+            res.put("status", "needs_permission");
             res.put("permissionDenied", true);
-            res.put("error", "READ_CALENDAR / WRITE_CALENDAR permission was denied.");
+            res.put("reason", "needs permission: READ_CALENDAR / WRITE_CALENDAR");
+            res.put("error", "needs permission: READ_CALENDAR / WRITE_CALENDAR");
             call.resolve(res);
             return;
         }
@@ -1053,12 +1068,14 @@ public class DeviceControlPlugin extends Plugin {
             }
 
             JSObject res = new JSObject();
+            res.put("ok", eventId > 0);
             res.put("success", eventId > 0);
             res.put("eventId", eventId);
             res.put("title", title);
             res.put("remindAtIso", formatMillisToIso(startMillis));
             res.put("storedInCalendar", true);
             if (eventId <= 0) {
+                res.put("reason", "Failed to insert reminder event into Calendar provider.");
                 res.put("error", "Failed to insert reminder event into Calendar provider.");
             }
             call.resolve(res);
@@ -1069,6 +1086,113 @@ public class DeviceControlPlugin extends Plugin {
             res.put("success", false);
             res.put("reason", "Failed to create calendar reminder: " + e.getMessage());
             res.put("error", "Failed to create calendar reminder: " + e.getMessage());
+            call.resolve(res);
+        }
+    }
+
+    /**
+     * list_reminders — List reminders stored in Android CalendarContract (events with HAS_ALARM=1 or [Reminder] prefix).
+     * Requests READ_CALENDAR at runtime if missing.
+     */
+    @PluginMethod
+    public void listReminders(PluginCall call) {
+        if (getPermissionState("calendar") != PermissionState.GRANTED) {
+            requestPermissionForAlias("calendar", call, "onListRemindersPermissionResult");
+            return;
+        }
+        executeListReminders(call);
+    }
+
+    @PermissionCallback
+    private void onListRemindersPermissionResult(PluginCall call) {
+        if (getPermissionState("calendar") != PermissionState.GRANTED) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("status", "needs_permission");
+            res.put("permissionDenied", true);
+            res.put("reason", "needs permission: READ_CALENDAR");
+            res.put("error", "needs permission: READ_CALENDAR");
+            call.resolve(res);
+            return;
+        }
+        executeListReminders(call);
+    }
+
+    private void executeListReminders(PluginCall call) {
+        String query = call.getString("query", "").trim().toLowerCase(Locale.ROOT);
+        boolean includePast = Boolean.TRUE.equals(call.getBoolean("includePast", false));
+        Integer maxObj = call.getInt("maxResults", 10);
+        int maxResults = maxObj != null ? Math.max(1, Math.min(50, maxObj)) : 10;
+
+        long now = System.currentTimeMillis();
+        long minStart = includePast ? (now - 30L * 24L * 3600_000L) : (now - 3600_000L);
+
+        ContentResolver resolver = getContext().getContentResolver();
+        JSArray remindersArr = new JSArray();
+
+        String[] projection = new String[] {
+            CalendarContract.Events._ID,
+            CalendarContract.Events.TITLE,
+            CalendarContract.Events.DTSTART,
+            CalendarContract.Events.DESCRIPTION,
+            CalendarContract.Events.HAS_ALARM
+        };
+
+        String selection = CalendarContract.Events.DTSTART + " >= ? AND "
+                + CalendarContract.Events.DELETED + " != 1 AND ("
+                + CalendarContract.Events.HAS_ALARM + " = 1 OR "
+                + CalendarContract.Events.TITLE + " LIKE ?)";
+        String[] selectionArgs = new String[] {
+            String.valueOf(minStart),
+            "%[Reminder]%"
+        };
+
+        try (Cursor cursor = resolver.query(
+                CalendarContract.Events.CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                CalendarContract.Events.DTSTART + " ASC"
+        )) {
+            if (cursor != null) {
+                while (cursor.moveToNext() && remindersArr.length() < maxResults) {
+                    long eventId = cursor.getLong(0);
+                    String rawTitle = cursor.getString(1) != null ? cursor.getString(1) : "(Untitled Reminder)";
+                    long dtStart = cursor.getLong(2);
+                    String notes = cursor.getString(3) != null ? cursor.getString(3) : "";
+
+                    String cleanTitle = rawTitle.startsWith("[Reminder] ")
+                            ? rawTitle.substring("[Reminder] ".length()).trim()
+                            : rawTitle;
+
+                    if (!query.isEmpty()) {
+                        String combined = (cleanTitle + " " + notes).toLowerCase(Locale.ROOT);
+                        if (!combined.contains(query)) continue;
+                    }
+
+                    JSObject rem = new JSObject();
+                    rem.put("id", String.valueOf(eventId));
+                    rem.put("title", cleanTitle);
+                    rem.put("remindAtIso", formatMillisToIso(dtStart));
+                    rem.put("notes", notes);
+                    remindersArr.put(rem);
+                }
+            }
+
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("success", true);
+            res.put("count", remindersArr.length());
+            res.put("reminders", remindersArr);
+            call.resolve(res);
+        } catch (Exception e) {
+            Log.e(TAG, "listReminders failed", e);
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("success", false);
+            res.put("reason", "Failed to list reminders: " + e.getMessage());
+            res.put("error", "Failed to list reminders: " + e.getMessage());
             call.resolve(res);
         }
     }
@@ -1216,9 +1340,10 @@ public class DeviceControlPlugin extends Plugin {
             JSObject res = new JSObject();
             res.put("ok", false);
             res.put("success", false);
+            res.put("status", "needs_permission");
             res.put("permissionDenied", true);
-            res.put("reason", "READ_SMS permission not granted");
-            res.put("error", "READ_SMS permission not granted");
+            res.put("reason", "needs permission: READ_SMS");
+            res.put("error", "needs permission: READ_SMS");
             call.resolve(res);
             return;
         }
@@ -1324,9 +1449,10 @@ public class DeviceControlPlugin extends Plugin {
             JSObject res = new JSObject();
             res.put("ok", false);
             res.put("success", false);
+            res.put("status", "needs_permission");
             res.put("permissionDenied", true);
-            res.put("reason", "READ_CALL_LOG permission not granted");
-            res.put("error", "READ_CALL_LOG permission not granted");
+            res.put("reason", "needs permission: READ_CALL_LOG");
+            res.put("error", "needs permission: READ_CALL_LOG");
             call.resolve(res);
             return;
         }

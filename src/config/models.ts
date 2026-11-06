@@ -1,4 +1,11 @@
 import { addDebugLog } from '../lib/debugLogStore';
+import {
+  syncNonSecretStateToNative,
+  loadNonSecretStateFromNative,
+  EMAIL_ACCOUNTS_META_STORAGE_KEY,
+  EMAIL_TOOLS_ENABLED_STORAGE_KEY,
+} from '../lib/emailTools';
+import { STORAGE_KEY_DEVICE_CAPABILITIES } from '../lib/deviceControl';
 
 export interface ModelCapabilityFlags {
   isLive: boolean;
@@ -240,6 +247,224 @@ export function doesModelSupportResponseSpeedConfig(
   return clean.includes('gemini-2.5-flash') || clean.includes('gemini-3-flash');
 }
 
+export const STORAGE_KEY_API_MODEL_CAPABILITIES = 'sierra_api_model_capabilities';
+
+export interface ApiReportedModelCapability {
+  modelId: string;
+  supportsFunctionCalling: boolean;
+  supportedGenerationMethods?: string[];
+  source: 'models.get' | 'models.list' | 'bidi.setup' | 'generateContent';
+  reason?: string;
+  updatedAt: number;
+}
+
+const inMemoryApiCapabilities: Record<string, ApiReportedModelCapability> = {};
+
+function loadApiCapabilitiesMap(): Record<string, ApiReportedModelCapability> {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_API_MODEL_CAPABILITIES);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          return { ...parsed, ...inMemoryApiCapabilities };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { ...inMemoryApiCapabilities };
+}
+
+function saveApiCapabilitiesMap(map: Record<string, ApiReportedModelCapability>): void {
+  Object.assign(inMemoryApiCapabilities, map);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(STORAGE_KEY_API_MODEL_CAPABILITIES, JSON.stringify(map));
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('sierra_model_capabilities_updated', { detail: map }));
+  }
+}
+
+export function clearApiReportedModelCapabilitiesForTests(): void {
+  for (const k of Object.keys(inMemoryApiCapabilities)) {
+    delete inMemoryApiCapabilities[k];
+  }
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem(STORAGE_KEY_API_MODEL_CAPABILITIES);
+  }
+}
+
+/**
+ * Records what the Gemini API reported about a model's function-calling / tool support
+ * (from `models.get`, `models.list`, `BidiGenerateContent` setup/error, or `generateContent`).
+ */
+export function recordModelFunctionCallingSupportFromApi(
+  modelId: string,
+  supportsFunctionCalling: boolean,
+  source: ApiReportedModelCapability['source'] = 'models.get',
+  supportedGenerationMethods?: string[],
+  reason?: string,
+): ApiReportedModelCapability {
+  const clean = stripModelsPrefix(modelId).toLowerCase();
+  const map = loadApiCapabilitiesMap();
+  const entry: ApiReportedModelCapability = {
+    modelId: clean,
+    supportsFunctionCalling,
+    ...(supportedGenerationMethods ? { supportedGenerationMethods } : {}),
+    source,
+    ...(reason ? { reason } : {}),
+    updatedAt: Date.now(),
+  };
+  map[clean] = entry;
+  saveApiCapabilitiesMap(map);
+  addDebugLog(
+    'Models:ApiCapability',
+    `API reported model="${clean}" supportsFunctionCalling=${supportsFunctionCalling} (source=${source}${reason ? `, reason=${reason}` : ''})`,
+  );
+  return entry;
+}
+
+/**
+ * Evaluates raw model metadata returned by the Gemini API (`models.get` or `models.list`)
+ * and records whether the API reports function-calling support for that model.
+ */
+export function ingestApiModelMetadata(apiModel: {
+  name?: string;
+  id?: string;
+  supportedGenerationMethods?: string[];
+  supportsFunctionCalling?: boolean;
+  capabilities?: { functionCalling?: boolean; tools?: boolean };
+  description?: string;
+}): ApiReportedModelCapability | null {
+  const rawName = apiModel?.name || apiModel?.id || '';
+  const clean = stripModelsPrefix(rawName).toLowerCase();
+  if (!clean) return null;
+
+  let supported = true;
+  let reason = '';
+
+  if (typeof apiModel.supportsFunctionCalling === 'boolean') {
+    supported = apiModel.supportsFunctionCalling;
+    reason = `apiModel.supportsFunctionCalling=${supported}`;
+  } else if (typeof apiModel.capabilities?.functionCalling === 'boolean') {
+    supported = apiModel.capabilities.functionCalling;
+    reason = `apiModel.capabilities.functionCalling=${supported}`;
+  } else if (typeof apiModel.capabilities?.tools === 'boolean') {
+    supported = apiModel.capabilities.tools;
+    reason = `apiModel.capabilities.tools=${supported}`;
+  } else if (Array.isArray(apiModel.supportedGenerationMethods)) {
+    const methods = apiModel.supportedGenerationMethods;
+    const canGenerateOrBidi =
+      methods.includes('generateContent') ||
+      methods.includes('bidiGenerateContent') ||
+      methods.includes('streamGenerateContent');
+    if (!canGenerateOrBidi) {
+      supported = false;
+      reason = `supportedGenerationMethods=[${methods.join(',')}] lacks generateContent/bidiGenerateContent`;
+    } else if (
+      typeof apiModel.description === 'string' &&
+      /does not support (function calling|tools)|no tool support/i.test(apiModel.description)
+    ) {
+      supported = false;
+      reason = 'API description states no function calling support';
+    } else {
+      supported = true;
+      reason = `supportedGenerationMethods=[${methods.join(',')}]`;
+    }
+  }
+
+  return recordModelFunctionCallingSupportFromApi(
+    clean,
+    supported,
+    'models.get',
+    apiModel.supportedGenerationMethods,
+    reason,
+  );
+}
+
+/**
+ * Inspects an API error message (from BidiGenerateContent or generateContent) to detect
+ * if the API rejected the request specifically because the model does not support tools/function calling.
+ */
+export function inspectApiErrorForToolSupport(modelId: string, errorOrMessage: unknown): boolean {
+  const msg =
+    typeof errorOrMessage === 'string'
+      ? errorOrMessage
+      : (errorOrMessage as any)?.message || String(errorOrMessage || '');
+  if (
+    /function calling is not (enabled|supported)|tools are not supported|does not support (tools|function calling)|tool use is not supported/i.test(
+      msg,
+    )
+  ) {
+    recordModelFunctionCallingSupportFromApi(modelId, false, 'bidi.setup', undefined, msg.slice(0, 160));
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Queries the Gemini REST API (`GET /v1beta/models/{model}`) to check what the API reports
+ * for a model's capabilities and updates the API capability store.
+ */
+export async function probeModelFunctionCallingFromApi(
+  apiKey: string,
+  modelId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const clean = stripModelsPrefix(modelId);
+  if (!clean || !apiKey) return doesModelSupportFunctionCalling(clean);
+
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(clean)}?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetchImpl(url);
+    if (res.ok) {
+      const data = await res.json();
+      const recorded = ingestApiModelMetadata({ ...data, name: clean });
+      if (recorded) return recorded.supportsFunctionCalling;
+    }
+  } catch {
+    // Network offline or unreachable; preserve last known API state
+  }
+  return doesModelSupportFunctionCalling(clean);
+}
+
+export function getApiReportedModelCapabilities(): Record<string, ApiReportedModelCapability> {
+  return loadApiCapabilitiesMap();
+}
+
+/**
+ * Returns whether `model` supports Gemini function calling / tool declarations.
+ * Reads from the API-reported capability registry (`sierra_api_model_capabilities`) populated by
+ * `ingestApiModelMetadata`, `probeModelFunctionCallingFromApi`, and `recordModelFunctionCallingSupportFromApi`.
+ */
+export function doesModelSupportFunctionCalling(
+  model?: string | null,
+  provider: string = 'gemini',
+): boolean {
+  if (provider !== 'gemini') return false;
+  const clean = stripModelsPrefix(model).toLowerCase();
+  if (!clean) return false;
+
+  const apiMap = loadApiCapabilitiesMap();
+  if (clean in apiMap) {
+    return apiMap[clean].supportsFunctionCalling;
+  }
+
+  const def = getModelDefinition(clean);
+  if (def) return def.supportsFunctionCalling;
+  return clean.startsWith('gemini-');
+}
+
+export function getModelToolSupportLabel(model?: string | null): string | null {
+  return doesModelSupportFunctionCalling(model) ? null : 'no tool support';
+}
+
 export function resolveFallbackApiModelId(model?: string | null): string | null {
   const clean = stripModelsPrefix(model);
   const def = getModelDefinition(clean);
@@ -273,6 +498,7 @@ export function setStoredTextModel(model: string): void {
   try {
     const clean = stripModelsPrefix(model) || DEFAULT_TEXT_MODEL;
     localStorage.setItem(STORAGE_KEY_TEXT_MODEL, clean);
+    void syncNonSecretStateToNative(STORAGE_KEY_TEXT_MODEL, clean);
   } catch {
     // ignore
   }
@@ -296,6 +522,7 @@ export function setStoredTextCustomModel(customModel: string): void {
     } else {
       localStorage.removeItem(STORAGE_KEY_TEXT_CUSTOM_MODEL);
     }
+    void syncNonSecretStateToNative(STORAGE_KEY_TEXT_CUSTOM_MODEL, clean);
   } catch {
     // ignore
   }
@@ -334,6 +561,7 @@ export function setStoredLiveModel(model: string): void {
     const clean = stripModelsPrefix(model);
     const next = clean && isLiveModelId(clean) ? clean : DEFAULT_LIVE_MODEL;
     localStorage.setItem(STORAGE_KEY_LIVE_MODEL, next);
+    void syncNonSecretStateToNative(STORAGE_KEY_LIVE_MODEL, next);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('sierra_live_model_updated', { detail: { model: next } }));
     }
@@ -360,6 +588,7 @@ export function setStoredLiveCustomModel(customModel: string): void {
     } else {
       localStorage.removeItem(STORAGE_KEY_LIVE_CUSTOM_MODEL);
     }
+    void syncNonSecretStateToNative(STORAGE_KEY_LIVE_CUSTOM_MODEL, clean);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent('sierra_live_model_updated', {
@@ -384,6 +613,37 @@ export function getEffectiveLiveModel(selectedDropdownModel?: string | null, cus
     return candidate;
   }
   return DEFAULT_LIVE_MODEL;
+}
+
+/**
+ * Hydrates non-secret persistent state (connected email account metadata, tool enabled states,
+ * and selected text/live models) from Android SharedPreferences on launch so state survives
+ * app close and Android Force Stop.
+ */
+export async function hydratePersistentStateFromNative(): Promise<void> {
+  if (!canUseStorage()) return;
+  const keys = [
+    STORAGE_KEY_TEXT_MODEL,
+    STORAGE_KEY_TEXT_CUSTOM_MODEL,
+    STORAGE_KEY_LIVE_MODEL,
+    STORAGE_KEY_LIVE_CUSTOM_MODEL,
+    STORAGE_KEY_DEVICE_CAPABILITIES,
+    EMAIL_ACCOUNTS_META_STORAGE_KEY,
+    EMAIL_TOOLS_ENABLED_STORAGE_KEY,
+  ];
+  for (const key of keys) {
+    try {
+      const current = localStorage.getItem(key);
+      const nativeVal = await loadNonSecretStateFromNative(key);
+      if (!current && nativeVal) {
+        localStorage.setItem(key, nativeVal);
+      } else if (current && !nativeVal) {
+        await syncNonSecretStateToNative(key, current);
+      }
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function isQuotaOrRateLimitError(errorOrMessage: unknown, statusCode?: number): boolean {

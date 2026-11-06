@@ -3611,22 +3611,25 @@ test("Tasks 3 & 4: Android device control tools wrapper, confirmation gates, per
     assert.strictEqual(contactRes.response.success, true);
     assert.strictEqual(contactRes.response.contacts[0].name, "Alice Smith");
 
-    // 3. Safety confirmation gates: make_call, send_text, block_number, add_calendar_event, set_alarm, create_reminder
-    // MUST refuse to execute when confirmed !== true
+    const { setAppConfirmationDialogHandlerForTests } = await import("../src/lib/actionConfirmationStore.ts");
+
+    // 3. Safety confirmation gates:
+    // make_call and send_text use the app-owned confirmation dialog and ignore any model-supplied confirmed:true
+    setAppConfirmationDialogHandlerForTests(async () => false);
     const unconfirmedCall = await executeSierraToolCall("make_call", {
       number: "+15551234567",
       recipientName: "Alice Smith",
-      confirmed: false,
+      confirmed: true, // Model trying to set confirmed:true itself MUST still be blocked when user declines
     });
     assert.strictEqual(unconfirmedCall.response.success, false);
     assert.strictEqual(unconfirmedCall.response.requiresConfirmation, true);
-    assert.ok(!mockCalls.some((c) => c.method === "makeCall"), "Must not call native makeCall before confirmation");
+    assert.ok(!mockCalls.some((c) => c.method === "makeCall"), "Must not call native makeCall when user declines in app dialog");
 
-    // Confirmed make_call executes native plugin
+    // User approves in app-owned confirm dialog -> make_call executes native plugin
+    setAppConfirmationDialogHandlerForTests(async () => true);
     const confirmedCall = await executeSierraToolCall("make_call", {
       number: "+15551234567",
       recipientName: "Alice Smith",
-      confirmed: true,
     });
     assert.strictEqual(confirmedCall.response.success, true);
     assert.ok(mockCalls.some((c) => c.method === "makeCall"));
@@ -3637,7 +3640,6 @@ test("Tasks 3 & 4: Android device control tools wrapper, confirmation gates, per
       number: "+15551234567",
       recipientName: "Alice Smith",
       message: "On my way!",
-      confirmed: true,
     });
     assert.strictEqual(smsIntentRes.response.success, true);
     assert.strictEqual(smsIntentRes.response.mode, "INTENT_PREFILLED");
@@ -3648,11 +3650,11 @@ test("Tasks 3 & 4: Android device control tools wrapper, confirmation gates, per
       recipientName: "Alice Smith",
       message: "On my way!",
       directSend: true,
-      confirmed: true,
     });
     assert.strictEqual(smsDirectRes.response.success, true);
     assert.strictEqual(smsDirectRes.response.mode, "DIRECT_SMS");
     setDirectSmsEnabled(false);
+    setAppConfirmationDialogHandlerForTests(null);
 
     // 5. block_number stores in local blocked list and guides user if call screening role not held
     const blockRes = await executeSierraToolCall("block_number", {
@@ -3759,12 +3761,25 @@ test("Live Session Fixes & Assistant Tools Suite: Failure Shape, open_url Scheme
     LIVE_VAD_SILENCE_DURATION_MS,
   } = await import("../src/lib/persona.ts");
 
-  // 1. All 16 device control tools + 2 voice tools (18 total declarations) registered
-  assert.strictEqual(DEVICE_CONTROL_TOOL_NAMES.length, 16);
-  assert.strictEqual(DEVICE_CAPABILITY_DEFINITIONS.length, 16);
+  // 1. All 17 device control tools + 2 voice tools + 6 email tools (25 total declarations) registered
+  assert.strictEqual(DEVICE_CONTROL_TOOL_NAMES.length, 17);
+  assert.strictEqual(DEVICE_CAPABILITY_DEFINITIONS.length, 17);
   const allDecls = getAllSierraDeclarations();
-  assert.strictEqual(allDecls.length, 18);
-  for (const toolName of ["open_url", "web_search", "read_messages", "read_call_log", "get_current_time"]) {
+  assert.strictEqual(allDecls.length, 25);
+  for (const toolName of [
+    "open_url",
+    "web_search",
+    "read_messages",
+    "read_call_log",
+    "get_current_time",
+    "list_reminders",
+    "email_list",
+    "email_search",
+    "email_read",
+    "email_draft",
+    "email_send",
+    "email_delete",
+  ]) {
     assert.ok(allDecls.some((d) => d.name === toolName), `Missing declaration for ${toolName}`);
   }
 
@@ -3940,7 +3955,8 @@ test("Live Session Fixes & Assistant Tools Suite: Failure Shape, open_url Scheme
     const deniedSmsRes = await executeSierraToolCall("read_messages", { maxResults: 50, unreadOnly: true });
     assert.strictEqual(deniedSmsRes.response.ok, false);
     assert.strictEqual(deniedSmsRes.response.success, false);
-    assert.strictEqual(deniedSmsRes.response.reason, "READ_SMS permission not granted");
+    assert.strictEqual(deniedSmsRes.response.status, "needs_permission");
+    assert.ok(String(deniedSmsRes.response.reason).includes("needs permission"));
     // Verify maxResults was clamped to 20 before calling native plugin
     assert.strictEqual(capturedReadMessagesArgs.maxResults, 20);
     assert.strictEqual(capturedSmsUnreadFlag(capturedReadMessagesArgs), true);
@@ -4029,6 +4045,601 @@ test("Live Session Fixes & Assistant Tools Suite: Failure Shape, open_url Scheme
     sysText.includes("NEVER say \"system error\" generically"),
     "System instruction must forbid generic 'system error' claims"
   );
+});
+
+test("OMNI MEGA AGENT 2.9: Shared Tools for Regular & Extended Thinking Live Models, API-Driven Tool Support, App-Owned Confirm Dialog, Device Tools + Reminders, and Keystore-Backed Email Layer (Gmail, Outlook, Yahoo)", async () => {
+  const {
+    LIVE_MODELS,
+    doesModelSupportFunctionCalling,
+    getModelToolSupportLabel,
+    ingestApiModelMetadata,
+    inspectApiErrorForToolSupport,
+    probeModelFunctionCallingFromApi,
+    clearApiReportedModelCapabilitiesForTests,
+    setStoredLiveModel,
+    getStoredLiveModel,
+    hydratePersistentStateFromNative,
+  } = await import("../src/config/models.ts");
+  const {
+    resolveAndBuildLiveSetupPayload,
+    setGeminiThinkingLevel,
+  } = await import("../src/lib/persona.ts");
+  const {
+    getAllSierraFunctionDeclarations,
+    executeSierraToolCall,
+  } = await import("../src/lib/toolRouter.ts");
+  const {
+    setAppConfirmationDialogHandlerForTests,
+  } = await import("../src/lib/actionConfirmationStore.ts");
+  const {
+    __setDeviceControlPluginForTests,
+    auditDevicePermissionsOnLaunch,
+    setDeviceCapabilityEnabled,
+    getDeviceCapabilitiesConfig,
+  } = await import("../src/lib/deviceControl.ts");
+  const {
+    __setEmailPluginForTests,
+    connectEmailAccountWithKeystore,
+    getConnectedEmailAccounts,
+    disconnectEmailAccount,
+    EMAIL_ACCOUNTS_META_STORAGE_KEY,
+  } = await import("../src/lib/emailTools.ts");
+  const {
+    getDebugLogs,
+    clearDebugLogs,
+  } = await import("../src/lib/debugLogStore.ts");
+
+  clearApiReportedModelCapabilitiesForTests();
+  clearDebugLogs();
+
+  // ---------------------------------------------------------------------------
+  // 1. SAME TOOLS FOR EVERY MODEL (Regular Live vs. 3.8 Live Extended Thinking)
+  // ---------------------------------------------------------------------------
+  setGeminiThinkingLevel("HIGH");
+  const regularLiveSetup = resolveAndBuildLiveSetupPayload({
+    model: "gemini-3.8-live",
+  });
+  const extendedThinkingSetup = resolveAndBuildLiveSetupPayload({
+    model: "gemini-3.8-live-extended-thinking",
+    thinkingLevel: "HIGH",
+  });
+
+  const regularTools = regularLiveSetup.setupPayload.setup.tools?.[0]?.functionDeclarations || [];
+  const extendedTools = extendedThinkingSetup.setupPayload.setup.tools?.[0]?.functionDeclarations || [];
+  const sharedDecls = getAllSierraFunctionDeclarations();
+
+  assert.strictEqual(regularTools.length, 25, "Regular Live model must receive all 25 shared tools");
+  assert.strictEqual(extendedTools.length, 25, "3.8 Live Extended Thinking must receive the exact same 25 shared tools");
+  assert.deepStrictEqual(
+    regularTools.map((d: any) => d.name),
+    extendedTools.map((d: any) => d.name),
+    "Regular Live and Extended Thinking must receive identical tool declaration lists"
+  );
+  assert.deepStrictEqual(
+    regularTools.map((d: any) => d.name),
+    sharedDecls.map((d: any) => d.name)
+  );
+
+  // Verify every live model in LIVE_MODELS receives the shared tool list when supported
+  for (const m of LIVE_MODELS) {
+    const setup = resolveAndBuildLiveSetupPayload({
+      model: m.id,
+      ...(m.id === "gemini-3.8-live-extended-thinking" ? { thinkingLevel: "MEDIUM" } : {}),
+    });
+    assert.strictEqual(
+      setup.setupPayload.setup.tools?.[0]?.functionDeclarations?.length,
+      25,
+      `Live model ${m.id} must receive all 25 shared tools`
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. ADDITION 4: API-Driven doesModelSupportFunctionCalling (not hardcoded)
+  // ---------------------------------------------------------------------------
+  // 2a. Probe via Gemini REST API (GET /v1beta/models/{model})
+  const fakeFetch = async (url: any) => {
+    const urlStr = String(url);
+    if (urlStr.includes("gemini-audio-only-no-tools")) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            name: "models/gemini-audio-only-no-tools",
+            supportedGenerationMethods: ["bidiGenerateContent"],
+            capabilities: { functionCalling: false },
+          };
+        },
+      } as any;
+    }
+    return {
+      ok: true,
+      async json() {
+        return {
+          name: "models/gemini-3.8-live-extended-thinking",
+          supportedGenerationMethods: ["bidiGenerateContent", "generateContent"],
+          supportsFunctionCalling: true,
+        };
+      },
+    } as any;
+  };
+
+  const extSupports = await probeModelFunctionCallingFromApi("test-key", "gemini-3.8-live-extended-thinking", fakeFetch);
+  assert.strictEqual(extSupports, true);
+  assert.strictEqual(doesModelSupportFunctionCalling("gemini-3.8-live-extended-thinking"), true);
+  assert.strictEqual(getModelToolSupportLabel("gemini-3.8-live-extended-thinking"), null);
+
+  const noToolSupports = await probeModelFunctionCallingFromApi("test-key", "gemini-audio-only-no-tools", fakeFetch);
+  assert.strictEqual(noToolSupports, false);
+  assert.strictEqual(doesModelSupportFunctionCalling("gemini-audio-only-no-tools"), false);
+  assert.strictEqual(getModelToolSupportLabel("gemini-audio-only-no-tools"), "no tool support");
+
+  // When a model is reported by the API as not supporting function calling, resolveAndBuildLiveSetupPayload omits tools
+  const noToolSetup = resolveAndBuildLiveSetupPayload({
+    model: "gemini-audio-only-no-tools",
+  });
+  assert.strictEqual(noToolSetup.setupPayload.setup.tools, undefined, "Models without tool support must omit tools in setup");
+
+  // 2b. API error inspection marks model as "no tool support"
+  inspectApiErrorForToolSupport("gemini-legacy-experimental-live", "Function calling is not supported for this model");
+  assert.strictEqual(doesModelSupportFunctionCalling("gemini-legacy-experimental-live"), false);
+  assert.strictEqual(getModelToolSupportLabel("gemini-legacy-experimental-live"), "no tool support");
+
+  // 2c. ingestApiModelMetadata with embedding-only model
+  ingestApiModelMetadata({
+    name: "models/text-embedding-004",
+    supportedGenerationMethods: ["embedContent"],
+  });
+  assert.strictEqual(doesModelSupportFunctionCalling("text-embedding-004"), false);
+
+  // ---------------------------------------------------------------------------
+  // 3. DEVICE TOOLS END-TO-END (read_messages, send_text, make_call, create_reminder, list_reminders)
+  //    & Permission Revocation Handling
+  // ---------------------------------------------------------------------------
+  let calendarPermRevoked = false;
+  let smsPermRevoked = false;
+  const storedReminders: Array<{ id: string; title: string; remindAtIso: string; notes: string }> = [];
+  const confirmationPromptsSeen: Array<{ toolName: string; title: string; summary: string }> = [];
+
+  __setDeviceControlPluginForTests({
+    async getPermissionsStatus() {
+      return {
+        contacts: "granted",
+        phone: "granted",
+        sms: smsPermRevoked ? "denied" : "granted",
+        readSms: smsPermRevoked ? "denied" : "granted",
+        callLog: "granted",
+        calendar: calendarPermRevoked ? "denied" : "granted",
+        callScreeningRole: false,
+        alarm: "granted",
+      };
+    },
+    async readMessages() {
+      if (smsPermRevoked) {
+        return {
+          ok: false,
+          success: false,
+          status: "needs_permission",
+          permissionDenied: true,
+          reason: "needs permission: READ_SMS",
+        };
+      }
+      return {
+        ok: true,
+        success: true,
+        count: 1,
+        messages: [
+          {
+            sender: "Mom",
+            number: "+61400555111",
+            timestamp: Date.now(),
+            body: "Call me when you get home",
+          },
+        ],
+      };
+    },
+    async sendText(args: any) {
+      return {
+        ok: true,
+        success: true,
+        method: args.directSend ? "DIRECT_SMS" : "ACTION_SENDTO",
+        phoneNumber: args.phoneNumber,
+      };
+    },
+    async makeCall(args: any) {
+      return {
+        ok: true,
+        success: true,
+        actionUsed: "ACTION_CALL",
+        phoneNumber: args.phoneNumber,
+      };
+    },
+    async createReminder(args: any) {
+      if (calendarPermRevoked) {
+        return {
+          ok: false,
+          success: false,
+          status: "needs_permission",
+          permissionDenied: true,
+          reason: "needs permission: READ_CALENDAR / WRITE_CALENDAR",
+        };
+      }
+      const newRem = {
+        id: String(storedReminders.length + 1),
+        title: args.title,
+        remindAtIso: args.remindAtIso,
+        notes: args.notes || "",
+      };
+      storedReminders.push(newRem);
+      return {
+        ok: true,
+        success: true,
+        eventId: newRem.id,
+        title: newRem.title,
+        remindAtIso: newRem.remindAtIso,
+        storedInCalendar: true,
+      };
+    },
+    async listReminders() {
+      if (calendarPermRevoked) {
+        return {
+          ok: false,
+          success: false,
+          status: "needs_permission",
+          permissionDenied: true,
+          reason: "needs permission: READ_CALENDAR",
+        };
+      }
+      return {
+        ok: true,
+        success: true,
+        count: storedReminders.length,
+        reminders: [...storedReminders],
+      };
+    },
+  });
+
+  // 3a. Launch permission audit
+  const launchAudit = await auditDevicePermissionsOnLaunch();
+  assert.strictEqual(launchAudit.calendar, "granted");
+
+  // 3b. Create & list reminders end-to-end
+  const createRemRes = await executeSierraToolCall("create_reminder", {
+    title: "Pay electricity bill",
+    remindAtIso: "2026-06-01T09:00:00",
+    notes: "Account #9921",
+    confirmed: true,
+  });
+  assert.strictEqual(createRemRes.ok, true);
+
+  const listRemRes = await executeSierraToolCall("list_reminders", {});
+  assert.strictEqual(listRemRes.ok, true);
+  assert.strictEqual(listRemRes.response.count, 1);
+  assert.strictEqual(listRemRes.response.reminders[0].title, "Pay electricity bill");
+
+  // 3c. Revoke READ_CALENDAR & READ_SMS permissions at runtime -> tools report "needs permission"
+  calendarPermRevoked = true;
+  smsPermRevoked = true;
+  const revokedListRem = await executeSierraToolCall("list_reminders", {});
+  assert.strictEqual(revokedListRem.ok, false);
+  assert.strictEqual(revokedListRem.status, "needs_permission");
+  assert.ok(String(revokedListRem.reason).includes("needs permission: READ_CALENDAR"));
+
+  const revokedSms = await executeSierraToolCall("read_messages", {});
+  assert.strictEqual(revokedSms.ok, false);
+  assert.strictEqual(revokedSms.status, "needs_permission");
+  assert.ok(String(revokedSms.reason).includes("needs permission: READ_SMS"));
+
+  calendarPermRevoked = false;
+  smsPermRevoked = false;
+
+  // ---------------------------------------------------------------------------
+  // 4. ADDITIONS 1, 2, 3: EMAIL LAYER (Gmail, Outlook, Yahoo) + Keystore Vault +
+  //    App-Owned Confirm Dialog + Trash Preference + Persistence Across Force-Stop
+  // ---------------------------------------------------------------------------
+  // Simulated Android Keystore vault & Native SharedPreferences (never touches localStorage)
+  const keystoreVault = new Map<string, any>();
+  const nativeSharedPrefs = new Map<string, string>();
+  const executedEmailActions: Array<any> = [];
+
+  __setEmailPluginForTests({
+    async saveAccountCredentials(opts) {
+      keystoreVault.set(opts.accountId, { ...opts });
+      return { ok: true, status: "saved", accountId: opts.accountId, keystoreBacked: true };
+    },
+    async removeAccountCredentials(opts) {
+      keystoreVault.delete(opts.accountId);
+      return { ok: true, status: "removed", accountId: opts.accountId };
+    },
+    async hasAccountCredentials(opts) {
+      const entry = keystoreVault.get(opts.accountId);
+      return {
+        ok: true,
+        hasCredentials: Boolean(entry),
+        provider: entry?.provider,
+        email: entry?.email,
+        keystoreBacked: true,
+      };
+    },
+    async exchangeOAuthCode(opts) {
+      keystoreVault.set(opts.accountId, {
+        accountId: opts.accountId,
+        provider: opts.provider,
+        email: opts.email,
+        accessToken: `keystore-access-${opts.provider}`,
+        refreshToken: `keystore-refresh-${opts.provider}`,
+      });
+      return { ok: true, status: "exchanged", accountId: opts.accountId, email: opts.email, keystoreBacked: true };
+    },
+    async executeEmailAction(opts) {
+      const creds = keystoreVault.get(opts.accountId);
+      if (!creds) {
+        return { ok: false, status: "needs_reauth", reason: "No Keystore credentials for account" };
+      }
+      executedEmailActions.push({ ...opts, provider: creds.provider });
+
+      if (opts.action === "list" || opts.action === "search") {
+        return {
+          ok: true,
+          status: "ok",
+          provider: creds.provider,
+          account: creds.email,
+          action: opts.action,
+          count: 1,
+          messages: [
+            {
+              id: `${creds.provider}-msg-101`,
+              subject: `Welcome from ${creds.provider.toUpperCase()}`,
+              from: `team@${creds.provider}.com`,
+              date: "2026-05-06T10:00:00Z",
+              snippet: `Sample ${creds.provider} inbox message`,
+            },
+          ],
+        };
+      }
+      if (opts.action === "read") {
+        return {
+          ok: true,
+          status: "ok",
+          provider: creds.provider,
+          account: creds.email,
+          action: "read",
+          message: {
+            id: opts.messageId || "msg-101",
+            subject: `Full message from ${creds.provider}`,
+            from: `team@${creds.provider}.com`,
+            date: "2026-05-06T10:00:00Z",
+            body: `Full body text from ${creds.provider} account.`,
+          },
+        };
+      }
+      if (opts.action === "draft") {
+        return {
+          ok: true,
+          status: "draft_created",
+          provider: creds.provider,
+          account: creds.email,
+          action: "draft",
+          draftId: `${creds.provider}-draft-55`,
+        };
+      }
+      if (opts.action === "send") {
+        return {
+          ok: true,
+          status: "sent",
+          provider: creds.provider,
+          account: creds.email,
+          action: "send",
+          messageId: `${creds.provider}-sent-88`,
+        };
+      }
+      if (opts.action === "delete") {
+        return {
+          ok: true,
+          status: opts.permanent ? "deleted_permanently" : "moved_to_trash",
+          provider: creds.provider,
+          account: creds.email,
+          action: "delete",
+          messageId: opts.messageId,
+          movedToTrash: !opts.permanent,
+          permanent: Boolean(opts.permanent),
+        };
+      }
+      return { ok: false, status: "unsupported", reason: "Unsupported action" };
+    },
+    async savePersistentState(opts) {
+      nativeSharedPrefs.set(opts.key, opts.value);
+      return { ok: true, key: opts.key };
+    },
+    async loadPersistentState(opts) {
+      return {
+        ok: true,
+        key: opts.key,
+        value: nativeSharedPrefs.has(opts.key) ? nativeSharedPrefs.get(opts.key)! : null,
+      };
+    },
+  });
+
+  // Connect all 3 providers: Gmail (OAuth), Outlook (OAuth), Yahoo (App Password)
+  const SECRET_GMAIL_TOKEN = "ya29.SUPER_SECRET_GMAIL_ACCESS_TOKEN_DO_NOT_LEAK";
+  const SECRET_OUTLOOK_TOKEN = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.SUPER_SECRET_OUTLOOK_TOKEN";
+  const SECRET_YAHOO_APP_PASS = "abcd-efgh-ijkl-mnop-yahoo-secret";
+
+  await connectEmailAccountWithKeystore(
+    {
+      id: "gmail-primary",
+      provider: "gmail",
+      email: "user@gmail.com",
+      displayName: "My Gmail",
+      oauthClientId: "gmail-client-id.apps.googleusercontent.com",
+      enabled: true,
+    },
+    { accessToken: SECRET_GMAIL_TOKEN, refreshToken: "1//gmail-refresh-secret" }
+  );
+
+  await connectEmailAccountWithKeystore(
+    {
+      id: "outlook-work",
+      provider: "outlook",
+      email: "user@outlook.com",
+      displayName: "My Outlook",
+      oauthClientId: "outlook-client-guid",
+      enabled: true,
+    },
+    { accessToken: SECRET_OUTLOOK_TOKEN, refreshToken: "M.C_outlook_refresh_secret" }
+  );
+
+  await connectEmailAccountWithKeystore(
+    {
+      id: "yahoo-personal",
+      provider: "yahoo",
+      email: "user@yahoo.com",
+      displayName: "My Yahoo",
+      enabled: true,
+    },
+    { appPassword: SECRET_YAHOO_APP_PASS }
+  );
+
+  assert.strictEqual(getConnectedEmailAccounts().length, 3, "All 3 email providers must be connected");
+
+  // ADDITION 2 CHECK: Verify ZERO OAuth tokens or Yahoo app passwords exist anywhere in localStorage
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)!;
+    const v = localStorage.getItem(k) || "";
+    assert.ok(!v.includes(SECRET_GMAIL_TOKEN), `localStorage key "${k}" must NEVER contain Gmail access token`);
+    assert.ok(!v.includes(SECRET_OUTLOOK_TOKEN), `localStorage key "${k}" must NEVER contain Outlook access token`);
+    assert.ok(!v.includes(SECRET_YAHOO_APP_PASS), `localStorage key "${k}" must NEVER contain Yahoo app password`);
+  }
+
+  // Test list, search, read, draft across all 3 providers (NO confirmation dialog required)
+  setAppConfirmationDialogHandlerForTests(async (req) => {
+    confirmationPromptsSeen.push({ toolName: req.toolName, title: req.title, summary: req.summary });
+    return false; // Even if dialog handler returns false, list/search/read/draft must succeed without calling dialog!
+  });
+
+  for (const provider of ["gmail", "outlook", "yahoo"] as const) {
+    const listRes = await executeSierraToolCall("email_list", { account: provider, maxResults: 5 });
+    assert.strictEqual(listRes.ok, true, `email_list must succeed for ${provider}`);
+    assert.strictEqual(listRes.response.provider, provider);
+    assert.strictEqual(listRes.response.messages[0].id, `${provider}-msg-101`);
+
+    const searchRes = await executeSierraToolCall("email_search", { account: provider, query: "invoice" });
+    assert.strictEqual(searchRes.ok, true, `email_search must succeed for ${provider}`);
+
+    const readRes = await executeSierraToolCall("email_read", {
+      account: provider,
+      messageId: `${provider}-msg-101`,
+    });
+    assert.strictEqual(readRes.ok, true, `email_read must succeed for ${provider}`);
+    assert.ok(String(readRes.response.message.body).includes(provider));
+
+    const draftRes = await executeSierraToolCall("email_draft", {
+      account: provider,
+      to: "colleague@example.com",
+      subject: `Draft via ${provider}`,
+      body: "Draft content",
+    });
+    assert.strictEqual(draftRes.ok, true, `email_draft must succeed without confirmation for ${provider}`);
+    assert.strictEqual(draftRes.response.draftId, `${provider}-draft-55`);
+  }
+  assert.strictEqual(
+    confirmationPromptsSeen.length,
+    0,
+    "email_list, email_search, email_read, and email_draft must NEVER trigger a confirmation dialog"
+  );
+
+  // ADDITION 1 CHECK: Model attempts to bypass confirmation by passing confirmed: true on email_send and email_delete
+  // When user declines in the app-owned dialog, the action MUST be blocked!
+  const spoofedSend = await executeSierraToolCall("email_send", {
+    account: "gmail",
+    to: "boss@example.com",
+    subject: "Spoofed send",
+    body: "Trying to bypass confirm",
+    confirmed: true,
+  });
+  assert.strictEqual(spoofedSend.ok, false, "Model passing confirmed:true must NOT bypass app-owned confirm dialog");
+  assert.strictEqual(spoofedSend.status, "user_cancelled");
+  assert.strictEqual(confirmationPromptsSeen.length, 1);
+
+  const spoofedDelete = await executeSierraToolCall("email_delete", {
+    account: "outlook",
+    messageId: "outlook-msg-101",
+    confirmed: true,
+  });
+  assert.strictEqual(spoofedDelete.ok, false, "Model passing confirmed:true must NOT bypass app-owned confirm dialog for delete");
+  assert.strictEqual(spoofedDelete.status, "user_cancelled");
+  assert.strictEqual(confirmationPromptsSeen.length, 2);
+
+  // Now simulate user tapping "Confirm" in the app-owned confirmation dialog
+  setAppConfirmationDialogHandlerForTests(async (req) => {
+    confirmationPromptsSeen.push({ toolName: req.toolName, title: req.title, summary: req.summary });
+    return true;
+  });
+
+  for (const provider of ["gmail", "outlook", "yahoo"] as const) {
+    const sendRes = await executeSierraToolCall("email_send", {
+      account: provider,
+      to: "friend@example.com",
+      subject: `Hello from ${provider}`,
+      body: "Confirmed by user!",
+    });
+    assert.strictEqual(sendRes.ok, true, `email_send must succeed for ${provider} after user confirms in app dialog`);
+    assert.strictEqual(sendRes.response.messageId, `${provider}-sent-88`);
+
+    // Delete defaults to moving to Trash (permanent: false)
+    const trashRes = await executeSierraToolCall("email_delete", {
+      account: provider,
+      messageId: `${provider}-msg-101`,
+    });
+    assert.strictEqual(trashRes.ok, true, `email_delete must succeed for ${provider} after user confirms`);
+    assert.strictEqual(trashRes.response.movedToTrash, true, "email_delete must move to Trash by default");
+    assert.strictEqual(trashRes.response.permanent, false);
+  }
+
+  // Verify debug logs never contain any secret tokens or Yahoo app passwords
+  const allLogsStr = JSON.stringify(getDebugLogs());
+  assert.ok(!allLogsStr.includes(SECRET_GMAIL_TOKEN), "Debug logs must never contain Gmail access token");
+  assert.ok(!allLogsStr.includes(SECRET_OUTLOOK_TOKEN), "Debug logs must never contain Outlook access token");
+  assert.ok(!allLogsStr.includes(SECRET_YAHOO_APP_PASS), "Debug logs must never contain Yahoo app password");
+
+  // ---------------------------------------------------------------------------
+  // 5. PERSISTENCE ACROSS APP CLOSE & FORCE-STOP
+  // ---------------------------------------------------------------------------
+  setStoredLiveModel("gemini-3.8-live-extended-thinking");
+  setDeviceCapabilityEnabled("make_call", false);
+
+  // Simulate WebView localStorage wiped after an Android Force-Stop while native SharedPreferences & Keystore survive
+  localStorage.removeItem(EMAIL_ACCOUNTS_META_STORAGE_KEY);
+  localStorage.removeItem("sierra_live_voice_model");
+  localStorage.removeItem("sierra_device_capabilities_v1");
+
+  await hydratePersistentStateFromNative();
+
+  assert.strictEqual(
+    getStoredLiveModel(),
+    "gemini-3.8-live-extended-thinking",
+    "Selected live model must survive app close and force-stop via native SharedPreferences hydration"
+  );
+  assert.strictEqual(
+    getConnectedEmailAccounts().length,
+    3,
+    "Connected email accounts metadata must survive app close and force-stop"
+  );
+  assert.strictEqual(
+    getDeviceCapabilitiesConfig().enabled.make_call,
+    false,
+    "Tool enabled states must survive app close and force-stop"
+  );
+
+  // Restore defaults & clean up test hooks
+  setDeviceCapabilityEnabled("make_call", true);
+  setStoredLiveModel("gemini-3.8-live");
+  await disconnectEmailAccount("gmail-primary");
+  await disconnectEmailAccount("outlook-work");
+  await disconnectEmailAccount("yahoo-personal");
+  setAppConfirmationDialogHandlerForTests(null);
+  __setDeviceControlPluginForTests(null);
+  __setEmailPluginForTests(null);
+  clearApiReportedModelCapabilitiesForTests();
 
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {
