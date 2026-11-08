@@ -403,13 +403,22 @@ export async function streamGeminiLiveWebSocket(params: {
       }
     };
 
+    const handledFunctionCallKeys = new Set<string>();
+    let receivedOutputTranscription = false;
+
     const handleLiveFunctionCalls = async (functionCalls: any[]) => {
       if (!Array.isArray(functionCalls) || functionCalls.length === 0) return;
       const functionResponses: any[] = [];
       for (const call of functionCalls) {
         const fnName = call?.name || '';
+        if (!fnName) continue;
         const fnId = call?.id;
         const fnArgs = (call?.args && typeof call.args === 'object' ? call.args : {}) as Record<string, any>;
+        const dedupeKey = fnId ? `id:${String(fnId)}` : `sig:${fnName}:${JSON.stringify(fnArgs)}`;
+        if (handledFunctionCallKeys.has(dedupeKey)) {
+          continue;
+        }
+        handledFunctionCallKeys.add(dedupeKey);
         const outcome = await executeSierraToolCall(fnName, fnArgs);
         functionResponses.push({
           ...(fnId ? { id: fnId } : {}),
@@ -482,6 +491,7 @@ export async function streamGeminiLiveWebSocket(params: {
 
           if (parsed.serverContent.outputTranscription?.text) {
             receivedAnyText = true;
+            receivedOutputTranscription = true;
             params.callbacks.onChunk(parsed.serverContent.outputTranscription.text);
           }
 
@@ -496,7 +506,7 @@ export async function streamGeminiLiveWebSocket(params: {
               if (part?.thought === true) {
                 continue;
               }
-              if (part?.text) {
+              if (part?.text && !receivedOutputTranscription) {
                 receivedAnyText = true;
                 params.callbacks.onChunk(part.text);
               }

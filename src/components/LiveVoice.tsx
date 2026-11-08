@@ -474,6 +474,9 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const userTranscriptBufferRef = useRef<string>('');
   const lastFinalizedUserTextRef = useRef<string>('');
   const assistantTranscriptBufferRef = useRef<string>('');
+  const turnReceivedOutputTranscriptionRef = useRef<boolean>(false);
+  const handledToolCallIdsRef = useRef<Set<string>>(new Set());
+  const playbackResumePromiseRef = useRef<Promise<void> | null>(null);
   const liveWsTurnIndexRef = useRef<number>(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef<boolean>(true);
@@ -1543,6 +1546,9 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
       cooldownTimerRef.current = null;
     }
 
+    // Cancel any active 24kHz WebAudio or prior TTS before starting new speech
+    stopPlayback();
+
     // Properly stop and fully release native speech recognition plugin before TTS playback begins
     await withNativeTimeout(stopSpeechToText(), 2000, undefined, 'stopSpeechToText()');
 
@@ -1552,6 +1558,9 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
     // 1. Native Capacitor Text-to-Speech on Android / iOS
     if (Capacitor.isNativePlatform()) {
+      try {
+        await TextToSpeech.stop();
+      } catch (_) {}
       setIsSpeaking(true);
       isSpeakingRef.current = true;
       addDebugLog('TTS:Start', `Starting native TextToSpeech.speak() (${cleanText.length} chars)`);
@@ -2262,15 +2271,37 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               return;
             }
 
-            const executeLiveFunctionCalls = async (functionCalls: any[]) => {
+            const executeLiveFunctionCalls = async (functionCalls: any[], sourceLabel: 'toolCall' | 'modelTurn.part' = 'toolCall') => {
               if (!Array.isArray(functionCalls) || functionCalls.length === 0) return;
+
+              const uniqueCalls: any[] = [];
+              for (const fc of functionCalls) {
+                if (!fc || !fc.name) continue;
+                const callName = String(fc.name);
+                const callArgs = fc.args && typeof fc.args === 'object' ? fc.args : {};
+                const dedupeKey = fc.id
+                  ? `id:${String(fc.id)}`
+                  : `sig:${callName}:${JSON.stringify(callArgs)}`;
+                if (handledToolCallIdsRef.current.has(dedupeKey)) {
+                  addDebugLog(
+                    'LiveWS:ToolCallDedupe',
+                    `[LiveWS:ToolCallDedupe] Skipping duplicate functionCall (${sourceLabel}) key=${dedupeKey}`
+                  );
+                  continue;
+                }
+                handledToolCallIdsRef.current.add(dedupeKey);
+                uniqueCalls.push(fc);
+              }
+
+              if (uniqueCalls.length === 0) return;
+
               addDebugLog(
                 'LiveWS:ToolCall',
-                `[LiveWS:ToolCall] Received ${functionCalls.length} tool call(s) on ${formattedModel}: ${functionCalls.map((f: any) => f?.name).join(', ')}`
+                `[LiveWS:ToolCall] Received ${uniqueCalls.length} tool call(s) (${sourceLabel}) on ${formattedModel}: ${uniqueCalls.map((f: any) => f?.name).join(', ')}`
               );
               const functionResponses: any[] = [];
               let shouldReconnectForVoice = false;
-              for (const fc of functionCalls) {
+              for (const fc of uniqueCalls) {
                 const callName = String(fc?.name || '');
                 const callArgs = fc?.args && typeof fc.args === 'object' ? fc.args : {};
                 const execRes = await executeSierraToolCall(callName, callArgs);
@@ -2283,7 +2314,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                   response: execRes.response,
                 });
               }
-              if (ws.readyState === 1) {
+              if (ws.readyState === 1 && functionResponses.length > 0) {
                 const toolRespPayload = {
                   toolResponse: {
                     functionResponses,
@@ -2311,7 +2342,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               const functionCalls = Array.isArray(parsed.toolCall.functionCalls)
                 ? parsed.toolCall.functionCalls
                 : [];
-              await executeLiveFunctionCalls(functionCalls);
+              await executeLiveFunctionCalls(functionCalls, 'toolCall');
               return;
             }
 
@@ -2422,6 +2453,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               // Output Audio Transcription (Accumulate chunks per turn)
               if (parsed.serverContent.outputTranscription?.text) {
                 const outText = parsed.serverContent.outputTranscription.text;
+                turnReceivedOutputTranscriptionRef.current = true;
                 addDebugLog('LiveWS:OutputTranscription', `"${outText}"`);
                 addDebugLog('Diag', `[Diag] Output transcription chunk: "${outText}"`);
                 assistantTranscriptBufferRef.current += outText;
@@ -2444,8 +2476,10 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                   if (part?.text) {
                     addDebugLog('LiveWS:ModelText', `"${part.text}"`);
                     addDebugLog('Diag', `[Diag] Model text chunk: "${part.text}"`);
-                    assistantTranscriptBufferRef.current += part.text;
-                    liveWsTextAccumulatedRef.current += part.text;
+                    if (!turnReceivedOutputTranscriptionRef.current) {
+                      assistantTranscriptBufferRef.current += part.text;
+                      liveWsTextAccumulatedRef.current += part.text;
+                    }
                   }
                   if (part?.inlineData?.data) {
                     if (!liveWsAudioReceivedRef.current) {
@@ -2475,7 +2509,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                   }
                 }
                 if (inlineFunctionCalls.length > 0) {
-                  await executeLiveFunctionCalls(inlineFunctionCalls);
+                  await executeLiveFunctionCalls(inlineFunctionCalls, 'modelTurn.part');
                 }
               }
 
@@ -2489,7 +2523,6 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                 const totalDuration = userSpeechEndTimeRef.current > 0
                   ? (turnCompleteTime - userSpeechEndTimeRef.current)
                   : (turnSentTimeRef.current > 0 ? (turnCompleteTime - turnSentTimeRef.current) : 0);
-                const hadAudio = liveWsAudioReceivedRef.current;
 
                 // Log promptTokenCount per turn
                 const promptTokens = parsed.usageMetadata?.promptTokenCount || parsed.serverContent?.modelTurn?.usageMetadata?.promptTokenCount;
@@ -2523,6 +2556,8 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
                 // Reset buffer to ""
                 assistantTranscriptBufferRef.current = '';
+                turnReceivedOutputTranscriptionRef.current = false;
+                handledToolCallIdsRef.current.clear();
                 const bufferLengthAfter = assistantTranscriptBufferRef.current.length;
 
                 // Periodic summary saving when Background Live mode is enabled (every few turns)
@@ -2554,11 +2589,10 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                 lastAudioActivityTimeRef.current = 0;
                 hadRecentAudioActivityRef.current = false;
 
-                if (!hadAudio && assistantText) {
-                  addDebugLog('LiveWS:FallbackTTS', 'No audio stream returned; playing native TTS fallback');
-                  console.log("[LiveWS] Triggering native TTS fallback for response text");
-                  playTextToSpeech(assistantText);
-                } else if (voiceInputEngineRef.current === 'native_recognizer') {
+                // Do NOT call playTextToSpeech(assistantText) on Gemini Live WebSocket turns:
+                // Live sessions use responseModalities: ["AUDIO"] and stream 24kHz PCM via playAudio().
+                // Calling Native TTS on pre-tool turns with hadAudio=false causes overlapping dual voices.
+                if (voiceInputEngineRef.current === 'native_recognizer') {
                   checkAndRestartListeningAfterTurn();
                 }
               }
@@ -4318,6 +4352,13 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
       cooldownTimerRef.current = null;
     }
 
+    // Ensure no Native TTS or Web SpeechSynthesis is playing concurrently with 24kHz WebAudio
+    if (typeof window !== 'undefined' && window.speechSynthesis && window.speechSynthesis.speaking) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {}
+    }
+
     setIsSpeaking(true);
     isSpeakingRef.current = true;
 
@@ -4350,13 +4391,21 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
       // Re-use single persistent playback AudioContext
       if (!playbackContextRef.current || playbackContextRef.current.state === 'closed') {
         playbackContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
+        playbackAnalyserRef.current = null;
+        playbackResumePromiseRef.current = null;
         addDebugLog('Diag', `[Diag] AudioContext created (playback): state=${playbackContextRef.current.state}, sampleRate=${playbackContextRef.current.sampleRate}`);
       }
 
       const audioCtx = playbackContextRef.current;
       if (audioCtx.state === 'suspended') {
-        await audioCtx.resume();
-        addDebugLog('Diag', `[Diag] AudioContext resumed (playback): state=${audioCtx.state}`);
+        if (!playbackResumePromiseRef.current) {
+          playbackResumePromiseRef.current = audioCtx.resume().then(() => {
+            addDebugLog('Diag', `[Diag] AudioContext resumed (playback): state=${audioCtx.state}`);
+          }).finally(() => {
+            playbackResumePromiseRef.current = null;
+          });
+        }
+        await playbackResumePromiseRef.current;
       }
 
       if (!playbackAnalyserRef.current) {
@@ -4408,8 +4457,11 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
   const stopPlayback = () => {
     modelTurnAudioStartTimeRef.current = 0;
-    if (Capacitor.isNativePlatform() && isBackgroundLiveEnabled()) {
-      SierraBackgroundVoice.flushNativePlayback().catch(() => {});
+    if (Capacitor.isNativePlatform()) {
+      TextToSpeech.stop().catch(() => {});
+      if (isBackgroundLiveEnabled()) {
+        SierraBackgroundVoice.flushNativePlayback().catch(() => {});
+      }
     }
     if (typeof window !== 'undefined' && window.speechSynthesis) {
       try {

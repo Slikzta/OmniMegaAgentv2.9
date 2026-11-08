@@ -65,6 +65,19 @@ if (!content.includes('android:name=".SierraCallScreeningService"')) {
   content = content.replace('</application>', screeningService);
 }
 
+if (!content.includes('com.googleusercontent.apps.1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl')) {
+  const oauthIntentFilter = `            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="com.googleusercontent.apps.1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl" android:path="/oauth2redirect" />
+                <data android:scheme="com.sierra.omniagent" android:path="/oauth2redirect" />
+                <data android:scheme="msauth" android:host="com.sierra.omniagent" />
+            </intent-filter>\n        </activity>`;
+  content = content.replace('        </activity>', oauthIntentFilter);
+  console.log('Added OAuth redirect intent-filter to MainActivity in AndroidManifest.xml');
+}
+
 if (!content.includes('android:usesCleartextTraffic')) {
   content = content.replace('<application', '<application\n        android:usesCleartextTraffic="true"');
 }

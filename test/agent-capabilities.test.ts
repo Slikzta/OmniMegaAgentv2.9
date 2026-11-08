@@ -4630,6 +4630,81 @@ test("OMNI MEGA AGENT 2.9: Shared Tools for Regular & Extended Thinking Live Mod
     "Tool enabled states must survive app close and force-stop"
   );
 
+  // ---------------------------------------------------------------------------
+  // 5b. GMAIL ANDROID OAUTH CLIENT ID, REDIRECT URI & CREDENTIALS JSON IMPORT
+  // ---------------------------------------------------------------------------
+  const {
+    DEFAULT_GMAIL_OAUTH_CLIENT_ID,
+    DEFAULT_GMAIL_REDIRECT_URI,
+    EMAIL_PROVIDER_SETUP_GUIDES,
+    deriveGoogleAndroidRedirectUri,
+    parseGoogleCredentialsJson,
+    startNativeGmailOAuthSignIn,
+  } = await import("../src/lib/emailTools");
+
+  assert.strictEqual(
+    DEFAULT_GMAIL_OAUTH_CLIENT_ID,
+    "1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl.apps.googleusercontent.com"
+  );
+  assert.strictEqual(
+    DEFAULT_GMAIL_REDIRECT_URI,
+    "com.googleusercontent.apps.1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl:/oauth2redirect"
+  );
+  assert.deepStrictEqual(EMAIL_PROVIDER_SETUP_GUIDES.gmail.scopes, [
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.send",
+  ]);
+  assert.strictEqual(
+    deriveGoogleAndroidRedirectUri("1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl.apps.googleusercontent.com"),
+    "com.googleusercontent.apps.1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl:/oauth2redirect"
+  );
+
+  const sampleGoogleCredsJson = JSON.stringify({
+    installed: {
+      client_id: "1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl.apps.googleusercontent.com",
+      project_id: "sierra-omniagent",
+      auth_uri: "https://accounts.google.com/o/oauth2/auth",
+      token_uri: "https://oauth2.googleapis.com/token",
+    },
+  });
+  const parsedCreds = parseGoogleCredentialsJson(sampleGoogleCredsJson);
+  assert.ok(parsedCreds, "parseGoogleCredentialsJson must parse Google Cloud credentials JSON");
+  assert.strictEqual(
+    parsedCreds!.clientId,
+    "1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl.apps.googleusercontent.com"
+  );
+  assert.strictEqual(
+    parsedCreds!.redirectUri,
+    "com.googleusercontent.apps.1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl:/oauth2redirect"
+  );
+
+  let nativeSignInCall: any = null;
+  __setEmailPluginForTests({
+    ...({} as any),
+    startOAuthSignIn: async (opts: any) => {
+      nativeSignInCall = opts;
+      return {
+        ok: true,
+        launched: true,
+        provider: opts.provider,
+        clientId: opts.clientId,
+        redirectUri: opts.redirectUri,
+      };
+    },
+    removeAccountCredentials: async ({ accountId }: any) => ({ ok: true, accountId }),
+  } as any);
+
+  const signInRes = await startNativeGmailOAuthSignIn({ email: "me@gmail.com" });
+  assert.strictEqual(signInRes.ok, true);
+  assert.strictEqual(
+    nativeSignInCall?.clientId,
+    "1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl.apps.googleusercontent.com"
+  );
+  assert.strictEqual(
+    nativeSignInCall?.redirectUri,
+    "com.googleusercontent.apps.1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl:/oauth2redirect"
+  );
+
   // Restore defaults & clean up test hooks
   setDeviceCapabilityEnabled("make_call", true);
   setStoredLiveModel("gemini-3.8-live");

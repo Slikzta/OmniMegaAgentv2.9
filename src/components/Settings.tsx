@@ -137,7 +137,13 @@ import {
 import {
   EMAIL_TOOL_NAMES,
   EMAIL_PROVIDER_SETUP_GUIDES,
+  DEFAULT_GMAIL_OAUTH_CLIENT_ID,
+  DEFAULT_GMAIL_REDIRECT_URI,
+  deriveGoogleAndroidRedirectUri,
+  parseGoogleCredentialsJson,
+  startNativeGmailOAuthSignIn,
   getConnectedEmailAccounts,
+  saveConnectedEmailAccountsMetadata,
   connectEmailAccountWithKeystore,
   disconnectEmailAccount,
   getEmailToolsEnabledConfig,
@@ -226,7 +232,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
         }
       }
     };
-    reader.readAsText(file);
+    reader.readAsDataURL ? reader.readAsText(file) : reader.readAsText(file);
   };
 
   // Form fields for currently selected provider
@@ -261,13 +267,41 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
   const [emailFormProvider, setEmailFormProvider] = useState<EmailProviderType>('gmail');
   const [emailFormAddress, setEmailFormAddress] = useState('');
   const [emailFormDisplayName, setEmailFormDisplayName] = useState('');
-  const [emailFormClientId, setEmailFormClientId] = useState('');
-  const [emailFormRedirectUri, setEmailFormRedirectUri] = useState('com.sierra.omniagent:/oauth2redirect');
+  const [emailFormClientId, setEmailFormClientId] = useState(DEFAULT_GMAIL_OAUTH_CLIENT_ID);
+  const [emailFormRedirectUri, setEmailFormRedirectUri] = useState(DEFAULT_GMAIL_REDIRECT_URI);
   const [emailFormAuthCode, setEmailFormAuthCode] = useState('');
   const [emailFormAccessToken, setEmailFormAccessToken] = useState('');
   const [emailFormRefreshToken, setEmailFormRefreshToken] = useState('');
   const [emailFormYahooAppPassword, setEmailFormYahooAppPassword] = useState('');
   const [showEmailSetupGuides, setShowEmailSetupGuides] = useState(false);
+  const googleCredsFileInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  const handleImportGoogleCredentialsJson = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const text = String(reader.result || '');
+        const parsed = parseGoogleCredentialsJson(text);
+        if (!parsed) {
+          toast.error('Invalid Google OAuth credentials JSON — missing client_id.');
+          return;
+        }
+        setEmailFormProvider('gmail');
+        setEmailFormClientId(parsed.clientId);
+        setEmailFormRedirectUri(parsed.redirectUri);
+        toast.success(`Imported Google OAuth Client ID (${parsed.clientId.slice(0, 18)}...)`);
+      } catch (err: any) {
+        toast.error(`Failed to read Google credentials JSON: ${err?.message || 'Invalid file'}`);
+      } finally {
+        if (googleCredsFileInputRef.current) {
+          googleCredsFileInputRef.current.value = '';
+        }
+      }
+    };
+    reader.readAsText(file);
+  };
 
   // OpenRouter TTS Voice API Key (masked, stored locally on the device)
   const [openRouterKey, setOpenRouterKey] = useState<string>(() => getOpenRouterApiKey());
@@ -323,8 +357,48 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
     const onDeviceCapsUpdated = () => {
       setDeviceCaps(getDeviceCapabilitiesConfig());
     };
+    const onEmailAccountsUpdated = () => {
+      setEmailAccounts(getConnectedEmailAccounts());
+    };
     window.addEventListener('sierra_live_model_updated', onLiveModelUpdated as EventListener);
     window.addEventListener('sierra_device_capabilities_updated', onDeviceCapsUpdated as EventListener);
+    window.addEventListener('sierra_email_accounts_updated', onEmailAccountsUpdated as EventListener);
+
+    let oauthListenerHandle: { remove: () => Promise<void> } | null = null;
+    const emailPlugin = getSierraEmailPlugin();
+    if (typeof emailPlugin?.addListener === 'function') {
+      emailPlugin
+        .addListener('oauthSignInComplete', (evt) => {
+          if (evt?.ok && evt.email && evt.accountId) {
+            const existing = getConnectedEmailAccounts();
+            const provider = (evt.provider === 'outlook' ? 'outlook' : 'gmail') as EmailProviderType;
+            const nextMeta = [
+              ...existing.filter((a) => a.id.toLowerCase() !== evt.accountId!.toLowerCase()),
+              {
+                id: evt.accountId,
+                provider,
+                email: evt.email,
+                displayName: evt.displayName || evt.email,
+                oauthClientId: evt.clientId || emailFormClientId || DEFAULT_GMAIL_OAUTH_CLIENT_ID,
+                redirectUri: evt.redirectUri || emailFormRedirectUri || DEFAULT_GMAIL_REDIRECT_URI,
+                connectedAt: Date.now(),
+                enabled: true,
+              },
+            ];
+            saveConnectedEmailAccountsMetadata(nextMeta);
+            setEmailAccounts(getConnectedEmailAccounts());
+            setEmailFormAddress(evt.email);
+            toast.success(`Signed in with Google as ${evt.email}! Tokens vaulted in Android Keystore.`);
+          } else if (evt && !evt.ok) {
+            toast.error(evt.reason || 'Google OAuth sign-in did not complete.');
+          }
+        })
+        .then((h) => {
+          oauthListenerHandle = h;
+        })
+        .catch(() => {});
+    }
+
     SierraBackgroundVoice.checkBatteryOptimization()
       .then((res) => setIgnoringBatteryOpt(Boolean(res?.isIgnoringBatteryOptimizations)))
       .catch(() => {});
@@ -342,6 +416,10 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
     return () => {
       window.removeEventListener('sierra_live_model_updated', onLiveModelUpdated as EventListener);
       window.removeEventListener('sierra_device_capabilities_updated', onDeviceCapsUpdated as EventListener);
+      window.removeEventListener('sierra_email_accounts_updated', onEmailAccountsUpdated as EventListener);
+      if (oauthListenerHandle) {
+        oauthListenerHandle.remove().catch(() => {});
+      }
     };
   }, []);
 
@@ -2586,8 +2664,31 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
 
               {/* Connect Account Form */}
               <div className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 space-y-3">
-                <div className="text-xs font-bold text-zinc-200 uppercase tracking-wider">
-                  Connect Email Account (Stored in Android Keystore)
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-zinc-200 uppercase tracking-wider">
+                    Connect Email Account (Stored in Android Keystore)
+                  </div>
+                  {emailFormProvider === 'gmail' && (
+                    <div>
+                      <input
+                        ref={googleCredsFileInputRef}
+                        type="file"
+                        accept=".json,application/json"
+                        onChange={handleImportGoogleCredentialsJson}
+                        className="hidden"
+                      />
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        data-testid="gmail-import-credentials-json-btn"
+                        onClick={() => googleCredsFileInputRef.current?.click()}
+                        className="border-zinc-700 text-zinc-200 hover:bg-zinc-900 text-[11px] h-7 px-2.5 rounded-lg"
+                      >
+                        <Upload className="w-3.5 h-3.5 mr-1.5" />
+                        Import Google Credentials JSON
+                      </Button>
+                    </div>
+                  )}
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div>
@@ -2597,11 +2698,13 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                       onChange={(e) => {
                         const next = e.target.value as EmailProviderType;
                         setEmailFormProvider(next);
-                        setEmailFormRedirectUri(
-                          next === 'outlook'
-                            ? EMAIL_PROVIDER_SETUP_GUIDES.outlook.redirectUri
-                            : EMAIL_PROVIDER_SETUP_GUIDES.gmail.redirectUri
-                        );
+                        if (next === 'gmail') {
+                          const cid = emailFormClientId.trim() || DEFAULT_GMAIL_OAUTH_CLIENT_ID;
+                          setEmailFormClientId(cid);
+                          setEmailFormRedirectUri(deriveGoogleAndroidRedirectUri(cid));
+                        } else if (next === 'outlook') {
+                          setEmailFormRedirectUri(EMAIL_PROVIDER_SETUP_GUIDES.outlook.redirectUri);
+                        }
                       }}
                       className="w-full bg-zinc-900 border border-zinc-800 text-white rounded-lg h-9 px-2.5 text-xs"
                     >
@@ -2653,7 +2756,13 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                         <Input
                           placeholder={emailFormProvider === 'gmail' ? 'xxxx.apps.googleusercontent.com' : 'Microsoft Application (client) ID'}
                           value={emailFormClientId}
-                          onChange={(e) => setEmailFormClientId(e.target.value)}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEmailFormClientId(val);
+                            if (emailFormProvider === 'gmail') {
+                              setEmailFormRedirectUri(deriveGoogleAndroidRedirectUri(val));
+                            }
+                          }}
                           className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
                         />
                       </div>
@@ -2710,6 +2819,28 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                 )}
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {emailFormProvider === 'gmail' && (
+                    <Button
+                      size="sm"
+                      data-testid="gmail-native-oauth-signin-btn"
+                      onClick={async () => {
+                        const res = await startNativeGmailOAuthSignIn({
+                          clientId: emailFormClientId.trim() || DEFAULT_GMAIL_OAUTH_CLIENT_ID,
+                          redirectUri: emailFormRedirectUri.trim() || DEFAULT_GMAIL_REDIRECT_URI,
+                          email: emailFormAddress.trim() || undefined,
+                          displayName: emailFormDisplayName.trim() || undefined,
+                        });
+                        if (!res.ok) {
+                          toast.error(res.reason || 'Could not launch Google Sign-In.');
+                          return;
+                        }
+                        toast.info('Opened Google Sign-In — approve Gmail access to return to OmniAgent.');
+                      }}
+                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold h-8 px-3.5 rounded-lg"
+                    >
+                      Sign in with Google (Gmail)
+                    </Button>
+                  )}
                   {emailFormProvider !== 'yahoo' && (
                     <Button
                       size="sm"
@@ -2729,18 +2860,14 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                       }}
                       className="border-purple-500/40 text-purple-200 hover:bg-purple-950/40 text-xs h-8 rounded-lg"
                     >
-                      Open {emailFormProvider === 'gmail' ? 'Google' : 'Microsoft'} OAuth Sign-In
+                      Open {emailFormProvider === 'gmail' ? 'Google' : 'Microsoft'} OAuth URL
                     </Button>
                   )}
                   <Button
                     size="sm"
                     onClick={async () => {
-                      const cleanEmail = emailFormAddress.trim();
-                      if (!cleanEmail) {
-                        toast.error('Please enter your email address.');
-                        return;
-                      }
-                      const accountId = `${emailFormProvider}-${cleanEmail.toLowerCase()}`;
+                      let cleanEmail = emailFormAddress.trim();
+                      let accountId = cleanEmail ? `${emailFormProvider}-${cleanEmail.toLowerCase()}` : '';
                       if (emailFormProvider !== 'yahoo' && emailFormAuthCode.trim() && !emailFormAccessToken.trim()) {
                         try {
                           const ex = await getSierraEmailPlugin().exchangeOAuthCode({
@@ -2748,17 +2875,32 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                             provider: emailFormProvider,
                             email: cleanEmail,
                             code: emailFormAuthCode.trim(),
-                            clientId: emailFormClientId.trim(),
-                            redirectUri: emailFormRedirectUri.trim(),
+                            clientId: emailFormClientId.trim() || DEFAULT_GMAIL_OAUTH_CLIENT_ID,
+                            redirectUri: emailFormRedirectUri.trim() || DEFAULT_GMAIL_REDIRECT_URI,
                           });
                           if (!ex.ok) {
                             toast.error(ex.reason || 'OAuth code exchange failed.');
                             return;
                           }
+                          if (ex.email && !cleanEmail) {
+                            cleanEmail = ex.email;
+                            setEmailFormAddress(cleanEmail);
+                          }
+                          if (ex.accountId && !accountId) {
+                            accountId = ex.accountId;
+                          }
                         } catch (err: any) {
                           toast.error(err?.message || 'OAuth code exchange failed.');
                           return;
                         }
+                      }
+
+                      if (!cleanEmail) {
+                        toast.error('Please enter your email address (or use Sign in with Google).');
+                        return;
+                      }
+                      if (!accountId) {
+                        accountId = `${emailFormProvider}-${cleanEmail.toLowerCase()}`;
                       }
 
                       const res = await connectEmailAccountWithKeystore(

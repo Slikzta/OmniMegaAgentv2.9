@@ -1,6 +1,7 @@
 package com.sierra.omniagent;
 
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.security.keystore.KeyGenParameterSpec;
@@ -30,6 +31,8 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -54,6 +57,9 @@ public class EmailPlugin extends Plugin {
     private static final String KEY_ALIAS = "sierra_email_keystore_aes_v1";
     private static final String VAULT_PREFS = "sierra_email_keystore_vault";
     private static final String STATE_PREFS = "sierra_persistent_app_state";
+    private static final String PENDING_OAUTH_KEY = "pending_oauth_pkce";
+    private static final String DEFAULT_GMAIL_CLIENT_ID = "1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl.apps.googleusercontent.com";
+    private static final String DEFAULT_GMAIL_REDIRECT_URI = "com.googleusercontent.apps.1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl:/oauth2redirect";
     private static final int GCM_TAG_BITS = 128;
 
     private SecretKey getOrCreateKeystoreSecretKey() throws Exception {
@@ -131,6 +137,277 @@ public class EmailPlugin extends Plugin {
     private void writeEncryptedAccountVault(String accountId, JSONObject secretObj) throws Exception {
         String encrypted = encryptSecret(secretObj.toString());
         getVaultPrefs().edit().putString("acct_" + accountId.trim(), encrypted).commit();
+    }
+
+    private String generatePkceCodeVerifier() {
+        byte[] randomBytes = new byte[32];
+        new SecureRandom().nextBytes(randomBytes);
+        return Base64.encodeToString(randomBytes, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+    }
+
+    private String generatePkceCodeChallenge(String codeVerifier) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(codeVerifier.getBytes(StandardCharsets.US_ASCII));
+        return Base64.encodeToString(hash, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+    }
+
+    private String deriveGoogleReverseClientRedirectUri(String clientId, String fallback) {
+        if (clientId != null && clientId.endsWith(".apps.googleusercontent.com")) {
+            String prefix = clientId.substring(0, clientId.length() - ".apps.googleusercontent.com".length());
+            if (!prefix.isEmpty()) {
+                return "com.googleusercontent.apps." + prefix + ":/oauth2redirect";
+            }
+        }
+        return (fallback != null && !fallback.isEmpty()) ? fallback : DEFAULT_GMAIL_REDIRECT_URI;
+    }
+
+    /**
+     * Launches an on-device PKCE OAuth 2.0 sign-in flow in the system browser for Gmail or Outlook.
+     * When the user completes consent, Android routes the custom-scheme redirect back to MainActivity,
+     * where handleOnNewIntent exchanges the code + PKCE verifier directly with Google/Microsoft and
+     * vaults the tokens in Android Keystore.
+     */
+    @PluginMethod
+    public void startOAuthSignIn(PluginCall call) {
+        String provider = call.getString("provider", "gmail").trim().toLowerCase(Locale.ROOT);
+        String rawClientId = call.getString("clientId", "").trim();
+        String clientId = !rawClientId.isEmpty()
+                ? rawClientId
+                : ("gmail".equals(provider) ? DEFAULT_GMAIL_CLIENT_ID : "");
+        String rawRedirectUri = call.getString("redirectUri", "").trim();
+        String redirectUri = "gmail".equals(provider)
+                ? deriveGoogleReverseClientRedirectUri(clientId, rawRedirectUri)
+                : (!rawRedirectUri.isEmpty() ? rawRedirectUri : "msauth://com.sierra.omniagent/oauth2redirect");
+        String emailHint = call.getString("email", "").trim();
+        String displayName = call.getString("displayName", "").trim();
+
+        if (clientId.isEmpty()) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("reason", "OAuth Client ID is required.");
+            call.resolve(err);
+            return;
+        }
+
+        try {
+            String codeVerifier = generatePkceCodeVerifier();
+            String codeChallenge = generatePkceCodeChallenge(codeVerifier);
+
+            JSONObject pending = new JSONObject();
+            pending.put("provider", provider);
+            pending.put("clientId", clientId);
+            pending.put("redirectUri", redirectUri);
+            pending.put("codeVerifier", codeVerifier);
+            pending.put("emailHint", emailHint);
+            pending.put("displayName", displayName);
+            pending.put("createdAtMs", System.currentTimeMillis());
+            getVaultPrefs().edit().putString(PENDING_OAUTH_KEY, encryptSecret(pending.toString())).commit();
+
+            String authUrl;
+            if ("gmail".equals(provider)) {
+                String scopes = "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send";
+                StringBuilder sb = new StringBuilder("https://accounts.google.com/o/oauth2/v2/auth?");
+                sb.append("client_id=").append(URLEncoder.encode(clientId, "UTF-8"));
+                sb.append("&redirect_uri=").append(URLEncoder.encode(redirectUri, "UTF-8"));
+                sb.append("&response_type=code");
+                sb.append("&scope=").append(URLEncoder.encode(scopes, "UTF-8"));
+                sb.append("&access_type=offline");
+                sb.append("&prompt=consent");
+                sb.append("&code_challenge=").append(URLEncoder.encode(codeChallenge, "UTF-8"));
+                sb.append("&code_challenge_method=S256");
+                if (!emailHint.isEmpty()) {
+                    sb.append("&login_hint=").append(URLEncoder.encode(emailHint, "UTF-8"));
+                }
+                authUrl = sb.toString();
+            } else {
+                String scopes = "offline_access https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/User.Read";
+                StringBuilder sb = new StringBuilder("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?");
+                sb.append("client_id=").append(URLEncoder.encode(clientId, "UTF-8"));
+                sb.append("&redirect_uri=").append(URLEncoder.encode(redirectUri, "UTF-8"));
+                sb.append("&response_type=code");
+                sb.append("&scope=").append(URLEncoder.encode(scopes, "UTF-8"));
+                sb.append("&prompt=select_account");
+                sb.append("&code_challenge=").append(URLEncoder.encode(codeChallenge, "UTF-8"));
+                sb.append("&code_challenge_method=S256");
+                if (!emailHint.isEmpty()) {
+                    sb.append("&login_hint=").append(URLEncoder.encode(emailHint, "UTF-8"));
+                }
+                authUrl = sb.toString();
+            }
+
+            Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(authUrl));
+            browserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (getActivity() != null) {
+                getActivity().startActivity(browserIntent);
+            } else {
+                getContext().startActivity(browserIntent);
+            }
+
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("launched", true);
+            res.put("provider", provider);
+            res.put("clientId", clientId);
+            res.put("redirectUri", redirectUri);
+            call.resolve(res);
+        } catch (Exception e) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("reason", "Failed to start OAuth sign-in: " + e.getMessage());
+            call.resolve(err);
+        }
+    }
+
+    @Override
+    protected void handleOnNewIntent(Intent intent) {
+        super.handleOnNewIntent(intent);
+        if (intent == null) return;
+        final Uri data = intent.getData();
+        if (data == null) return;
+        final String scheme = data.getScheme() != null ? data.getScheme() : "";
+        boolean isOAuthRedirect = scheme.startsWith("com.googleusercontent.apps.")
+                || "com.sierra.omniagent".equals(scheme)
+                || "msauth".equals(scheme);
+        if (!isOAuthRedirect) return;
+
+        final String code = data.getQueryParameter("code");
+        final String oauthError = data.getQueryParameter("error");
+
+        new Thread(() -> {
+            try {
+                if (oauthError != null && !oauthError.isEmpty()) {
+                    JSObject errEvt = new JSObject();
+                    errEvt.put("ok", false);
+                    errEvt.put("reason", "OAuth sign-in cancelled or denied: " + oauthError);
+                    notifyListeners("oauthSignInComplete", errEvt, true);
+                    return;
+                }
+                if (code == null || code.trim().isEmpty()) {
+                    return;
+                }
+
+                String encPending = getVaultPrefs().getString(PENDING_OAUTH_KEY, null);
+                JSONObject pending = (encPending != null && !encPending.isEmpty())
+                        ? new JSONObject(decryptSecret(encPending))
+                        : new JSONObject();
+
+                String provider = pending.optString("provider", scheme.startsWith("com.googleusercontent.apps.") ? "gmail" : "outlook");
+                String clientId = pending.optString("clientId", "gmail".equals(provider) ? DEFAULT_GMAIL_CLIENT_ID : "");
+                String redirectUri = pending.optString("redirectUri", "gmail".equals(provider) ? DEFAULT_GMAIL_REDIRECT_URI : "");
+                String codeVerifier = pending.optString("codeVerifier", "");
+                String email = pending.optString("emailHint", "").trim();
+                String displayName = pending.optString("displayName", "").trim();
+
+                String tokenEndpoint = "gmail".equals(provider)
+                        ? "https://oauth2.googleapis.com/token"
+                        : "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+
+                StringBuilder form = new StringBuilder();
+                form.append("client_id=").append(URLEncoder.encode(clientId, "UTF-8"));
+                form.append("&grant_type=authorization_code");
+                form.append("&code=").append(URLEncoder.encode(code.trim(), "UTF-8"));
+                if (!redirectUri.isEmpty()) {
+                    form.append("&redirect_uri=").append(URLEncoder.encode(redirectUri, "UTF-8"));
+                }
+                if (!codeVerifier.isEmpty()) {
+                    form.append("&code_verifier=").append(URLEncoder.encode(codeVerifier, "UTF-8"));
+                }
+
+                JSONObject tokenJson = postFormUrlEncoded(tokenEndpoint, form.toString());
+                String accessToken = tokenJson.optString("access_token", "");
+                String refreshToken = tokenJson.optString("refresh_token", "");
+                long expiresInSec = tokenJson.optLong("expires_in", 3600L);
+
+                if (accessToken.isEmpty()) {
+                    String errDesc = tokenJson.optString("error_description", tokenJson.optString("error", "OAuth token exchange failed."));
+                    JSObject errEvt = new JSObject();
+                    errEvt.put("ok", false);
+                    errEvt.put("provider", provider);
+                    errEvt.put("reason", errDesc);
+                    notifyListeners("oauthSignInComplete", errEvt, true);
+                    return;
+                }
+
+                // Resolve authenticated email address from Gmail or Microsoft Graph if not provided
+                if (email.isEmpty()) {
+                    try {
+                        if ("gmail".equals(provider)) {
+                            JSONObject profile = httpJsonRequest("GET", "https://gmail.googleapis.com/gmail/v1/users/me/profile", accessToken, null);
+                            email = profile.optString("emailAddress", "").trim();
+                        } else if ("outlook".equals(provider)) {
+                            JSONObject me = httpJsonRequest("GET", "https://graph.microsoft.com/v1.0/me", accessToken, null);
+                            email = me.optString("mail", me.optString("userPrincipalName", "")).trim();
+                        }
+                    } catch (Exception ignored) {}
+                }
+                if (email.isEmpty()) {
+                    email = "gmail".equals(provider) ? "me@gmail.com" : "me@outlook.com";
+                }
+                if (displayName.isEmpty()) {
+                    displayName = email;
+                }
+
+                String accountId = provider + "-" + email.toLowerCase(Locale.ROOT);
+                JSONObject existing = readDecryptedAccountVault(accountId);
+                JSONObject vaultObj = existing != null ? existing : new JSONObject();
+                vaultObj.put("accountId", accountId);
+                vaultObj.put("provider", provider);
+                vaultObj.put("email", email);
+                vaultObj.put("displayName", displayName);
+                vaultObj.put("clientId", clientId);
+                vaultObj.put("redirectUri", redirectUri);
+                vaultObj.put("accessToken", accessToken);
+                if (!refreshToken.isEmpty()) {
+                    vaultObj.put("refreshToken", refreshToken);
+                }
+                vaultObj.put("expiresAtMs", System.currentTimeMillis() + (expiresInSec * 1000L));
+                vaultObj.put("updatedAtMs", System.currentTimeMillis());
+
+                writeEncryptedAccountVault(accountId, vaultObj);
+                getVaultPrefs().edit().remove(PENDING_OAUTH_KEY).commit();
+
+                // Persist non-secret account metadata into STATE_PREFS so it survives app restarts
+                try {
+                    SharedPreferences statePrefs = getStatePrefs();
+                    String rawMeta = statePrefs.getString("sierra_email_accounts_meta", "[]");
+                    JSONArray metaArr = new JSONArray(rawMeta != null && !rawMeta.isEmpty() ? rawMeta : "[]");
+                    JSONArray updatedArr = new JSONArray();
+                    for (int i = 0; i < metaArr.length(); i++) {
+                        JSONObject item = metaArr.optJSONObject(i);
+                        if (item != null && !accountId.equalsIgnoreCase(item.optString("id", ""))) {
+                            updatedArr.put(item);
+                        }
+                    }
+                    JSONObject newMeta = new JSONObject();
+                    newMeta.put("id", accountId);
+                    newMeta.put("provider", provider);
+                    newMeta.put("email", email);
+                    newMeta.put("displayName", displayName);
+                    newMeta.put("oauthClientId", clientId);
+                    newMeta.put("redirectUri", redirectUri);
+                    newMeta.put("connectedAt", System.currentTimeMillis());
+                    newMeta.put("enabled", true);
+                    updatedArr.put(newMeta);
+                    statePrefs.edit().putString("sierra_email_accounts_meta", updatedArr.toString()).commit();
+                } catch (Exception ignored) {}
+
+                JSObject evt = new JSObject();
+                evt.put("ok", true);
+                evt.put("accountId", accountId);
+                evt.put("provider", provider);
+                evt.put("email", email);
+                evt.put("displayName", displayName);
+                evt.put("clientId", clientId);
+                evt.put("redirectUri", redirectUri);
+                evt.put("storedInKeystore", true);
+                notifyListeners("oauthSignInComplete", evt, true);
+            } catch (Exception e) {
+                JSObject errEvt = new JSObject();
+                errEvt.put("ok", false);
+                errEvt.put("reason", "OAuth callback handling failed: " + e.getMessage());
+                notifyListeners("oauthSignInComplete", errEvt, true);
+            }
+        }).start();
     }
 
     /**
@@ -250,15 +527,23 @@ public class EmailPlugin extends Plugin {
         String code = call.getString("code", "").trim();
         String codeVerifier = call.getString("codeVerifier", "").trim();
 
-        if (accountId.isEmpty() || provider.isEmpty() || clientId.isEmpty() || code.isEmpty()) {
+        if (provider.isEmpty() || clientId.isEmpty() || code.isEmpty()) {
             JSObject err = new JSObject();
             err.put("ok", false);
-            err.put("reason", "accountId, provider, clientId, and authorization code are required.");
+            err.put("reason", "provider, clientId, and authorization code are required.");
             call.resolve(err);
             return;
         }
 
         try {
+            if (codeVerifier.isEmpty()) {
+                String encPending = getVaultPrefs().getString(PENDING_OAUTH_KEY, null);
+                if (encPending != null && !encPending.isEmpty()) {
+                    JSONObject pending = new JSONObject(decryptSecret(encPending));
+                    codeVerifier = pending.optString("codeVerifier", "");
+                }
+            }
+
             String tokenEndpoint = "gmail".equals(provider)
                     ? "https://oauth2.googleapis.com/token"
                     : "https://login.microsoftonline.com/common/oauth2/v2.0/token";
@@ -288,6 +573,21 @@ public class EmailPlugin extends Plugin {
                 return;
             }
 
+            if (email.isEmpty()) {
+                try {
+                    if ("gmail".equals(provider)) {
+                        JSONObject profile = httpJsonRequest("GET", "https://gmail.googleapis.com/gmail/v1/users/me/profile", accessToken, null);
+                        email = profile.optString("emailAddress", "").trim();
+                    } else if ("outlook".equals(provider)) {
+                        JSONObject me = httpJsonRequest("GET", "https://graph.microsoft.com/v1.0/me", accessToken, null);
+                        email = me.optString("mail", me.optString("userPrincipalName", "")).trim();
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (accountId.isEmpty() && !email.isEmpty()) {
+                accountId = provider + "-" + email.toLowerCase(Locale.ROOT);
+            }
+
             JSONObject existing = readDecryptedAccountVault(accountId);
             JSONObject vaultObj = existing != null ? existing : new JSONObject();
             vaultObj.put("accountId", accountId);
@@ -308,6 +608,7 @@ public class EmailPlugin extends Plugin {
             res.put("ok", true);
             res.put("accountId", accountId);
             res.put("provider", provider);
+            res.put("email", email);
             res.put("storedInKeystore", true);
             call.resolve(res);
         } catch (Exception e) {

@@ -82,6 +82,38 @@ export interface SierraEmailNativePlugin {
     codeVerifier?: string;
   }): Promise<{ ok: boolean; status?: string; reason?: string; accountId?: string; email?: string; keystoreBacked?: boolean }>;
 
+  startOAuthSignIn?(options: {
+    provider: 'gmail' | 'outlook';
+    clientId: string;
+    redirectUri?: string;
+    emailHint?: string;
+    displayName?: string;
+    scopes?: string[];
+  }): Promise<{
+    ok: boolean;
+    status?: string;
+    reason?: string;
+    authUrl?: string;
+    redirectUri?: string;
+    accountId?: string;
+    email?: string;
+  }>;
+
+  addListener?(
+    eventName: 'oauthSignInComplete',
+    listenerFunc: (event: {
+      ok: boolean;
+      provider: EmailProviderType;
+      accountId?: string;
+      email?: string;
+      displayName?: string;
+      clientId?: string;
+      redirectUri?: string;
+      storedInKeystore?: boolean;
+      reason?: string;
+    }) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+
   executeEmailAction(options: {
     accountId: string;
     action: 'list' | 'search' | 'read' | 'draft' | 'send' | 'delete';
@@ -669,6 +701,65 @@ export async function executeEmailToolCall(
   }
 }
 
+export const DEFAULT_GMAIL_OAUTH_CLIENT_ID =
+  (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_GOOGLE_GMAIL_CLIENT_ID) ||
+  '1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl.apps.googleusercontent.com';
+
+/**
+ * Derives the standard Google Android OAuth 2.0 reverse-client-ID redirect URI:
+ * `<PREFIX>.apps.googleusercontent.com` -> `com.googleusercontent.apps.<PREFIX>:/oauth2redirect`
+ */
+export function deriveGoogleAndroidRedirectUri(clientId?: string): string {
+  const clean = (clientId || DEFAULT_GMAIL_OAUTH_CLIENT_ID).trim();
+  const suffix = '.apps.googleusercontent.com';
+  if (clean.toLowerCase().endsWith(suffix)) {
+    const prefix = clean.slice(0, clean.length - suffix.length);
+    if (prefix) {
+      return `com.googleusercontent.apps.${prefix}:/oauth2redirect`;
+    }
+  }
+  return 'com.sierra.omniagent:/oauth2redirect';
+}
+
+export const DEFAULT_GMAIL_REDIRECT_URI = deriveGoogleAndroidRedirectUri(DEFAULT_GMAIL_OAUTH_CLIENT_ID);
+
+/**
+ * Parses a downloaded Google Cloud OAuth credentials JSON file (`installed` or `web`)
+ * and returns the clientId and appropriate Android redirectUri.
+ */
+export function parseGoogleCredentialsJson(rawJson: string): {
+  ok: boolean;
+  clientId?: string;
+  redirectUri?: string;
+  projectId?: string;
+  reason?: string;
+} {
+  try {
+    const parsed = JSON.parse(rawJson);
+    const block = parsed?.installed || parsed?.web || parsed;
+    const clientId = typeof block?.client_id === 'string' ? block.client_id.trim() : '';
+    if (!clientId) {
+      return {
+        ok: false,
+        reason: 'Could not find "client_id" in the Google credentials JSON file.',
+      };
+    }
+    const redirectUri = deriveGoogleAndroidRedirectUri(clientId);
+    const projectId = typeof block?.project_id === 'string' ? block.project_id.trim() : undefined;
+    return {
+      ok: true,
+      clientId,
+      redirectUri,
+      projectId,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      reason: `Invalid JSON file: ${err?.message || 'parse error'}`,
+    };
+  }
+}
+
 /**
  * Exact personal-account OAuth & App Password setup guides for Gmail, Outlook, and Yahoo.
  */
@@ -676,18 +767,16 @@ export const EMAIL_PROVIDER_SETUP_GUIDES = {
   gmail: {
     title: 'Gmail (Google Cloud OAuth 2.0 — Testing Mode)',
     scopes: [
-      'https://www.googleapis.com/auth/gmail.readonly',
-      'https://www.googleapis.com/auth/gmail.compose',
       'https://www.googleapis.com/auth/gmail.modify',
+      'https://www.googleapis.com/auth/gmail.send',
     ],
-    redirectUri: 'com.sierra.omniagent:/oauth2redirect',
+    defaultClientId: DEFAULT_GMAIL_OAUTH_CLIENT_ID,
+    redirectUri: DEFAULT_GMAIL_REDIRECT_URI,
     steps: [
-      '1. Open Google Cloud Console (https://console.cloud.google.com/) -> APIs & Services -> Library, and enable the "Gmail API".',
-      '2. Go to APIs & Services -> OAuth consent screen: choose "External", set Publishing status to "Testing" (Personal app mode), and add your personal Gmail address under "Test users".',
-      '3. Under Data Access / Scopes, add: gmail.readonly, gmail.compose, and gmail.modify.',
-      '4. Go to APIs & Services -> Credentials -> Create Credentials -> OAuth client ID.',
-      '5. For Android/PKCE: choose "Android" (Package name: com.sierra.omniagent, SHA-1 from your debug/release keystore) or "Web application" / "iOS" with Redirect URI com.sierra.omniagent:/oauth2redirect (or http://localhost:3000/oauth/callback when testing locally).',
-      '6. Paste your Client ID and OAuth Authorization Code (or initial Access + Refresh token) below. Tokens are saved directly into Android Keystore and never written to localStorage.',
+      '1. Android OAuth Client ID is pre-configured: 1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl.apps.googleusercontent.com (package: com.sierra.omniagent).',
+      '2. Scopes used: gmail.modify (read, search, draft, trash) and gmail.send (send emails).',
+      '3. Ensure your Gmail address is added under "Test users" in Google Cloud Console -> OAuth consent screen (External / Testing mode).',
+      '4. Tap "Sign in with Google (Gmail)" below to launch the on-device PKCE flow. Google redirects back to the app and stores your OAuth tokens directly in Android Keystore.',
     ],
   },
   outlook: {
@@ -720,16 +809,67 @@ export function buildOAuthAuthorizeUrl(params: {
   clientId: string;
   redirectUri: string;
   loginHint?: string;
+  codeChallenge?: string;
 }): string {
-  const clientId = encodeURIComponent(params.clientId.trim());
-  const redirectUri = encodeURIComponent(params.redirectUri.trim());
+  const rawClientId = params.clientId.trim() || (params.provider === 'gmail' ? DEFAULT_GMAIL_OAUTH_CLIENT_ID : '');
+  const rawRedirectUri =
+    params.redirectUri.trim() ||
+    (params.provider === 'gmail'
+      ? deriveGoogleAndroidRedirectUri(rawClientId)
+      : EMAIL_PROVIDER_SETUP_GUIDES.outlook.redirectUri);
+
+  const clientId = encodeURIComponent(rawClientId);
+  const redirectUri = encodeURIComponent(rawRedirectUri);
   const hint = params.loginHint ? `&login_hint=${encodeURIComponent(params.loginHint.trim())}` : '';
+  const pkce = params.codeChallenge
+    ? `&code_challenge=${encodeURIComponent(params.codeChallenge)}&code_challenge_method=S256`
+    : '';
 
   if (params.provider === 'gmail') {
     const scope = encodeURIComponent(EMAIL_PROVIDER_SETUP_GUIDES.gmail.scopes.join(' '));
-    return `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${redirectUri}&response_type=code&access_type=offline&prompt=consent&scope=${scope}${hint}`;
+    return `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${redirectUri}&response_type=code&access_type=offline&prompt=consent&scope=${scope}${hint}${pkce}`;
   }
 
   const scope = encodeURIComponent(EMAIL_PROVIDER_SETUP_GUIDES.outlook.scopes.join(' '));
-  return `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=${clientId}&redirect_uri=${redirectUri}&response_type=code&response_mode=query&scope=${scope}${hint}`;
+  return `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=${clientId}&redirect_uri=${redirectUri}&response_type=code&response_mode=query&scope=${scope}${hint}${pkce}`;
+}
+
+/**
+ * Initiates the native on-device PKCE OAuth 2.0 flow via SierraEmail plugin.
+ * On Android, generates code_verifier/code_challenge in Java, launches the system browser,
+ * intercepts the custom-scheme redirect in MainActivity -> EmailPlugin.handleOnNewIntent,
+ * exchanges the authorization code at https://oauth2.googleapis.com/token, stores tokens in
+ * Android Keystore, and emits `oauthSignInComplete`.
+ */
+export async function startNativeGmailOAuthSignIn(options?: {
+  clientId?: string;
+  redirectUri?: string;
+  emailHint?: string;
+  displayName?: string;
+}): Promise<{ ok: boolean; status?: string; reason?: string; authUrl?: string; redirectUri?: string }> {
+  const clientId = (options?.clientId || DEFAULT_GMAIL_OAUTH_CLIENT_ID).trim();
+  const redirectUri = (options?.redirectUri || deriveGoogleAndroidRedirectUri(clientId)).trim();
+  const plugin = getSierraEmailPlugin();
+
+  if (typeof plugin.startOAuthSignIn === 'function' && (Boolean(testEmailPluginOverride) || Capacitor.getPlatform() === 'android')) {
+    return await plugin.startOAuthSignIn({
+      provider: 'gmail',
+      clientId,
+      redirectUri,
+      emailHint: options?.emailHint?.trim() || undefined,
+      displayName: options?.displayName?.trim() || undefined,
+      scopes: [...EMAIL_PROVIDER_SETUP_GUIDES.gmail.scopes],
+    });
+  }
+
+  const authUrl = buildOAuthAuthorizeUrl({
+    provider: 'gmail',
+    clientId,
+    redirectUri,
+    loginHint: options?.emailHint,
+  });
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    window.open(authUrl, '_blank', 'noopener,noreferrer');
+  }
+  return { ok: true, status: 'browser_opened', authUrl, redirectUri };
 }
