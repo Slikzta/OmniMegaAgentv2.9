@@ -186,14 +186,17 @@ public class LocalVoiceEngine {
         this.ttsEngineType = ttsEngine != null ? ttsEngine : "piper";
         this.chatTemplate = template != null ? template : "llama3";
 
-        if (llmFile == null || !llmFile.exists() || llmFile.length() < 24) {
-            throw new IllegalArgumentException("LLM GGUF file is missing or incomplete: " + (llmFile != null ? llmFile.getName() : "null"));
+        if (llmFile == null || !llmFile.exists() || llmFile.length() < 24 || llmFile.getName().endsWith(".bad") || llmFile.getName().endsWith(".part")) {
+            throw new IllegalArgumentException("LLM GGUF file is missing, incomplete, or quarantined (.bad): " + (llmFile != null ? llmFile.getName() : "null"));
         }
-        if (whisperFile == null || !whisperFile.exists() || whisperFile.length() < 32) {
-            throw new IllegalArgumentException("Whisper GGML file is missing or incomplete: " + (whisperFile != null ? whisperFile.getName() : "null"));
+        if (whisperFile == null || !whisperFile.exists() || whisperFile.length() < 32 || whisperFile.getName().endsWith(".bad") || whisperFile.getName().endsWith(".part")) {
+            throw new IllegalArgumentException("Whisper GGML file is missing, incomplete, or quarantined (.bad): " + (whisperFile != null ? whisperFile.getName() : "null"));
         }
-        if (vadFile == null || !vadFile.exists() || vadFile.length() < 128) {
-            throw new IllegalArgumentException("Silero VAD ONNX file is missing or incomplete: " + (vadFile != null ? vadFile.getName() : "null"));
+        if (vadFile == null || !vadFile.exists() || vadFile.length() < 128 || vadFile.getName().endsWith(".bad") || vadFile.getName().endsWith(".part")) {
+            throw new IllegalArgumentException("Silero VAD ONNX file is missing, incomplete, or quarantined (.bad): " + (vadFile != null ? vadFile.getName() : "null"));
+        }
+        if (piperFile != null && (piperFile.getName().endsWith(".bad") || piperFile.getName().endsWith(".part"))) {
+            throw new IllegalArgumentException("Piper TTS ONNX file is quarantined (.bad): " + piperFile.getName());
         }
 
         // Check available device memory before mapping multi-GB GGUF weights

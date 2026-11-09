@@ -161,7 +161,8 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
 
                 File finalFile = new File(dir, filename);
                 File partFile = new File(dir, filename + ".part");
-                boolean downloaded = finalFile.exists() && finalFile.length() > 0;
+                File badFile = new File(dir, filename + ".bad");
+                boolean downloaded = !filename.endsWith(".bad") && finalFile.exists() && finalFile.length() > 0;
                 long partialBytes = downloaded ? finalFile.length() : (partFile.exists() ? partFile.length() : 0L);
 
                 JSObject st = new JSObject();
@@ -170,6 +171,7 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                 st.put("downloaded", downloaded);
                 st.put("partialBytes", partialBytes);
                 st.put("sizeBytes", downloaded ? finalFile.length() : expectedSize);
+                st.put("hasBadFile", badFile.exists());
                 if (downloaded) {
                     st.put("path", finalFile.getAbsolutePath());
                 }
@@ -193,7 +195,8 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         final String filename = call.getString("filename", "").trim();
         final String downloadUrl = call.getString("downloadUrl", "").trim();
         final long expectedSizeBytes = call.getLong("expectedSizeBytes", 0L) != null ? call.getLong("expectedSizeBytes", 0L) : 0L;
-        final String expectedSha256 = call.getString("expectedSha256", "").trim().toLowerCase(Locale.ROOT);
+        final String rawSha = call.getString("expectedSha256", "");
+        final String expectedSha256 = rawSha != null ? rawSha.trim().toLowerCase(Locale.ROOT) : "";
 
         if (modelId.isEmpty() || filename.isEmpty() || downloadUrl.isEmpty()) {
             JSObject err = new JSObject();
@@ -210,22 +213,47 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
             File dir = getModelsDir();
             File finalFile = new File(dir, filename);
             File partFile = new File(dir, filename + ".part");
+            File badFile = new File(dir, filename + ".bad");
 
             try {
-                // If already downloaded and checksum matches, return immediately
+                // If already downloaded and checksum/size matches, return immediately
                 if (finalFile.exists() && finalFile.length() > 0) {
-                    if (expectedSha256.isEmpty() || computeFileSha256(finalFile).equalsIgnoreCase(expectedSha256)) {
+                    if (expectedSha256.length() == 64) {
+                        String existingSha = computeFileSha256(finalFile);
+                        if (existingSha.equalsIgnoreCase(expectedSha256)) {
+                            JSObject done = new JSObject();
+                            done.put("ok", true);
+                            done.put("modelId", modelId);
+                            done.put("state", "downloaded");
+                            done.put("downloadedBytes", finalFile.length());
+                            done.put("sha256Verified", true);
+                            done.put("checksumUnverified", false);
+                            done.put("path", finalFile.getAbsolutePath());
+                            call.resolve(done);
+                            return;
+                        } else {
+                            if (badFile.exists()) {
+                                badFile.delete();
+                            }
+                            finalFile.renameTo(badFile);
+                        }
+                    } else if (expectedSizeBytes <= 0 || finalFile.length() == expectedSizeBytes) {
+                        Log.w(TAG, "checksum unverified for existing " + filename + " (verified by byte size: " + finalFile.length() + ")");
                         JSObject done = new JSObject();
                         done.put("ok", true);
                         done.put("modelId", modelId);
                         done.put("state", "downloaded");
                         done.put("downloadedBytes", finalFile.length());
-                        done.put("sha256Verified", true);
+                        done.put("sha256Verified", false);
+                        done.put("checksumUnverified", true);
                         done.put("path", finalFile.getAbsolutePath());
                         call.resolve(done);
                         return;
                     } else {
-                        finalFile.delete();
+                        if (badFile.exists()) {
+                            badFile.delete();
+                        }
+                        finalFile.renameTo(badFile);
                     }
                 }
 
@@ -235,6 +263,7 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                 conn.setReadTimeout(30000);
                 conn.setInstanceFollowRedirects(true);
                 conn.setRequestProperty("User-Agent", "SierraOmniAgent/2.9 (Android)");
+                conn.setRequestProperty("Accept-Encoding", "identity");
                 if (existingBytes > 0) {
                     conn.setRequestProperty("Range", "bytes=" + existingBytes + "-");
                 }
@@ -288,21 +317,62 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                     out.flush();
                 }
 
-                // Verify SHA-256 checksum if expectedSha256 is provided (64 hex chars)
+                // Verify SHA-256 checksum if expectedSha256 is provided (64 hex chars);
+                // otherwise verify by exact byte size only and log "checksum unverified".
+                boolean sha256Verified = false;
+                boolean checksumUnverified = false;
                 if (expectedSha256.length() == 64) {
                     String actualSha256 = computeFileSha256(partFile);
                     if (!actualSha256.equalsIgnoreCase(expectedSha256)) {
-                        partFile.delete();
+                        if (badFile.exists()) {
+                            badFile.delete();
+                        }
+                        partFile.renameTo(badFile);
+                        String fullReason = "SHA-256 checksum mismatch for " + filename
+                                + ": expected " + expectedSha256
+                                + ", got " + actualSha256
+                                + " (kept as " + badFile.getName() + ")";
+                        Log.e(TAG, fullReason);
                         JSObject mismatch = new JSObject();
                         mismatch.put("ok", false);
                         mismatch.put("modelId", modelId);
                         mismatch.put("state", "error");
                         mismatch.put("downloadedBytes", 0);
                         mismatch.put("sha256Verified", false);
-                        mismatch.put("reason", "SHA-256 checksum mismatch (expected " + expectedSha256.substring(0, 12) + "..., got " + actualSha256.substring(0, 12) + "...)");
+                        mismatch.put("expectedSha256", expectedSha256);
+                        mismatch.put("actualSha256", actualSha256);
+                        mismatch.put("badFilePath", badFile.getAbsolutePath());
+                        mismatch.put("reason", fullReason);
                         call.resolve(mismatch);
                         return;
                     }
+                    sha256Verified = true;
+                } else {
+                    long actualLen = partFile.length();
+                    if (expectedSizeBytes > 0 && actualLen != expectedSizeBytes) {
+                        if (badFile.exists()) {
+                            badFile.delete();
+                        }
+                        partFile.renameTo(badFile);
+                        String sizeReason = "Exact byte size mismatch for " + filename
+                                + ": expected " + expectedSizeBytes
+                                + " bytes, got " + actualLen
+                                + " bytes (kept as " + badFile.getName() + ")";
+                        Log.e(TAG, sizeReason);
+                        JSObject sizeMismatch = new JSObject();
+                        sizeMismatch.put("ok", false);
+                        sizeMismatch.put("modelId", modelId);
+                        sizeMismatch.put("state", "error");
+                        sizeMismatch.put("downloadedBytes", 0);
+                        sizeMismatch.put("sha256Verified", false);
+                        sizeMismatch.put("checksumUnverified", true);
+                        sizeMismatch.put("badFilePath", badFile.getAbsolutePath());
+                        sizeMismatch.put("reason", sizeReason);
+                        call.resolve(sizeMismatch);
+                        return;
+                    }
+                    checksumUnverified = true;
+                    Log.w(TAG, "checksum unverified for " + filename + " (verified by exact byte size: " + actualLen + " bytes)");
                 }
 
                 if (finalFile.exists()) {
@@ -317,7 +387,8 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                 res.put("modelId", modelId);
                 res.put("state", "downloaded");
                 res.put("downloadedBytes", finalFile.length());
-                res.put("sha256Verified", true);
+                res.put("sha256Verified", sha256Verified);
+                res.put("checksumUnverified", checksumUnverified);
                 res.put("path", finalFile.getAbsolutePath());
                 call.resolve(res);
             } catch (Exception e) {
@@ -363,7 +434,10 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         long freedBytes = 0L;
         if (files != null) {
             for (File f : files) {
-                if (targetFilename.isEmpty() || f.getName().equals(targetFilename) || f.getName().equals(targetFilename + ".part")) {
+                if (targetFilename.isEmpty()
+                        || f.getName().equals(targetFilename)
+                        || f.getName().equals(targetFilename + ".part")
+                        || f.getName().equals(targetFilename + ".bad")) {
                     long len = f.length();
                     if (f.delete()) {
                         deletedCount++;
@@ -390,6 +464,12 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
 
         downloadExecutor.submit(() -> {
             try {
+                if (llmFilename.endsWith(".bad")
+                        || whisperFilename.endsWith(".bad")
+                        || vadFilename.endsWith(".bad")
+                        || piperFilename.endsWith(".bad")) {
+                    throw new IllegalArgumentException("Refusing to load quarantined .bad model file.");
+                }
                 File dir = getModelsDir();
                 File llmFile = new File(dir, llmFilename);
                 File whisperFile = new File(dir, whisperFilename);

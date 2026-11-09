@@ -7,6 +7,7 @@ import {
   type PersonaId,
   type ContentMode,
 } from './persona';
+import { addDebugLog } from './debugLogStore';
 
 export type LiveVoiceProviderId = 'gemini' | 'local';
 export type LocalLlmPresetId = 'small' | 'default' | 'large' | 'custom';
@@ -41,7 +42,7 @@ export interface LocalModelArtifactSpec {
   filename: string;
   downloadUrl: string;
   sizeBytes: number;
-  sha256: string;
+  sha256: string | null;
   license: string;
   quantization?: string;
   chatTemplate?: LocalChatTemplateId;
@@ -93,7 +94,7 @@ export const LOCAL_LLM_MODELS: Record<Exclude<LocalLlmPresetId, 'custom'>, Local
     downloadUrl:
       'https://huggingface.co/mradermacher/Qwen2.5-1.5B-Instruct-abliterated-GGUF/resolve/main/Qwen2.5-1.5B-Instruct-abliterated.Q4_K_M.gguf',
     sizeBytes: 986049088,
-    sha256: '7d333d149df445ed7b2f380d89132313a1e9dfb95bf2ed50371b7be636caab35',
+    sha256: '59aa9f44bde5349dbe292d7024d197db605f422b8baf65f3246a59abbde4e8e9',
     license: 'Apache-2.0',
     quantization: 'Q4_K_M',
     chatTemplate: 'chatml',
@@ -108,7 +109,7 @@ export const LOCAL_LLM_MODELS: Record<Exclude<LocalLlmPresetId, 'custom'>, Local
     downloadUrl:
       'https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-uncensored-GGUF/resolve/main/Llama-3.2-3B-Instruct-uncensored-Q4_K_M.gguf',
     sizeBytes: 2241003904,
-    sha256: '05f0b588b83867e8bf679823707b50dd90dbf473c5d72a402e69e3486acf979e',
+    sha256: '80f532552e3d56e366226f428395de8285a671f2da1d5fd68563741181b77a95',
     license: 'Llama 3.2 Community License',
     quantization: 'Q4_K_M',
     chatTemplate: 'llama3',
@@ -123,7 +124,7 @@ export const LOCAL_LLM_MODELS: Record<Exclude<LocalLlmPresetId, 'custom'>, Local
     downloadUrl:
       'https://huggingface.co/bartowski/Dolphin3.0-Llama3.1-8B-GGUF/resolve/main/Dolphin3.0-Llama3.1-8B-Q4_K_M.gguf',
     sizeBytes: 4920749472,
-    sha256: 'e6f89a9c8fd8d8871fd0f6cad084c9c525e467d183304f67b240646c8a90ce10',
+    sha256: '268390e07edd407ad93ea21a868b7ae995b5950e01cad0db9e1802ae5049d405',
     license: 'Llama 3.1 Community License',
     quantization: 'Q4_K_M',
     chatTemplate: 'chatml',
@@ -169,7 +170,7 @@ export const LOCAL_SILERO_VAD_MODEL: LocalModelArtifactSpec = {
   filename: 'silero_vad.onnx',
   downloadUrl: 'https://huggingface.co/onnx-community/silero-vad/resolve/main/onnx/model.onnx',
   sizeBytes: 2243022,
-  sha256: '49debb1ef3ceecc1fa5eed0fa9fb6cbdd1dbcf3adef2cefbd9fbccfcceceee00',
+  sha256: 'a4a068cd6cf1ea8355b84327595838ca748ec29a25bc91fc82e6c299ccdc5808',
   license: 'MIT',
 };
 
@@ -183,7 +184,7 @@ export const LOCAL_PIPER_VOICE_MODEL: LocalModelArtifactSpec = {
   downloadUrl:
     'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx',
   sizeBytes: 63201294,
-  sha256: 'a9fc3fc9fa3d2e4c735f092fb42e09d4d2c79a4ee2c3ebba1dbfb2aa69c0d8d4',
+  sha256: '5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f',
   license: 'MIT',
 };
 
@@ -197,7 +198,7 @@ export const LOCAL_PIPER_VOICE_CONFIG: LocalModelArtifactSpec = {
   downloadUrl:
     'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json',
   sizeBytes: 4885,
-  sha256: 'c3fb9ca16acbd8c8fb21d95cefa6bc7ea39e8d3e23f78b4b41e5ca6a8fc30b31',
+  sha256: 'efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0',
   license: 'MIT',
 };
 
@@ -289,8 +290,8 @@ export function getActiveLlmArtifactSpec(settings: LocalVoiceSettings): LocalMod
       repoUrl: url,
       filename: derivedFilename.endsWith('.gguf') ? derivedFilename : `${derivedFilename}.gguf`,
       downloadUrl: url,
-      sizeBytes: 2000000000,
-      sha256: '',
+      sizeBytes: 0,
+      sha256: null,
       license: 'Custom',
       quantization: 'GGUF',
       chatTemplate: settings.customChatTemplate || 'chatml',
@@ -904,6 +905,10 @@ export interface DownloadEntryProgress {
   totalBytes: number;
   retryCount: number;
   sha256Verified: boolean;
+  checksumUnverified?: boolean;
+  expectedSha256?: string | null;
+  actualSha256?: string;
+  badFilePath?: string;
   error?: string;
 }
 
@@ -1024,19 +1029,60 @@ export class LocalModelDownloadManager {
     };
   }
 
-  public verifyAndComplete(modelId: string, actualSha256: string): boolean {
+  public verifyAndComplete(modelId: string, actualSha256: string | null, actualSizeBytes?: number): boolean {
     const st = this.getState(modelId);
     const spec = LOCAL_MODEL_CATALOG[modelId];
-    const expected = (spec?.sha256 || '').trim().toLowerCase();
-    const actual = (actualSha256 || '').trim().toLowerCase();
+    const filename = spec?.filename || modelId;
+    const expectedSize = spec?.sizeBytes || st.totalBytes || 0;
+    const observedSize = actualSizeBytes ?? st.downloadedBytes;
+    const expected = spec?.sha256 ? spec.sha256.trim().toLowerCase() : null;
+    const actual = actualSha256 ? actualSha256.trim().toLowerCase() : '';
 
-    if (expected && actual !== expected) {
+    // If hash is null / unconfirmed, verify by exact byte size only and log "checksum unverified"
+    if (!expected) {
+      if (expectedSize > 0 && observedSize !== expectedSize) {
+        const badPath = `${filename}.bad`;
+        const sizeErr = `Exact byte size mismatch for ${filename}: expected ${expectedSize} bytes, got ${observedSize} bytes (kept as ${badPath})`;
+        addDebugLog('LocalDownload:SizeMismatch', sizeErr);
+        this.states[modelId] = {
+          ...st,
+          status: 'error',
+          downloadedBytes: 0,
+          sha256Verified: false,
+          checksumUnverified: true,
+          badFilePath: badPath,
+          error: sizeErr,
+        };
+        return false;
+      }
+      addDebugLog(
+        'LocalDownload:ChecksumUnverified',
+        `checksum unverified for ${filename} (verified by exact byte size: ${observedSize} bytes)`,
+      );
+      this.states[modelId] = {
+        ...st,
+        status: 'ready',
+        downloadedBytes: expectedSize || observedSize,
+        sha256Verified: false,
+        checksumUnverified: true,
+        error: undefined,
+      };
+      return true;
+    }
+
+    if (actual !== expected) {
+      const badPath = `${filename}.bad`;
+      const fullErr = `SHA-256 checksum mismatch for ${filename}: expected ${expected}, got ${actual} (kept as ${badPath})`;
+      addDebugLog('LocalDownload:HashMismatch', fullErr);
       this.states[modelId] = {
         ...st,
         status: 'error',
         downloadedBytes: 0,
         sha256Verified: false,
-        error: `SHA-256 checksum mismatch for ${spec?.filename || modelId}`,
+        expectedSha256: expected,
+        actualSha256: actual,
+        badFilePath: badPath,
+        error: fullErr,
       };
       return false;
     }
@@ -1046,6 +1092,9 @@ export class LocalModelDownloadManager {
       status: 'ready',
       downloadedBytes: st.totalBytes || st.downloadedBytes,
       sha256Verified: true,
+      checksumUnverified: false,
+      expectedSha256: expected,
+      actualSha256: actual,
       error: undefined,
     };
     return true;
@@ -1061,6 +1110,8 @@ export class LocalModelDownloadManager {
         totalBytes: spec?.sizeBytes || 0,
         retryCount: 0,
         sha256Verified: false,
+        checksumUnverified: false,
+        badFilePath: undefined,
         error: undefined,
       };
     }
@@ -1333,7 +1384,7 @@ export interface SierraLocalVoicePluginInterface {
     modelsDirPath?: string;
   }>;
   getModelsStatus(options: {
-    models: Array<{ id: string; filename: string; sizeBytes: number; sha256: string }>;
+    models: Array<{ id: string; filename: string; sizeBytes: number; sha256: string | null }>;
   }): Promise<{
     ok: boolean;
     models: Record<
@@ -1343,6 +1394,7 @@ export interface SierraLocalVoicePluginInterface {
         partialBytes: number;
         sizeBytes: number;
         path?: string;
+        hasBadFile?: boolean;
       }
     >;
   }>;
@@ -1351,11 +1403,16 @@ export interface SierraLocalVoicePluginInterface {
     filename: string;
     downloadUrl: string;
     expectedSizeBytes: number;
-    expectedSha256: string;
+    expectedSha256: string | null;
   }): Promise<{
     ok: boolean;
     state: LocalModelDownloadItemState;
     downloadedBytes: number;
+    sha256Verified?: boolean;
+    checksumUnverified?: boolean;
+    expectedSha256?: string;
+    actualSha256?: string;
+    badFilePath?: string;
     reason?: string;
   }>;
   pauseDownload(options: { modelId: string }): Promise<{ ok: boolean }>;

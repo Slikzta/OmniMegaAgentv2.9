@@ -4950,11 +4950,50 @@ test("Test 62: Local (On-Phone) Voice Engine — Sentence Splitter, Turn/Barge-I
   });
 
   // Simulate remaining bytes + SHA-256 mismatch first, then valid SHA-256
+  const { getDebugLogs } = await import("../src/lib/debugLogStore");
+  assert.strictEqual(
+    LOCAL_MODEL_CATALOG["llm-small-qwen2.5-1.5b"].sha256,
+    "59aa9f44bde5349dbe292d7024d197db605f422b8baf65f3246a59abbde4e8e9"
+  );
+  assert.strictEqual(
+    LOCAL_MODEL_CATALOG["llm-default-llama3.2-3b"].sha256,
+    "80f532552e3d56e366226f428395de8285a671f2da1d5fd68563741181b77a95"
+  );
+  assert.strictEqual(
+    LOCAL_MODEL_CATALOG["llm-large-dolphin3-8b"].sha256,
+    "268390e07edd407ad93ea21a868b7ae995b5950e01cad0db9e1802ae5049d405"
+  );
+  assert.strictEqual(
+    LOCAL_MODEL_CATALOG["vad-silero"].sha256,
+    "a4a068cd6cf1ea8355b84327595838ca748ec29a25bc91fc82e6c299ccdc5808"
+  );
+  assert.strictEqual(
+    LOCAL_MODEL_CATALOG["tts-piper-lessac-en"].sha256,
+    "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f"
+  );
+  assert.strictEqual(
+    LOCAL_MODEL_CATALOG["tts-piper-lessac-config"].sha256,
+    "efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0"
+  );
+
   dm.onChunkReceived("vad-silero", vadSpec.sizeBytes - 1_000_000);
-  const badVerify = dm.verifyAndComplete("vad-silero", "0000000000000000000000000000000000000000000000000000000000000000");
+  const wrongSha = "0000000000000000000000000000000000000000000000000000000000000000";
+  const badVerify = dm.verifyAndComplete("vad-silero", wrongSha);
   assert.strictEqual(badVerify, false, "Mismatched SHA-256 must fail verification");
-  assert.strictEqual(dm.getState("vad-silero").status, "error");
-  assert.strictEqual(dm.getState("vad-silero").downloadedBytes, 0, "Corrupted file must reset byte offset to 0");
+  const errState = dm.getState("vad-silero");
+  assert.strictEqual(errState.status, "error");
+  assert.strictEqual(errState.downloadedBytes, 0, "Corrupted file must reset byte offset to 0");
+  assert.strictEqual(errState.badFilePath, "silero_vad.onnx.bad", "Mismatched file must be kept as .bad");
+  assert.ok(
+    errState.error?.includes(vadSpec.sha256!) && errState.error?.includes(wrongSha),
+    "Error must include full expected and actual SHA-256 hashes"
+  );
+  assert.ok(
+    getDebugLogs().some(
+      (l) => l.detail.includes(vadSpec.sha256!) && l.detail.includes(wrongSha) && l.detail.includes("silero_vad.onnx.bad")
+    ),
+    "Persistent debug log must record full expected and actual SHA-256 hashes and .bad filename"
+  );
 
   // Retry after error increments retryCount
   const retryInfo = dm.retry("vad-silero");
@@ -4963,6 +5002,16 @@ test("Test 62: Local (On-Phone) Voice Engine — Sentence Splitter, Turn/Barge-I
   const goodVerify = dm.verifyAndComplete("vad-silero", vadSpec.sha256);
   assert.strictEqual(goodVerify, true, "Matching SHA-256 must mark model ready");
   assert.strictEqual(dm.getState("vad-silero").status, "ready");
+
+  // Null-hash entry verifies by exact byte size only and logs "checksum unverified"
+  dm.onChunkReceived("custom-unverified-entry", 12345, 12345);
+  const unverifiedOk = dm.verifyAndComplete("custom-unverified-entry", null, 12345);
+  assert.strictEqual(unverifiedOk, true, "Null-hash entry with matching byte size must succeed");
+  assert.strictEqual(dm.getState("custom-unverified-entry").checksumUnverified, true);
+  assert.ok(
+    getDebugLogs().some((l) => l.detail.includes("checksum unverified")),
+    "Must log 'checksum unverified' warning when sha256 is null"
+  );
 
   // Delete all models resets state to not_downloaded
   dm.deleteAll();

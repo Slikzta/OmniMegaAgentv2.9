@@ -246,10 +246,18 @@ export function LocalVoiceSettingsCard({
     });
 
     if (res.ok && res.state === 'downloaded') {
-      addDebugLog(
-        'LocalDownload:Verified',
-        `Completed & SHA-256 verified ${spec.filename} (${formatBytesHuman(res.downloadedBytes)})`,
-      );
+      const isUnverified = Boolean(res.checksumUnverified || !spec.sha256);
+      if (isUnverified) {
+        addDebugLog(
+          'LocalDownload:ChecksumUnverified',
+          `checksum unverified for ${spec.filename} (verified by exact byte size: ${res.downloadedBytes || spec.sizeBytes} bytes)`,
+        );
+      } else {
+        addDebugLog(
+          'LocalDownload:Verified',
+          `Completed & SHA-256 verified ${spec.filename} (${formatBytesHuman(res.downloadedBytes)} | sha256=${spec.sha256})`,
+        );
+      }
       setModelsState((prev) => ({
         ...prev,
         [spec.id]: {
@@ -257,7 +265,7 @@ export function LocalVoiceSettingsCard({
           state: 'downloaded',
           downloadedBytes: res.downloadedBytes || spec.sizeBytes,
           totalBytes: spec.sizeBytes,
-          sha256Verified: true,
+          sha256Verified: !isUnverified,
           error: undefined,
         },
       }));
@@ -279,7 +287,10 @@ export function LocalVoiceSettingsCard({
       return false;
     }
 
-    const errMsg = res.reason || 'Download failed';
+    const errMsg =
+      res.expectedSha256 && res.actualSha256
+        ? `SHA-256 mismatch for ${spec.filename}: expected ${res.expectedSha256}, got ${res.actualSha256}${res.badFilePath ? ` (kept as ${res.badFilePath})` : ''}`
+        : res.reason || 'Download failed';
     addDebugLog('LocalDownload:Error', `${spec.filename} failed: ${errMsg}`);
     setModelsState((prev) => ({
       ...prev,
@@ -311,7 +322,7 @@ export function LocalVoiceSettingsCard({
         const ok = await downloadSingleSpec(spec);
         if (!ok) {
           allSucceeded = false;
-          break;
+          // Continue with the remaining items even when one fails
         }
       }
       if (allSucceeded) {
@@ -717,7 +728,14 @@ export function LocalVoiceSettingsCard({
                   </div>
                 )}
 
-                {row.error && <div className="text-[11px] text-red-400 font-mono">{row.error}</div>}
+                {row.error && (
+                  <div
+                    data-testid={`local-model-error-${spec.id}`}
+                    className="text-[11px] text-red-400 font-mono break-all whitespace-pre-wrap"
+                  >
+                    {row.error}
+                  </div>
+                )}
               </div>
             );
           })}
