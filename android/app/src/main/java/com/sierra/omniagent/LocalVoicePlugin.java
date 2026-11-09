@@ -449,9 +449,8 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         try {
             // Start Foreground Service so local inference & mic capture survive screen-off
             Intent serviceIntent = new Intent(getContext(), SierraVoiceForegroundService.class);
-            serviceIntent.setAction(SierraVoiceForegroundService.ACTION_START_OR_UPDATE);
-            serviceIntent.putExtra(SierraVoiceForegroundService.EXTRA_MODE, SierraVoiceForegroundService.MODE_ACTIVE_LIVE);
-            serviceIntent.putExtra(SierraVoiceForegroundService.EXTRA_IDENTITY, "Sierra Local");
+            serviceIntent.setAction(SierraVoiceForegroundService.ACTION_START_LIVE);
+            serviceIntent.putExtra("start_native_audio", false);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 getContext().startForegroundService(serviceIntent);
             } else {
@@ -490,7 +489,7 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         }
         try {
             Intent stopIntent = new Intent(getContext(), SierraVoiceForegroundService.class);
-            stopIntent.setAction(SierraVoiceForegroundService.ACTION_STOP);
+            stopIntent.setAction(SierraVoiceForegroundService.ACTION_STOP_LIVE);
             getContext().startService(stopIntent);
         } catch (Exception ignored) {}
 
