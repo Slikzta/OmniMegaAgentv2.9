@@ -489,21 +489,29 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                 res.put("availableRamMb", availMb);
                 res.put("usedRamMb", Math.max(0, totalMb - availMb));
                 res.put("activeTtsEngine", engine.getActiveTtsEngine());
+                res.put("inferenceThreads", engine.getInferenceThreads());
                 res.put("selfTestText", engine.getLastSelfTestText());
                 res.put("selfTestTokensPerSec", engine.getLastSelfTestTokensPerSec());
                 res.put("selfTestElapsedMs", engine.getLastSelfTestElapsedMs());
+                res.put("lastNativeError", engine.getLastNativeError());
                 call.resolve(res);
             } catch (OutOfMemoryError oom) {
+                String msg = oom.getMessage() != null ? oom.getMessage() : "Out of memory loading model. Switch to the Small (1.5B Q4) model.";
+                onError("LoadModels", msg, true);
                 JSObject err = new JSObject();
                 err.put("ok", false);
                 err.put("oom", true);
-                err.put("reason", oom.getMessage() != null ? oom.getMessage() : "Out of memory loading model. Switch to the Small (1.5B Q4) model.");
+                err.put("reason", msg);
+                err.put("lastNativeError", engine != null ? engine.getLastNativeError() : msg);
                 call.resolve(err);
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+                onError("LoadModels", msg, false);
                 JSObject err = new JSObject();
                 err.put("ok", false);
                 err.put("oom", false);
-                err.put("reason", e.getMessage());
+                err.put("reason", msg);
+                err.put("lastNativeError", engine != null ? engine.getLastNativeError() : msg);
                 call.resolve(err);
             }
         });
@@ -557,11 +565,14 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
             JSObject res = new JSObject();
             res.put("ok", true);
             res.put("activeTtsEngine", engine.getActiveTtsEngine());
+            res.put("inferenceThreads", engine.getInferenceThreads());
             call.resolve(res);
         } catch (Exception e) {
+            String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+            onError("StartSession", msg, false);
             JSObject err = new JSObject();
             err.put("ok", false);
-            err.put("reason", e.getMessage());
+            err.put("reason", msg);
             call.resolve(err);
         }
     }
@@ -595,29 +606,40 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                     throw new IllegalStateException("Local LLM is not loaded in llama.cpp.");
                 }
                 LocalVoiceEngine.LlmGenerationResult result = engine.generateReplyStream(turnId, prompt, maxTokens);
+                if (result == null) {
+                    throw new IllegalStateException("engine.generateReplyStream returned null.");
+                }
 
                 JSObject res = new JSObject();
                 res.put("ok", true);
                 res.put("turnId", turnId);
-                res.put("replyText", result.replyText);
+                res.put("replyText", result.replyText != null ? result.replyText : "");
                 res.put("tokensPerSec", result.tokensPerSec);
                 res.put("timeToFirstAudioMs", result.timeToFirstAudioMs);
                 res.put("totalLatencyMs", result.totalLatencyMs);
                 res.put("generatedTokens", result.generatedTokens);
                 res.put("interrupted", result.interrupted);
+                res.put("stopReason", result.stopReason != null ? result.stopReason : "");
+                res.put("lastNativeError", engine.getLastNativeError());
                 call.resolve(res);
             } catch (OutOfMemoryError oom) {
+                String msg = "Out of memory during LLM generation: " + (oom.getMessage() != null ? oom.getMessage() : "Switch to the Small (1.5B Q4) model.");
+                onError("LLM", msg, true);
                 JSObject err = new JSObject();
                 err.put("ok", false);
                 err.put("turnId", turnId);
                 err.put("oom", true);
-                err.put("reason", "Out of memory during LLM generation. Switch to the Small (1.5B Q4) model.");
+                err.put("reason", msg);
+                err.put("lastNativeError", engine != null ? engine.getLastNativeError() : msg);
                 call.resolve(err);
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+                onError("LLM", msg, false);
                 JSObject err = new JSObject();
                 err.put("ok", false);
                 err.put("turnId", turnId);
-                err.put("reason", e.getMessage());
+                err.put("reason", msg);
+                err.put("lastNativeError", engine != null ? engine.getLastNativeError() : msg);
                 call.resolve(err);
             }
         });
@@ -692,6 +714,8 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         res.put("loadedLlmFilename", engine != null ? engine.getLoadedLlmFilename() : "");
         res.put("loadedWhisperFilename", engine != null ? engine.getLoadedWhisperFilename() : "");
         res.put("activeTtsEngine", engine != null ? engine.getActiveTtsEngine() : "android_tts");
+        res.put("inferenceThreads", engine != null ? engine.getInferenceThreads() : 4);
+        res.put("lastNativeError", engine != null ? engine.getLastNativeError() : "");
         call.resolve(res);
     }
 
@@ -745,6 +769,15 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         evt.put("turnId", turnId);
         evt.put("token", token);
         notifyListeners("localTokenStream", evt, true);
+    }
+
+    @Override
+    public void onDiagnosticLog(int turnId, String category, String detail) {
+        JSObject evt = new JSObject();
+        evt.put("turnId", turnId);
+        evt.put("category", category != null ? category : "LocalLLM:Diag");
+        evt.put("detail", detail != null ? detail : "");
+        notifyListeners("localDiagnostic", evt, true);
     }
 
     @Override
@@ -802,6 +835,7 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         evt.put("stage", stage);
         evt.put("detail", message);
         evt.put("oom", isOom);
+        evt.put("lastNativeError", engine != null ? engine.getLastNativeError() : message);
         notifyListeners("localVoiceStatus", evt, true);
     }
 }

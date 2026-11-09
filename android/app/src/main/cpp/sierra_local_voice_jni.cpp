@@ -22,6 +22,7 @@
 namespace {
     std::mutex g_llmMutex;
     std::mutex g_whisperMutex;
+    std::mutex g_stateMutex;
     std::atomic<bool> g_backendInitialized{false};
     std::atomic<bool> g_cancelLlm{false};
 
@@ -31,6 +32,32 @@ namespace {
     int g_llmCtxSize = 4096;
 
     whisper_context* g_whisperCtx = nullptr;
+
+    std::string g_currentGenStage = "idle";
+    std::string g_lastNativeError = "";
+
+    void setGenStage(const std::string& stage) {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        g_currentGenStage = stage;
+    }
+
+    std::string getGenStage() {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        return g_currentGenStage;
+    }
+
+    void setLastError(const std::string& err) {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        g_lastNativeError = err;
+        if (!err.empty()) {
+            LOGE("Native error recorded: %s", err.c_str());
+        }
+    }
+
+    std::string getLastError() {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        return g_lastNativeError;
+    }
 
     void ensureBackendInitialized() {
         bool expected = false;
@@ -52,7 +79,19 @@ namespace {
         return s.substr(start, end - start);
     }
 
-    bool isStopMarkerSuffix(const std::string& text, std::string& cleanedOut) {
+    std::string sanitizeForLog(const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '|') out += "/";
+            else out += c;
+        }
+        return out;
+    }
+
+    bool isStopMarkerSuffix(const std::string& text, std::string& cleanedOut, std::string& markerOut) {
         static const char* kStopMarkers[] = {
             "<|eot_id|>",
             "<|im_end|>",
@@ -66,14 +105,50 @@ namespace {
             size_t pos = text.find(marker);
             if (pos != std::string::npos) {
                 cleanedOut = text.substr(0, pos);
+                markerOut = marker;
                 return true;
             }
         }
         return false;
     }
+
+    void emitDiagnostic(
+            JNIEnv* env,
+            jobject callbackTarget,
+            jmethodID onDiagMid,
+            jint turnId,
+            const std::string& stage,
+            const std::string& detail) {
+        LOGI("[Diag turn=%d stage=%s] %s", static_cast<int>(turnId), stage.c_str(), detail.c_str());
+        if (callbackTarget != nullptr && onDiagMid != nullptr) {
+            jstring jStage = env->NewStringUTF(stage.c_str());
+            jstring jDetail = env->NewStringUTF(detail.c_str());
+            if (jStage != nullptr && jDetail != nullptr) {
+                env->CallVoidMethod(callbackTarget, onDiagMid, turnId, jStage, jDetail);
+            }
+            if (jStage != nullptr) env->DeleteLocalRef(jStage);
+            if (jDetail != nullptr) env->DeleteLocalRef(jDetail);
+        }
+    }
 }
 
 extern "C" {
+
+JNIEXPORT jstring JNICALL
+Java_com_sierra_omniagent_LocalVoiceEngine_nativeGetGenerationStage(
+        JNIEnv* env,
+        jclass /* clazz */) {
+    std::string st = getGenStage();
+    return env->NewStringUTF(st.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_sierra_omniagent_LocalVoiceEngine_nativeGetLastError(
+        JNIEnv* env,
+        jclass /* clazz */) {
+    std::string err = getLastError();
+    return env->NewStringUTF(err.c_str());
+}
 
 JNIEXPORT jboolean JNICALL
 Java_com_sierra_omniagent_LocalVoiceEngine_nativeLoadLlmModel(
@@ -82,14 +157,21 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeLoadLlmModel(
         jstring modelPath,
         jint nThreads,
         jint nCtx) {
-    if (modelPath == nullptr) return JNI_FALSE;
+    if (modelPath == nullptr) {
+        setLastError("nativeLoadLlmModel: modelPath is null");
+        return JNI_FALSE;
+    }
     const char* path = env->GetStringUTFChars(modelPath, nullptr);
-    if (path == nullptr) return JNI_FALSE;
+    if (path == nullptr) {
+        setLastError("nativeLoadLlmModel: failed to read modelPath UTF chars");
+        return JNI_FALSE;
+    }
     std::string pathStr(path);
     env->ReleaseStringUTFChars(modelPath, path);
 
     std::lock_guard<std::mutex> lock(g_llmMutex);
     ensureBackendInitialized();
+    setGenStage("loading_model");
 
     if (g_llamaCtx != nullptr) {
         llama_free(g_llamaCtx);
@@ -108,11 +190,13 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeLoadLlmModel(
     LOGI("Loading GGUF model via llama.cpp: %s", pathStr.c_str());
     g_llamaModel = llama_load_model_from_file(pathStr.c_str(), mparams);
     if (g_llamaModel == nullptr) {
-        LOGE("llama_load_model_from_file failed for %s", pathStr.c_str());
+        setLastError("llama_load_model_from_file failed for " + pathStr);
+        setGenStage("idle");
         return JNI_FALSE;
     }
 
-    g_llmThreads = std::max(2, std::min(8, static_cast<int>(nThreads)));
+    // Cap LLM threads at 4 so LLM never starves Whisper/VAD/Audio threads
+    g_llmThreads = std::max(2, std::min(4, static_cast<int>(nThreads)));
     g_llmCtxSize = std::max(1024, std::min(8192, static_cast<int>(nCtx)));
 
     llama_context_params cparams = llama_context_default_params();
@@ -124,13 +208,15 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeLoadLlmModel(
 
     g_llamaCtx = llama_new_context_with_model(g_llamaModel, cparams);
     if (g_llamaCtx == nullptr) {
-        LOGE("llama_new_context_with_model failed for %s", pathStr.c_str());
+        setLastError("llama_new_context_with_model failed for " + pathStr);
         llama_free_model(g_llamaModel);
         g_llamaModel = nullptr;
+        setGenStage("idle");
         return JNI_FALSE;
     }
 
     llama_set_n_threads(g_llamaCtx, g_llmThreads, g_llmThreads);
+    setGenStage("idle");
     LOGI("Loaded GGUF model in llama.cpp (threads=%d, n_ctx=%d)", g_llmThreads, g_llmCtxSize);
     return JNI_TRUE;
 }
@@ -140,9 +226,15 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeLoadWhisperModel(
         JNIEnv* env,
         jclass /* clazz */,
         jstring modelPath) {
-    if (modelPath == nullptr) return JNI_FALSE;
+    if (modelPath == nullptr) {
+        setLastError("nativeLoadWhisperModel: modelPath is null");
+        return JNI_FALSE;
+    }
     const char* path = env->GetStringUTFChars(modelPath, nullptr);
-    if (path == nullptr) return JNI_FALSE;
+    if (path == nullptr) {
+        setLastError("nativeLoadWhisperModel: failed to read modelPath UTF chars");
+        return JNI_FALSE;
+    }
     std::string pathStr(path);
     env->ReleaseStringUTFChars(modelPath, path);
 
@@ -161,7 +253,7 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeLoadWhisperModel(
     LOGI("Loading Whisper GGML model via whisper.cpp: %s", pathStr.c_str());
     g_whisperCtx = whisper_init_from_file_with_params(pathStr.c_str(), cparams);
     if (g_whisperCtx == nullptr) {
-        LOGE("whisper_init_from_file_with_params failed for %s", pathStr.c_str());
+        setLastError("whisper_init_from_file_with_params failed for " + pathStr);
         return JNI_FALSE;
     }
 
@@ -182,6 +274,7 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeRunSelfTest(
         jint maxTokens) {
     std::lock_guard<std::mutex> lock(g_llmMutex);
     if (g_llamaModel == nullptr || g_llamaCtx == nullptr) {
+        setLastError("SelfTest: llama.cpp model or context is not loaded");
         return env->NewStringUTF("ERR|llama.cpp model or context is not loaded");
     }
 
@@ -216,15 +309,19 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeRunSelfTest(
                 true);
     }
     if (n_prompt <= 0) {
+        setLastError("SelfTest: llama_tokenize returned 0 tokens");
         return env->NewStringUTF("ERR|llama_tokenize returned 0 tokens during self-test");
     }
     tokens.resize(n_prompt);
 
     auto startTp = std::chrono::steady_clock::now();
     llama_batch batch = llama_batch_get_one(tokens.data(), n_prompt);
-    if (llama_decode(g_llamaCtx, batch) != 0) {
+    int decRet = llama_decode(g_llamaCtx, batch);
+    if (decRet != 0) {
         llama_kv_cache_clear(g_llamaCtx);
-        return env->NewStringUTF("ERR|llama_decode failed on self-test prompt");
+        std::string err = "SelfTest: llama_decode failed with code " + std::to_string(decRet);
+        setLastError(err);
+        return env->NewStringUTF(("ERR|" + err).c_str());
     }
 
     llama_sampler* smpl = llama_sampler_init_greedy();
@@ -259,7 +356,6 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeRunSelfTest(
             std::chrono::duration_cast<std::chrono::milliseconds>(endTp - startTp).count()));
     double tokPerSec = (static_cast<double>(std::max(1, genCount)) * 1000.0) / static_cast<double>(elapsedMs);
 
-    // Replace newlines or pipes in generated snippet for single-line log clarity
     for (char& c : generated) {
         if (c == '\n' || c == '\r' || c == '|') c = ' ';
     }
@@ -288,12 +384,14 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeTranscribePcm16(
 
     std::lock_guard<std::mutex> lock(g_whisperMutex);
     if (g_whisperCtx == nullptr) {
+        setLastError("Whisper: native context is not loaded");
         return env->NewStringUTF("__ERROR__:Whisper native context is not loaded.");
     }
 
     std::vector<float> pcmf32(static_cast<size_t>(length));
     jshort* rawShorts = env->GetShortArrayElements(pcmSamples, nullptr);
     if (rawShorts == nullptr) {
+        setLastError("Whisper: failed to access PCM16 audio buffer");
         return env->NewStringUTF("__ERROR__:Failed to access PCM16 audio buffer.");
     }
     for (int i = 0; i < length; i++) {
@@ -302,7 +400,7 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeTranscribePcm16(
     env->ReleaseShortArrayElements(pcmSamples, rawShorts, JNI_ABORT);
 
     whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
-    wparams.n_threads = std::max(2, std::min(8, static_cast<int>(nThreads)));
+    wparams.n_threads = std::max(2, std::min(4, static_cast<int>(nThreads)));
     wparams.language = "en";
     wparams.translate = false;
     wparams.no_context = true;
@@ -316,8 +414,9 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeTranscribePcm16(
 
     int ret = whisper_full(g_whisperCtx, wparams, pcmf32.data(), static_cast<int>(pcmf32.size()));
     if (ret != 0) {
-        LOGE("whisper_full failed with error code %d", ret);
-        return env->NewStringUTF("__ERROR__:whisper_full inference failed.");
+        std::string err = "whisper_full failed with error code " + std::to_string(ret);
+        setLastError(err);
+        return env->NewStringUTF(("__ERROR__:" + err).c_str());
     }
 
     std::string transcript;
@@ -336,8 +435,9 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeTranscribePcm16(
 
 /**
  * Streams real tokens from llama.cpp for a conversation turn.
- * Calls callbackTarget.onNativeToken(int turnId, String tokenPiece) for each generated piece.
- * Returns: "OK|<tokensPerSec>|<ttftMs>|<totalMs>|<genCount>|<interrupted>|<replyText>" or "ERR|<reason>"
+ * Calls callbackTarget.onNativeToken(int turnId, String tokenPiece) for each generated piece,
+ * and callbackTarget.onNativeDiagnostic(int turnId, String stage, String detail) for diagnostics.
+ * Returns: "OK|<tokensPerSec>|<ttftMs>|<totalMs>|<genCount>|<interrupted>|<stopReason>|<replyText>" or "ERR|<reason>"
  */
 JNIEXPORT jstring JNICALL
 Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
@@ -348,30 +448,44 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
         jint maxTokens,
         jobject callbackTarget) {
     if (prompt == nullptr) {
+        setLastError("nativeGenerateStream: prompt is null");
         return env->NewStringUTF("ERR|Prompt is null");
     }
 
-    g_cancelLlm.store(false);
+    // Lock g_llmMutex FIRST, then reset g_cancelLlm to false so a prior turn's barge-in
+    // cannot leave g_cancelLlm=true for the new turn.
     std::lock_guard<std::mutex> lock(g_llmMutex);
-
-    if (g_llamaModel == nullptr || g_llamaCtx == nullptr) {
-        return env->NewStringUTF("ERR|llama.cpp model is not loaded");
-    }
-
-    const char* promptChars = env->GetStringUTFChars(prompt, nullptr);
-    if (promptChars == nullptr) {
-        return env->NewStringUTF("ERR|Failed to read prompt string");
-    }
-    std::string promptStr(promptChars);
-    env->ReleaseStringUTFChars(prompt, promptChars);
+    bool prevCancelWasSet = g_cancelLlm.exchange(false);
+    setGenStage("tokenizing");
 
     jmethodID onTokenMid = nullptr;
+    jmethodID onDiagMid = nullptr;
     if (callbackTarget != nullptr) {
         jclass cbClass = env->GetObjectClass(callbackTarget);
         if (cbClass != nullptr) {
             onTokenMid = env->GetMethodID(cbClass, "onNativeToken", "(ILjava/lang/String;)V");
+            onDiagMid = env->GetMethodID(cbClass, "onNativeDiagnostic", "(ILjava/lang/String;Ljava/lang/String;)V");
         }
     }
+
+    if (g_llamaModel == nullptr || g_llamaCtx == nullptr) {
+        std::string err = "llama.cpp model or context is null at nativeGenerateStream start";
+        setLastError(err);
+        emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "Error", err);
+        setGenStage("idle");
+        return env->NewStringUTF(("ERR|" + err).c_str());
+    }
+
+    const char* promptChars = env->GetStringUTFChars(prompt, nullptr);
+    if (promptChars == nullptr) {
+        std::string err = "Failed to read prompt UTF-8 string from JNI";
+        setLastError(err);
+        emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "Error", err);
+        setGenStage("idle");
+        return env->NewStringUTF(("ERR|" + err).c_str());
+    }
+    std::string promptStr(promptChars);
+    env->ReleaseStringUTFChars(prompt, promptChars);
 
     llama_kv_cache_clear(g_llamaCtx);
     llama_set_n_threads(g_llamaCtx, g_llmThreads, g_llmThreads);
@@ -397,16 +511,42 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
                 true);
     }
     if (n_prompt <= 0) {
-        return env->NewStringUTF("ERR|Failed to tokenize conversation prompt");
+        std::string err = "llama_tokenize failed (returned " + std::to_string(n_prompt) + ") for promptChars=" + std::to_string(promptStr.size());
+        setLastError(err);
+        emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "Error", err);
+        setGenStage("idle");
+        return env->NewStringUTF(("ERR|" + err).c_str());
     }
     promptTokens.resize(n_prompt);
 
     int maxGen = std::max(16, std::min(512, static_cast<int>(maxTokens)));
-    int maxPromptTokens = std::max(256, g_llmCtxSize - maxGen - 32);
+    int safetyMargin = maxGen + 64;
+    int maxPromptTokens = std::max(256, g_llmCtxSize - safetyMargin);
+
+    {
+        std::ostringstream startOss;
+        startOss << "turnId=" << static_cast<int>(turnId)
+                 << ", promptChars=" << promptStr.size()
+                 << ", promptTokens=" << n_prompt
+                 << ", n_ctx=" << g_llmCtxSize
+                 << ", maxPromptTokens=" << maxPromptTokens
+                 << ", maxGen=" << maxGen
+                 << ", llmThreads=" << g_llmThreads
+                 << ", g_cancelLlmResetFrom=" << (prevCancelWasSet ? "true->false" : "false");
+        emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "Start", startOss.str());
+    }
+
     if (static_cast<int>(promptTokens.size()) > maxPromptTokens) {
-        // Keep beginning (system prompt prefix) + recent conversation tail
-        int keepHead = std::min(192, maxPromptTokens / 4);
+        int keepHead = std::min(256, maxPromptTokens / 3);
         int keepTail = maxPromptTokens - keepHead;
+        std::ostringstream overflowOss;
+        overflowOss << "WARNING: promptTokens (" << promptTokens.size()
+                    << ") exceeds n_ctx safety limit (" << maxPromptTokens
+                    << " = n_ctx " << g_llmCtxSize << " - safetyMargin " << safetyMargin
+                    << "). Truncating to head=" << keepHead << " + tail=" << keepTail << " tokens.";
+        setLastError(overflowOss.str());
+        emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "ContextOverflow", overflowOss.str());
+
         std::vector<llama_token> trimmed;
         trimmed.reserve(maxPromptTokens);
         trimmed.insert(trimmed.end(), promptTokens.begin(), promptTokens.begin() + keepHead);
@@ -416,19 +556,64 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
 
     auto startTp = std::chrono::steady_clock::now();
 
-    // Evaluate prompt in batches of up to 512 tokens while checking cancellation
+    // Evaluate prompt in batches of up to 512 tokens while logging each batch
     const int batchChunkSize = 512;
-    for (size_t offset = 0; offset < promptTokens.size(); offset += batchChunkSize) {
+    const int totalBatches = static_cast<int>((promptTokens.size() + batchChunkSize - 1) / batchChunkSize);
+    int batchIdx = 0;
+
+    for (size_t offset = 0; offset < promptTokens.size(); offset += batchChunkSize, batchIdx++) {
+        setGenStage("prompt eval batch " + std::to_string(batchIdx));
         if (g_cancelLlm.load()) {
-            return env->NewStringUTF("OK|0.0|0|0|0|1|");
+            emitDiagnostic(
+                    env,
+                    callbackTarget,
+                    onDiagMid,
+                    turnId,
+                    "GenEnd",
+                    "reason=cancelled (during prompt eval batch " + std::to_string(batchIdx) + "), generatedTokens=0, tokPerSec=0.0");
+            setGenStage("idle");
+            return env->NewStringUTF("OK|0.0|0|0|0|1|cancelled|");
         }
         int32_t chunkLen = static_cast<int32_t>(
                 std::min(static_cast<size_t>(batchChunkSize), promptTokens.size() - offset));
+        auto batchStartTp = std::chrono::steady_clock::now();
         llama_batch batch = llama_batch_get_one(promptTokens.data() + offset, chunkLen);
-        if (llama_decode(g_llamaCtx, batch) != 0) {
-            return env->NewStringUTF("ERR|llama_decode failed while evaluating prompt");
+        int decodeRet = llama_decode(g_llamaCtx, batch);
+        auto batchEndTp = std::chrono::steady_clock::now();
+        long batchMs = std::max(0L, static_cast<long>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(batchEndTp - batchStartTp).count()));
+
+        std::ostringstream batchOss;
+        batchOss << "batch=" << batchIdx << "/" << totalBatches
+                 << ", tokens=" << chunkLen
+                 << " (offset=" << offset << ")"
+                 << ", elapsedMs=" << batchMs
+                 << ", llama_decode_ret=" << decodeRet;
+        emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "BatchEval", batchOss.str());
+
+        if (decodeRet != 0) {
+            std::string err = "llama_decode returned non-zero code " + std::to_string(decodeRet)
+                    + " on prompt batch " + std::to_string(batchIdx);
+            setLastError(err);
+            emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "GenEnd",
+                    "reason=error (" + err + "), generatedTokens=0, tokPerSec=0.0");
+            setGenStage("idle");
+            return env->NewStringUTF(("ERR|" + err).c_str());
         }
     }
+
+    auto promptDoneTp = std::chrono::steady_clock::now();
+    long promptEvalTotalMs = std::max(1L, static_cast<long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(promptDoneTp - startTp).count()));
+    {
+        std::ostringstream peOss;
+        peOss << "totalPromptEvalMs=" << promptEvalTotalMs
+              << ", evaluatedTokens=" << promptTokens.size()
+              << ", batches=" << totalBatches;
+        emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "PromptEvalDone", peOss.str());
+    }
+
+    setGenStage("sampling");
 
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
@@ -442,11 +627,13 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
     int generatedTokens = 0;
     long ttftMs = 0;
     bool interrupted = false;
+    std::string stopReason = "max_tokens";
     auto genStartTp = std::chrono::steady_clock::now();
 
     for (int i = 0; i < maxGen; i++) {
         if (g_cancelLlm.load()) {
             interrupted = true;
+            stopReason = "cancelled";
             break;
         }
 
@@ -454,6 +641,7 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
         llama_sampler_accept(smpl, new_token_id);
 
         if (llama_token_is_eog(g_llamaModel, new_token_id)) {
+            stopReason = "EOG";
             break;
         }
 
@@ -463,8 +651,10 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
             std::string piece(pieceBuf, n);
             std::string candidate = fullReply + piece;
             std::string cleaned;
-            if (isStopMarkerSuffix(candidate, cleaned)) {
+            std::string matchedMarker;
+            if (isStopMarkerSuffix(candidate, cleaned, matchedMarker)) {
                 fullReply = cleaned;
+                stopReason = "eot/im_end(" + matchedMarker + ")";
                 break;
             }
             fullReply = candidate;
@@ -474,6 +664,11 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
                 auto nowTp = std::chrono::steady_clock::now();
                 ttftMs = std::max(1L, static_cast<long>(
                         std::chrono::duration_cast<std::chrono::milliseconds>(nowTp - startTp).count()));
+                std::ostringstream ftOss;
+                ftOss << "ttftMs=" << ttftMs
+                      << " (promptEvalMs=" << promptEvalTotalMs << ")"
+                      << ", firstPiece=\"" << sanitizeForLog(piece) << "\"";
+                emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "FirstToken", ftOss.str());
             }
 
             if (callbackTarget != nullptr && onTokenMid != nullptr && !g_cancelLlm.load()) {
@@ -487,17 +682,24 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
 
         if (g_cancelLlm.load()) {
             interrupted = true;
+            stopReason = "cancelled";
             break;
         }
 
         llama_batch nextBatch = llama_batch_get_one(&new_token_id, 1);
-        if (llama_decode(g_llamaCtx, nextBatch) != 0) {
-            LOGW("llama_decode returned non-zero during token generation at step %d", i);
+        int stepDecodeRet = llama_decode(g_llamaCtx, nextBatch);
+        if (stepDecodeRet != 0) {
+            std::string stepErr = "llama_decode returned non-zero code " + std::to_string(stepDecodeRet)
+                    + " at token step " + std::to_string(i);
+            setLastError(stepErr);
+            stopReason = "error(" + stepErr + ")";
+            emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "Error", stepErr);
             break;
         }
     }
 
     llama_sampler_free(smpl);
+    setGenStage("idle");
 
     auto endTp = std::chrono::steady_clock::now();
     long totalMs = std::max(1L, static_cast<long>(
@@ -510,6 +712,16 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
             ? (static_cast<double>(generatedTokens) * 1000.0) / static_cast<double>(genDecodeMs)
             : 0.0;
 
+    {
+        std::ostringstream endOss;
+        endOss << "reason=" << stopReason
+               << ", generatedTokens=" << generatedTokens
+               << ", tokPerSec=" << std::fixed << std::setprecision(1) << tokPerSec
+               << ", ttftMs=" << ttftMs
+               << ", totalMs=" << totalMs;
+        emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "GenEnd", endOss.str());
+    }
+
     std::string finalReply = trimString(fullReply);
     std::ostringstream oss;
     oss << "OK|" << std::fixed << std::setprecision(1) << tokPerSec
@@ -517,6 +729,7 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream(
         << "|" << totalMs
         << "|" << generatedTokens
         << "|" << (interrupted ? 1 : 0)
+        << "|" << stopReason
         << "|" << finalReply;
     std::string outStr = oss.str();
     return env->NewStringUTF(outStr.c_str());
@@ -552,6 +765,7 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeFreeModels(
             g_whisperCtx = nullptr;
         }
     }
+    setGenStage("idle");
     LOGI("Freed native GGUF and Whisper models");
 }
 

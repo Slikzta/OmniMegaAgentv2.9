@@ -33,7 +33,10 @@ import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent. LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -51,6 +54,7 @@ public class LocalVoiceEngine {
     private static final int SAMPLE_RATE_HZ = 16000;
     private static final int FRAME_SAMPLES = 512; // 32ms @ 16kHz (standard Silero VAD window)
     private static final int FRAME_DURATION_MS = 32;
+    private static final long FIRST_TOKEN_WATCHDOG_TIMEOUT_MS = 20000L; // 20 seconds
 
     private static boolean sNativeJniLoaded = false;
     private static String sNativeLoadError = "";
@@ -75,6 +79,8 @@ public class LocalVoiceEngine {
     public static native void nativeCancelLlm();
     public static native void nativeFreeModels();
     public static native float nativeComputeFrameVadFeature(short[] pcmFrame, int length);
+    public static native String nativeGetGenerationStage();
+    public static native String nativeGetLastError();
 
     public static class LlmGenerationResult {
         public final String replyText;
@@ -83,6 +89,7 @@ public class LocalVoiceEngine {
         public final long totalLatencyMs;
         public final int generatedTokens;
         public final boolean interrupted;
+        public final String stopReason;
 
         public LlmGenerationResult(
                 String replyText,
@@ -90,7 +97,8 @@ public class LocalVoiceEngine {
                 long timeToFirstAudioMs,
                 long totalLatencyMs,
                 int generatedTokens,
-                boolean interrupted
+                boolean interrupted,
+                String stopReason
         ) {
             this.replyText = replyText;
             this.tokensPerSec = tokensPerSec;
@@ -98,6 +106,7 @@ public class LocalVoiceEngine {
             this.totalLatencyMs = totalLatencyMs;
             this.generatedTokens = generatedTokens;
             this.interrupted = interrupted;
+            this.stopReason = stopReason;
         }
     }
 
@@ -106,6 +115,7 @@ public class LocalVoiceEngine {
         void onVadFrame(float probability, boolean isSpeech, String phase);
         void onTranscriptCommitted(String transcript, int utteranceDurationMs, boolean fromBargeIn);
         void onTokenStream(int turnId, String token);
+        void onDiagnosticLog(int turnId, String category, String detail);
         void onSentenceStarted(int turnId, int sentenceIndex, String sentence);
         void onSentenceCompleted(int turnId, int sentenceIndex, String sentence);
         void onBargeInTriggered(int interruptedTurnId, int sustainedMs, float threshold);
@@ -123,9 +133,9 @@ public class LocalVoiceEngine {
         return t;
     });
 
-    private final ExecutorService ttsExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "SierraLocalTtsQueueThread");
-        t.setPriority(Thread.NORM_PRIORITY + 1);
+    private final ScheduledExecutorService watchdogExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "SierraLocalWatchdogThread");
+        t.setDaemon(true);
         return t;
     });
 
@@ -135,6 +145,9 @@ public class LocalVoiceEngine {
     private final AtomicBoolean isSpeaking = new AtomicBoolean(false);
     private final AtomicBoolean isThinking = new AtomicBoolean(false);
     private final AtomicInteger activeTurnId = new AtomicInteger(0);
+    private final AtomicBoolean firstTokenReceivedForTurn = new AtomicBoolean(false);
+    private final AtomicBoolean stallTriggeredForTurn = new AtomicBoolean(false);
+    private final AtomicInteger currentTurnTokenCount = new AtomicInteger(0);
 
     // Model state
     private volatile boolean modelsLoaded = false;
@@ -143,6 +156,7 @@ public class LocalVoiceEngine {
     private volatile File loadedVadFile;
     private volatile File loadedPiperFile;
     private volatile int inferenceThreads = 4;
+    private volatile String lastNativeError = "";
 
     // Self-test telemetry
     private volatile String lastSelfTestText = "";
@@ -196,7 +210,17 @@ public class LocalVoiceEngine {
     public LocalVoiceEngine(Context context, EngineEventListener listener) {
         this.context = context.getApplicationContext();
         this.listener = listener;
+        if (!sNativeLoadError.isEmpty()) {
+            this.lastNativeError = "JNI Load Error: " + sNativeLoadError;
+        }
         initAndroidTtsFallback();
+    }
+
+    private void recordNativeError(String stage, String message, boolean isOom) {
+        String formatted = "[" + stage + "] " + (message != null ? message : "Unknown error");
+        this.lastNativeError = formatted;
+        Log.e(TAG, formatted);
+        listener.onError(stage, message != null ? message : "Unknown error", isOom);
     }
 
     private void initAndroidTtsFallback() {
@@ -221,35 +245,33 @@ public class LocalVoiceEngine {
             String template
     ) throws OutOfMemoryError, Exception {
         this.ttsEngineType = ttsEngine != null ? ttsEngine : "android_tts";
-        // Honest TTS engine reporting: standalone Piper VITS ONNX requires espeak-ng phonemization
-        // data not bundled in the APK, so Android System TextToSpeech is the actual active engine.
         this.activeTtsEngine = "android_tts";
         this.chatTemplate = template != null ? template : "llama3";
 
         if (!sNativeJniLoaded) {
             String msg = "Native JNI library libsierra_local_voice_jni.so failed to load (" + sNativeLoadError + "). Cannot run on-device inference.";
-            listener.onError("JNI", msg, false);
+            recordNativeError("JNI", msg, false);
             throw new IllegalStateException(msg);
         }
 
         if (llmFile == null || !llmFile.exists() || llmFile.length() < 24 || llmFile.getName().endsWith(".bad") || llmFile.getName().endsWith(".part")) {
             String msg = "LLM GGUF file is missing, incomplete, or quarantined (.bad): " + (llmFile != null ? llmFile.getName() : "null");
-            listener.onError("LLM", msg, false);
+            recordNativeError("LLM", msg, false);
             throw new IllegalArgumentException(msg);
         }
         if (whisperFile == null || !whisperFile.exists() || whisperFile.length() < 32 || whisperFile.getName().endsWith(".bad") || whisperFile.getName().endsWith(".part")) {
             String msg = "Whisper GGML file is missing, incomplete, or quarantined (.bad): " + (whisperFile != null ? whisperFile.getName() : "null");
-            listener.onError("Whisper", msg, false);
+            recordNativeError("Whisper", msg, false);
             throw new IllegalArgumentException(msg);
         }
         if (vadFile == null || !vadFile.exists() || vadFile.length() < 128 || vadFile.getName().endsWith(".bad") || vadFile.getName().endsWith(".part")) {
             String msg = "Silero VAD ONNX file is missing, incomplete, or quarantined (.bad): " + (vadFile != null ? vadFile.getName() : "null");
-            listener.onError("VAD", msg, false);
+            recordNativeError("VAD", msg, false);
             throw new IllegalArgumentException(msg);
         }
         if (piperFile != null && (piperFile.getName().endsWith(".bad") || piperFile.getName().endsWith(".part"))) {
             String msg = "Piper TTS ONNX file is quarantined (.bad): " + piperFile.getName();
-            listener.onError("TTS", msg, false);
+            recordNativeError("TTS", msg, false);
             throw new IllegalArgumentException(msg);
         }
 
@@ -263,10 +285,21 @@ public class LocalVoiceEngine {
                 String oomMsg = "Insufficient free RAM (" + (mi.availMem / (1024 * 1024)) + " MB available) to load "
                         + llmFile.getName() + " (" + (llmFile.length() / (1024 * 1024))
                         + " MB). Please switch to the Small (1.5B Q4) model in Settings.";
-                listener.onError("LLM", oomMsg, true);
+                recordNativeError("LLM", oomMsg, true);
                 throw new OutOfMemoryError(oomMsg);
             }
         }
+
+        int cpuCores = Runtime.getRuntime().availableProcessors();
+        // Use 4 threads for LLM and 4 for Whisper so they never contend with VAD/Audio capture
+        this.inferenceThreads = 4;
+        listener.onDiagnosticLog(
+                0,
+                "LocalVoice:Threads",
+                "Configured native threads: LLM=" + this.inferenceThreads
+                        + ", Whisper=" + this.inferenceThreads
+                        + ", SileroVAD=2 (deviceCpuCores=" + cpuCores + ")"
+        );
 
         // Reuse already-loaded model if identical
         if (modelsLoaded
@@ -280,21 +313,22 @@ public class LocalVoiceEngine {
 
         unloadModels();
 
-        int cpuCores = Runtime.getRuntime().availableProcessors();
-        this.inferenceThreads = Math.max(2, Math.min(8, cpuCores - 1));
-
         boolean llmOk = nativeLoadLlmModel(llmFile.getAbsolutePath(), this.inferenceThreads, 4096);
         if (!llmOk) {
-            String msg = "Failed to initialize GGUF model in llama.cpp: " + llmFile.getName();
-            listener.onError("LLM", msg, false);
+            String jniErr = nativeGetLastError();
+            String msg = "Failed to initialize GGUF model in llama.cpp: " + llmFile.getName()
+                    + (jniErr != null && !jniErr.isEmpty() ? " (" + jniErr + ")" : "");
+            recordNativeError("LLM", msg, false);
             throw new IllegalStateException(msg);
         }
 
         boolean whisperOk = nativeLoadWhisperModel(whisperFile.getAbsolutePath());
         if (!whisperOk) {
+            String jniErr = nativeGetLastError();
             nativeFreeModels();
-            String msg = "Failed to initialize Whisper model in whisper.cpp: " + whisperFile.getName();
-            listener.onError("Whisper", msg, false);
+            String msg = "Failed to initialize Whisper model in whisper.cpp: " + whisperFile.getName()
+                    + (jniErr != null && !jniErr.isEmpty() ? " (" + jniErr + ")" : "");
+            recordNativeError("Whisper", msg, false);
             throw new IllegalStateException(msg);
         }
 
@@ -308,7 +342,7 @@ public class LocalVoiceEngine {
             String reason = (selfTestRaw != null && selfTestRaw.startsWith("ERR|"))
                     ? selfTestRaw.substring(4)
                     : "llama.cpp 3-token startup self-test failed.";
-            listener.onError("SelfTest", reason, false);
+            recordNativeError("SelfTest", reason, false);
             throw new IllegalStateException(reason);
         }
         String[] stParts = selfTestRaw.split("\\|", 4);
@@ -477,7 +511,6 @@ public class LocalVoiceEngine {
                     bufferSizeInBytes
             );
             if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                // Fallback to VOICE_RECOGNITION if VOICE_COMMUNICATION is unavailable on device
                 audioRecord.release();
                 audioRecord = new AudioRecord(
                         MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -488,7 +521,7 @@ public class LocalVoiceEngine {
                 );
             }
             if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                listener.onError("AudioRecord", "Failed to initialize 16 kHz PCM16 AudioRecord.", false);
+                recordNativeError("AudioRecord", "Failed to initialize 16 kHz PCM16 AudioRecord.", false);
                 sessionActive.set(false);
                 return;
             }
@@ -538,11 +571,11 @@ public class LocalVoiceEngine {
                     }
                 }
 
-                // Check Barge-In while Sierra is speaking or thinking
-                if (isSpeaking.get() || isThinking.get()) {
-                    float effectiveThreshold = isSpeaking.get()
-                            ? Math.min(0.95f, bargeInThreshold + bargeInSpeakerBoost)
-                            : bargeInThreshold;
+                // Check Barge-In ONLY while Sierra is actually speaking TTS audio (isSpeaking == true).
+                // While isThinking is true (Whisper STT or LLM prompt eval before TTS starts), do NOT
+                // trigger barge-in or apply speaker boost.
+                if (isSpeaking.get()) {
+                    float effectiveThreshold = Math.min(0.95f, bargeInThreshold + bargeInSpeakerBoost);
                     if (vadProb >= effectiveThreshold) {
                         bargeInSpeechMs += FRAME_DURATION_MS;
                         if (bargeInSpeechMs >= bargeInSustainedMs) {
@@ -563,6 +596,11 @@ public class LocalVoiceEngine {
                     } else {
                         bargeInSpeechMs = 0;
                     }
+                    continue;
+                }
+
+                if (isThinking.get()) {
+                    bargeInSpeechMs = 0;
                     continue;
                 }
 
@@ -617,7 +655,7 @@ public class LocalVoiceEngine {
             }
         } catch (Throwable t) {
             if (sessionActive.get()) {
-                listener.onError("AudioCaptureLoop", "Microphone capture error: " + t.getMessage(), false);
+                recordNativeError("AudioCaptureLoop", "Microphone capture error: " + t.getMessage(), false);
             }
         } finally {
             releaseAudioHardware();
@@ -736,7 +774,7 @@ public class LocalVoiceEngine {
 
             if (!sNativeJniLoaded || !modelsLoaded) {
                 isThinking.set(false);
-                listener.onError("WhisperSTT", "Native whisper.cpp engine is not loaded; cannot transcribe utterance.", false);
+                recordNativeError("WhisperSTT", "Native whisper.cpp engine is not loaded; cannot transcribe utterance.", false);
                 return;
             }
 
@@ -746,7 +784,7 @@ public class LocalVoiceEngine {
                 String reason = (rawTranscript != null && rawTranscript.startsWith("__ERROR__:"))
                         ? rawTranscript.substring(10)
                         : "whisper.cpp transcription failed.";
-                listener.onError("WhisperSTT", reason, false);
+                recordNativeError("WhisperSTT", reason, false);
                 return;
             }
 
@@ -766,54 +804,109 @@ public class LocalVoiceEngine {
             listener.onTranscriptCommitted(cleanedTranscript, durationMs, fromBargeIn);
         } catch (OutOfMemoryError oom) {
             isThinking.set(false);
-            listener.onError("WhisperSTT", "Out of memory during Whisper transcription. Switch to tiny.en in Settings.", true);
+            recordNativeError("WhisperSTT", "Out of memory during Whisper transcription. Switch to tiny.en in Settings.", true);
         } catch (Throwable t) {
             isThinking.set(false);
-            listener.onError("WhisperSTT", "Whisper transcription error: " + t.getMessage(), false);
+            recordNativeError("WhisperSTT", "Whisper transcription error: " + t.getMessage(), false);
         }
+    }
+
+    private String sanitizePieceForLog(String piece) {
+        if (piece == null) return "";
+        return piece.replace("\n", "\\n").replace("\r", "\\r");
     }
 
     /**
      * Called directly from JNI (`nativeGenerateStream`) on each generated token piece.
+     * Logs the first 3 calls per turn (turnId and piece), then every 20th.
      */
     @SuppressWarnings("unused")
     public void onNativeToken(int turnId, String tokenPiece) {
+        firstTokenReceivedForTurn.set(true);
         if (llmCancelRequested.get() || turnId != activeTurnId.get()) {
             return;
         }
         if (tokenPiece != null && !tokenPiece.isEmpty()) {
+            int count = currentTurnTokenCount.incrementAndGet();
+            if (count <= 3 || count % 20 == 0) {
+                listener.onDiagnosticLog(
+                        turnId,
+                        "LocalLLM:TokenSample",
+                        "[Turn #" + turnId + " token #" + count + "] piece=\"" + sanitizePieceForLog(tokenPiece) + "\""
+                );
+            }
             listener.onTokenStream(turnId, tokenPiece);
         }
     }
 
     /**
-     * Runs real llama.cpp streaming inference on the background inference thread.
+     * Called directly from JNI (`nativeGenerateStream`) to surface stage and batch timing diagnostics
+     * into the in-app debug console.
+     */
+    @SuppressWarnings("unused")
+    public void onNativeDiagnostic(int turnId, String stage, String detail) {
+        String cat = "LocalLLM:" + (stage != null ? stage : "Diag");
+        listener.onDiagnosticLog(turnId, cat, "[Turn #" + turnId + "] " + (detail != null ? detail : ""));
+    }
+
+    /**
+     * Runs real llama.cpp streaming inference with a 20-second first-token stall watchdog.
      */
     public LlmGenerationResult generateReplyStream(int turnId, String prompt, int maxTokens) throws Exception {
         if (!sNativeJniLoaded || !modelsLoaded) {
             String msg = "Native llama.cpp model is not loaded. Cannot generate reply.";
-            listener.onError("LLM", msg, false);
+            recordNativeError("LLM", msg, false);
             throw new IllegalStateException(msg);
         }
         checkThermalState();
         activeTurnId.set(turnId);
         llmCancelRequested.set(false);
+        firstTokenReceivedForTurn.set(false);
+        stallTriggeredForTurn.set(false);
+        currentTurnTokenCount.set(0);
         isThinking.set(true);
+
+        // Schedule 20-second watchdog for first token arrival
+        ScheduledFuture<?> watchdogFuture = watchdogExecutor.schedule(() -> {
+            if (!firstTokenReceivedForTurn.get() && activeTurnId.get() == turnId) {
+                stallTriggeredForTurn.set(true);
+                String lastStage = "unknown";
+                try {
+                    if (sNativeJniLoaded) {
+                        lastStage = nativeGetGenerationStage();
+                    }
+                } catch (Throwable ignored) {}
+                String stallMsg = "No first token arrived within " + (FIRST_TOKEN_WATCHDOG_TIMEOUT_MS / 1000)
+                        + "s for turn #" + turnId + " (last seen stage: \"" + lastStage + "\"). Cancelling turn.";
+                llmCancelRequested.set(true);
+                try {
+                    nativeCancelLlm();
+                } catch (Throwable ignored) {}
+                listener.onDiagnosticLog(turnId, "LocalLLM:Stall", stallMsg);
+                recordNativeError("LocalLLM:Stall", stallMsg, false);
+            }
+        }, FIRST_TOKEN_WATCHDOG_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 
         try {
             String raw = nativeGenerateStream(turnId, prompt, maxTokens, this);
+            if (stallTriggeredForTurn.get()) {
+                String stallErr = this.lastNativeError != null && !this.lastNativeError.isEmpty()
+                        ? this.lastNativeError
+                        : "LLM generation stalled before first token.";
+                throw new IllegalStateException(stallErr);
+            }
             if (raw == null || !raw.startsWith("OK|")) {
                 String errReason = (raw != null && raw.startsWith("ERR|"))
                         ? raw.substring(4)
-                        : "llama.cpp native generation failed.";
-                listener.onError("LLM", errReason, false);
+                        : ("llama.cpp nativeGenerateStream returned unexpected value: " + (raw == null ? "null" : raw));
+                recordNativeError("LLM", errReason, false);
                 throw new IllegalStateException(errReason);
             }
 
-            String[] parts = raw.split("\\|", 7);
-            if (parts.length < 7) {
-                String errReason = "Malformed response from nativeGenerateStream.";
-                listener.onError("LLM", errReason, false);
+            String[] parts = raw.split("\\|", 8);
+            if (parts.length < 8) {
+                String errReason = "Malformed response from nativeGenerateStream: " + raw;
+                recordNativeError("LLM", errReason, false);
                 throw new IllegalStateException(errReason);
             }
 
@@ -822,13 +915,31 @@ public class LocalVoiceEngine {
             long totalMs = Long.parseLong(parts[3]);
             int genTokens = Integer.parseInt(parts[4]);
             boolean wasInterrupted = "1".equals(parts[5]) || llmCancelRequested.get();
-            String replyText = parts[6];
+            String stopReason = parts[6];
+            String replyText = parts[7];
+
+            if (!wasInterrupted && (replyText == null || replyText.trim().isEmpty())) {
+                String emptyMsg = "LLM generated 0 usable text characters (stopReason=" + stopReason
+                        + ", generatedTokens=" + genTokens + ").";
+                recordNativeError("LLM", emptyMsg, false);
+                throw new IllegalStateException(emptyMsg);
+            }
 
             recordTurnTelemetry(tokPerSec, ttftMs, totalMs);
             listener.onTurnMetrics(turnId, tokPerSec, ttftMs, totalMs);
 
-            return new LlmGenerationResult(replyText, tokPerSec, ttftMs, totalMs, genTokens, wasInterrupted);
+            return new LlmGenerationResult(replyText, tokPerSec, ttftMs, totalMs, genTokens, wasInterrupted, stopReason);
+        } catch (OutOfMemoryError oom) {
+            String oomMsg = "Out of memory during LLM generation: " + (oom.getMessage() != null ? oom.getMessage() : "OOM");
+            recordNativeError("LLM", oomMsg, true);
+            throw oom;
+        } catch (Exception e) {
+            if (this.lastNativeError == null || this.lastNativeError.isEmpty()) {
+                recordNativeError("LLM", e.getMessage() != null ? e.getMessage() : e.toString(), false);
+            }
+            throw e;
         } finally {
+            watchdogFuture.cancel(false);
             isThinking.set(false);
         }
     }
@@ -915,6 +1026,22 @@ public class LocalVoiceEngine {
 
     public String getActiveTtsEngine() {
         return activeTtsEngine;
+    }
+
+    public int getInferenceThreads() {
+        return inferenceThreads;
+    }
+
+    public String getLastNativeError() {
+        if (sNativeJniLoaded) {
+            try {
+                String jniErr = nativeGetLastError();
+                if (jniErr != null && !jniErr.isEmpty() && (lastNativeError == null || lastNativeError.isEmpty())) {
+                    return jniErr;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return lastNativeError != null ? lastNativeError : "";
     }
 
     public String getLastSelfTestText() {

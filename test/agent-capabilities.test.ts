@@ -5207,6 +5207,98 @@ test("Test 62: Local (On-Phone) Voice Engine — Sentence Splitter, Turn/Barge-I
     "sierra_local_voice_jni.cpp must implement real llama.cpp and whisper.cpp JNI inference functions"
   );
 
+  // 10. Verify Local LLM Diagnostic Logging, 20-Second First-Token Watchdog, Mutex Cancel Reset, and Memory Cap (3 summaries / 600 chars)
+  const {
+    MAX_INJECTED_MEMORY_SUMMARIES,
+    MAX_INJECTED_MEMORY_CHARS,
+    setMemoryInjectionEnabled,
+    isMemoryInjectionEnabled,
+  } = await import("../src/lib/persona");
+
+  assert.strictEqual(MAX_INJECTED_MEMORY_SUMMARIES, 3, "Memory injection must cap at 3 recent summaries");
+  assert.strictEqual(MAX_INJECTED_MEMORY_CHARS, 600, "Memory injection must cap at 600 characters total");
+
+  // Save 6 summaries totaling > 1200 chars and verify at most 3 summaries and <= 600 chars are injected
+  localStorage.removeItem(STORAGE_KEY_CONVERSATION_SUMMARIES);
+  for (let i = 1; i <= 6; i++) {
+    saveConversationSummary({
+      id: `mem-cap-${i}`,
+      updatedAt: 1000 + i,
+      source: "chat",
+      title: `Topic ${i}`,
+      summary: `Summary number ${i}: ` + "Detailed context about software engineering and music preferences. ".repeat(4),
+    });
+  }
+
+  const cappedPrompt = buildLocalConversationPrompt({
+    personaId: "classy",
+    contentMode: "sfw",
+    identity: "sierra",
+    chatTemplate: "chatml",
+    turns: [],
+    userMessage: "What time is it?",
+    injectMemory: true,
+  });
+  const memLog = getDebugLogs()
+    .slice()
+    .reverse()
+    .find((l) => l.detail.startsWith("[Memory] Injected "));
+  assert.ok(memLog, "Must log [Memory] Injected line");
+  const memMatch = memLog!.detail.match(/\[Memory\] Injected (\d+) summaries, (\d+) chars/);
+  assert.ok(memMatch, `Unexpected memory log format: ${memLog!.detail}`);
+  assert.ok(Number(memMatch![1]) <= 3, `Injected summary count (${memMatch![1]}) must be <= 3`);
+  assert.ok(Number(memMatch![2]) <= 600, `Injected memory chars (${memMatch![2]}) must be <= 600`);
+
+  const promptBuiltLog = getDebugLogs()
+    .slice()
+    .reverse()
+    .find((l) => l.stage === "LocalLLM:PromptBuilt");
+  assert.ok(
+    promptBuiltLog && promptBuiltLog.detail.includes(`Final prompt length: ${cappedPrompt.length} chars`),
+    "Must log LocalLLM:PromptBuilt with final prompt character count"
+  );
+
+  // Verify toggling memory injection off skips all memory summaries
+  setMemoryInjectionEnabled(false);
+  assert.strictEqual(isMemoryInjectionEnabled(), false);
+  const noMemPrompt = buildLocalConversationPrompt({
+    personaId: "classy",
+    contentMode: "sfw",
+    identity: "sierra",
+    chatTemplate: "chatml",
+    turns: [],
+    userMessage: "What time is it?",
+    injectMemory: false,
+  });
+  assert.strictEqual(
+    noMemPrompt.includes("Summary number "),
+    false,
+    "Prompt with injectMemory=false must not include any saved summaries"
+  );
+  setMemoryInjectionEnabled(true);
+
+  // Verify JNI C++ and Java diagnostic stages, 20s watchdog, g_cancelLlm reset inside g_llmMutex, and 4-thread cap
+  assert.ok(
+    jniCpp.includes('emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "Start"') &&
+      jniCpp.includes('emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "BatchEval"') &&
+      jniCpp.includes('emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "PromptEvalDone"') &&
+      jniCpp.includes('emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "FirstToken"') &&
+      jniCpp.includes('emitDiagnostic(env, callbackTarget, onDiagMid, turnId, "GenEnd"'),
+    "sierra_local_voice_jni.cpp must emit Start, BatchEval, PromptEvalDone, FirstToken, and GenEnd diagnostics"
+  );
+  assert.ok(
+    jniCpp.includes("std::lock_guard<std::mutex> lock(g_llmMutex);\n    bool prevCancelWasSet = g_cancelLlm.exchange(false);"),
+    "g_cancelLlm must be reset to false inside the g_llmMutex lock at the start of nativeGenerateStream"
+  );
+  assert.ok(
+    engineJava.includes("FIRST_TOKEN_WATCHDOG_TIMEOUT_MS = 20000L") &&
+      engineJava.includes('"LocalLLM:Stall"') &&
+      engineJava.includes('"LocalLLM:TokenSample"') &&
+      engineJava.includes("this.inferenceThreads = 4;") &&
+      engineJava.includes("getLastNativeError"),
+    "LocalVoiceEngine.java must implement the 20s LocalLLM:Stall watchdog, LocalLLM:TokenSample logging, 4 threads, and getLastNativeError"
+  );
+
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {
     process.exit(0);

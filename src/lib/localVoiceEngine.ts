@@ -2,7 +2,10 @@ import { Capacitor, registerPlugin } from '@capacitor/core';
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import {
   buildSierraSystemInstruction,
-  getConversationSummaries,
+  isMemoryInjectionEnabled,
+  setMemoryInjectionEnabled,
+  MAX_INJECTED_MEMORY_SUMMARIES,
+  MAX_INJECTED_MEMORY_CHARS,
   type CompanionIdentity,
   type PersonaId,
   type ContentMode,
@@ -64,6 +67,7 @@ export interface LocalVoiceSettings {
   bargeInSustainedMs: number;
   bargeInThreshold: number;
   bargeInSpeakerBoost: number;
+  injectMemory?: boolean;
 }
 
 export interface LocalVoiceMemoryAndSpeedStats {
@@ -75,6 +79,8 @@ export interface LocalVoiceMemoryAndSpeedStats {
   lastTurnLatencyMs: number;
   thermalStatus: 'none' | 'light' | 'moderate' | 'severe' | 'critical' | string;
   modelLoaded: boolean;
+  inferenceThreads?: number;
+  lastNativeError?: string;
 }
 
 export const LIVE_VOICE_PROVIDER_STORAGE_KEY = 'sierra_live_voice_provider';
@@ -225,6 +231,7 @@ export const DEFAULT_LOCAL_VOICE_SETTINGS: LocalVoiceSettings = {
   bargeInSustainedMs: 250,
   bargeInThreshold: 0.65,
   bargeInSpeakerBoost: 0.15,
+  injectMemory: true,
 };
 
 export function getLiveVoiceProvider(): LiveVoiceProviderId {
@@ -255,11 +262,16 @@ export function getLocalVoiceSettings(): LocalVoiceSettings {
         return {
           ...DEFAULT_LOCAL_VOICE_SETTINGS,
           ...parsed,
+          injectMemory:
+            parsed.injectMemory !== undefined ? Boolean(parsed.injectMemory) : isMemoryInjectionEnabled(),
         };
       }
     }
   } catch {}
-  return { ...DEFAULT_LOCAL_VOICE_SETTINGS };
+  return {
+    ...DEFAULT_LOCAL_VOICE_SETTINGS,
+    injectMemory: isMemoryInjectionEnabled(),
+  };
 }
 
 export function saveLocalVoiceSettings(patch: Partial<LocalVoiceSettings>): LocalVoiceSettings {
@@ -267,6 +279,9 @@ export function saveLocalVoiceSettings(patch: Partial<LocalVoiceSettings>): Loca
     ...getLocalVoiceSettings(),
     ...patch,
   };
+  if (patch.injectMemory !== undefined) {
+    setMemoryInjectionEnabled(Boolean(patch.injectMemory));
+  }
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(LOCAL_VOICE_SETTINGS_STORAGE_KEY, JSON.stringify(next));
@@ -1406,23 +1421,27 @@ export function buildLocalConversationPrompt(params: {
   userUtterance?: string;
   userMessage?: string;
   customDirectives?: string;
+  injectMemory?: boolean;
 }): string {
+  const memoryEnabled =
+    params.injectMemory !== undefined ? Boolean(params.injectMemory) : isMemoryInjectionEnabled();
+
   const baseSystemPrompt = buildSierraSystemInstruction(
     params.personaId,
     params.contentMode,
     params.customDirectives,
     'en-US',
     params.identity,
+    undefined,
+    undefined,
+    undefined,
+    {
+      injectMemory: memoryEnabled,
+      maxSummaries: MAX_INJECTED_MEMORY_SUMMARIES,
+      maxMemoryChars: MAX_INJECTED_MEMORY_CHARS,
+      omitCloudToolSchemas: true,
+    },
   );
-
-  const summaries = getConversationSummaries();
-  const memoryBlock =
-    summaries.length > 0
-      ? `\n\n[Local Memory Summaries]\n${summaries
-          .slice(0, 5)
-          .map((s) => `- ${s.summary}`)
-          .join('\n')}`
-      : '';
 
   const spokenReplyDirective = `\n\n[LOCAL ON-DEVICE VOICE CONVERSATION RULES]
 - You are running 100% offline on the user's phone in a real-time spoken voice conversation.
@@ -1430,12 +1449,13 @@ export function buildLocalConversationPrompt(params: {
 - NEVER use markdown formatting, asterisks, bullet lists, numbered lists, code blocks, or emojis.
 - Speak directly as ${params.identity === 'tyler' ? 'Tyler' : 'Sierra'}.`;
 
-  const fullSystem = `${baseSystemPrompt}${memoryBlock}${spokenReplyDirective}`;
-  const historyList = (params.history ?? params.turns ?? []).slice(-40);
+  const fullSystem = `${baseSystemPrompt}${spokenReplyDirective}`;
+  const historyList = (params.history ?? params.turns ?? []).slice(-12);
   const latestUser = (params.userUtterance ?? params.userMessage ?? '').trim();
 
+  let out = '';
   if (params.chatTemplate === 'llama3') {
-    let out = `<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n${fullSystem}<|eot_id|>`;
+    out = `<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n${fullSystem}<|eot_id|>`;
     for (const msg of historyList) {
       out += `<|start_header_id|>${msg.role}<|end_header_id|>\n\n${msg.content}<|eot_id|>`;
     }
@@ -1446,21 +1466,25 @@ export function buildLocalConversationPrompt(params: {
       out += `<|start_header_id|>user<|end_header_id|>\n\n${latestUser}<|eot_id|>`;
     }
     out += `<|start_header_id|>assistant<|end_header_id|>\n\n`;
-    return out;
+  } else {
+    // Default to ChatML (<|im_start|>...<|im_end|>)
+    out = `<|im_start|>system\n${fullSystem}<|im_end|>\n`;
+    for (const msg of historyList) {
+      out += `<|im_start|>${msg.role}\n${msg.content}<|im_end|>\n`;
+    }
+    if (
+      latestUser &&
+      (historyList.length === 0 || historyList[historyList.length - 1].content !== latestUser)
+    ) {
+      out += `<|im_start|>user\n${latestUser}<|im_end|>\n`;
+    }
+    out += `<|im_start|>assistant\n`;
   }
 
-  // Default to ChatML (<|im_start|>...<|im_end|>)
-  let out = `<|im_start|>system\n${fullSystem}<|im_end|>\n`;
-  for (const msg of historyList) {
-    out += `<|im_start|>${msg.role}\n${msg.content}<|im_end|>\n`;
-  }
-  if (
-    latestUser &&
-    (historyList.length === 0 || historyList[historyList.length - 1].content !== latestUser)
-  ) {
-    out += `<|im_start|>user\n${latestUser}<|im_end|>\n`;
-  }
-  out += `<|im_start|>assistant\n`;
+  addDebugLog(
+    'LocalLLM:PromptBuilt',
+    `Final prompt length: ${out.length} chars (chatTemplate=${params.chatTemplate}, memoryInjection=${memoryEnabled ? 'ON (max 3 / 600 chars)' : 'OFF'}, historyMessages=${historyList.length})`,
+  );
   return out;
 }
 
@@ -1521,9 +1545,11 @@ export interface SierraLocalVoicePluginInterface {
     oom?: boolean;
     reason?: string;
     activeTtsEngine?: LocalTtsEngineId;
+    inferenceThreads?: number;
     selfTestText?: string;
     selfTestTokensPerSec?: number;
     selfTestElapsedMs?: number;
+    lastNativeError?: string;
   }>;
   unloadModels(): Promise<{ ok: boolean }>;
   startLocalSession(options: {
@@ -1536,7 +1562,12 @@ export interface SierraLocalVoicePluginInterface {
     ttsEngine: LocalTtsEngineId;
     chatTemplate: LocalChatTemplateId;
     systemPrompt: string;
-  }): Promise<{ ok: boolean; activeTtsEngine?: LocalTtsEngineId; reason?: string }>;
+  }): Promise<{
+    ok: boolean;
+    activeTtsEngine?: LocalTtsEngineId;
+    inferenceThreads?: number;
+    reason?: string;
+  }>;
   stopLocalSession(): Promise<{ ok: boolean }>;
   interruptTurn(): Promise<{ ok: boolean }>;
   setSpeakingState(options: { speaking: boolean; turnId?: number }): Promise<{ ok: boolean }>;
@@ -1555,6 +1586,8 @@ export interface SierraLocalVoicePluginInterface {
     totalLatencyMs: number;
     generatedTokens?: number;
     interrupted?: boolean;
+    stopReason?: string;
+    lastNativeError?: string;
     reason?: string;
   }>;
   synthesizePiperSentence(options: { sentence: string }): Promise<{

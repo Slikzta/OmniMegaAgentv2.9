@@ -460,6 +460,43 @@ export function LocalVoiceSettingsCard({
         </div>
       </div>
 
+      {/* Last Native Error & Memory Injection Toggle */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3 rounded-xl bg-zinc-950/70 border border-zinc-800/80">
+        <div data-testid="local-voice-last-native-error">
+          <div className="text-[10px] text-zinc-500 uppercase font-semibold mb-0.5">
+            Last Native Error {stats.inferenceThreads ? `(Threads: ${stats.inferenceThreads})` : ''}
+          </div>
+          <div
+            className={cn(
+              'text-xs font-mono break-all whitespace-pre-wrap',
+              stats.lastNativeError ? 'text-red-400 font-semibold' : 'text-zinc-400',
+            )}
+          >
+            {stats.lastNativeError && stats.lastNativeError.trim().length > 0
+              ? stats.lastNativeError
+              : 'None'}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 sm:border-l sm:border-zinc-800 sm:pl-3">
+          <div>
+            <div className="text-xs font-semibold text-zinc-200">
+              Inject Memory Summaries
+            </div>
+            <div className="text-[10px] text-zinc-400">
+              Capped at 3 recent summaries &amp; 600 chars max for fast prompt eval
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            data-testid="local-voice-inject-memory-toggle"
+            checked={settings.injectMemory !== false}
+            onChange={(e) => handleUpdateSettings({ injectMemory: e.target.checked })}
+            className="w-4 h-4 accent-purple-500 rounded cursor-pointer shrink-0"
+          />
+        </div>
+      </div>
+
       {/* Model & Pipeline Settings */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>

@@ -2984,6 +2984,21 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           return;
         }
 
+        // Clean up any prior listeners and attach diagnostic listener before loadModels
+        for (const l of localListenersRef.current) {
+          await l.remove().catch(() => {});
+        }
+        localListenersRef.current = [];
+
+        const diagListener = await plugin.addListener('localDiagnostic', (evt) => {
+          const cat = String(evt?.category || 'LocalLLM:Diag');
+          const det = String(evt?.detail || '');
+          if (det) {
+            addDebugLog(cat, det);
+          }
+        });
+        localListenersRef.current.push(diagListener);
+
         setLocalVoiceStatus('loading_model');
         const llmSpec = getActiveLlmArtifactSpec(localCfg);
         const whisperSpec = LOCAL_WHISPER_MODELS[localCfg.whisperSize] || LOCAL_WHISPER_MODELS['base.en'];
@@ -3006,6 +3021,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           setLocalVoiceStatus('error');
           const errReason =
             loadRes.reason ||
+            loadRes.lastNativeError ||
             (loadRes.oom
               ? 'Out of memory loading model. Switch to the Small (1.5B Q4) model in Settings.'
               : 'Failed to load local models.');
@@ -3020,7 +3036,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         if (loadRes.selfTestText !== undefined) {
           addDebugLog(
             'LocalVoice:SelfTest',
-            `Startup 3-token llama.cpp self-test OK: generated="${loadRes.selfTestText}" speed=${loadRes.selfTestTokensPerSec ?? 0} tok/s elapsed=${loadRes.selfTestElapsedMs ?? 0}ms`,
+            `Startup 3-token llama.cpp self-test OK: generated="${loadRes.selfTestText}" speed=${loadRes.selfTestTokensPerSec ?? 0} tok/s elapsed=${loadRes.selfTestElapsedMs ?? 0}ms (threads=${loadRes.inferenceThreads ?? 4})`,
           );
         }
         if (localCfg.ttsEngine === 'piper' && actualTtsEngine === 'android_tts') {
@@ -3078,6 +3094,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           if (!cleanText) return;
 
           if (Capacitor.isNativePlatform()) {
+            await plugin.setSpeakingState({ speaking: true, turnId }).catch(() => {});
             addDebugLog(
               'LocalTTS:Speak',
               `[Turn #${turnId}] Speaking via ${actualTtsEngine} (${cleanText.length} chars): "${cleanText}"`,
@@ -3097,6 +3114,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           }
 
           if (typeof window !== 'undefined' && window.speechSynthesis) {
+            await plugin.setSpeakingState({ speaking: true, turnId }).catch(() => {});
             await new Promise<void>((resolve) => {
               const utterance = new SpeechSynthesisUtterance(cleanText);
               utterance.lang = 'en-US';
@@ -3115,15 +3133,15 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               return;
             }
             if (chunk.pcmBase64) {
+              await plugin.setSpeakingState({ speaking: true, turnId }).catch(() => {});
               await playAudio(chunk.pcmBase64);
             } else {
-              await playLocalSentenceTts(chunk.sentence, turnId);
+              await playLocalSentenceTts(chunk.sentence || '', turnId);
             }
           },
           onSentenceStarted: (sentence, idx, turnId) => {
             if (stateMachine.isTurnCancelled(turnId)) return;
             stateMachine.markSentencePlaybackStarted(sentence, turnId);
-            void plugin.setSpeakingState({ speaking: true, turnId }).catch(() => {});
             addDebugLog(
               'LocalTTS:SentenceStart',
               `[Turn #${turnId} Sentence #${idx} engine=${actualTtsEngine}] "${sentence}"`,
@@ -3141,12 +3159,6 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         });
         localTtsQueueRef.current = ttsQueue;
 
-        // Clean up any prior listeners
-        for (const l of localListenersRef.current) {
-          await l.remove().catch(() => {});
-        }
-        localListenersRef.current = [];
-
         const statusListener = await plugin.addListener('localVoiceStatus', (evt) => {
           if (evt?.status) {
             const st = evt.status as LocalVoiceStatus;
@@ -3156,7 +3168,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               return;
             }
             if (st === 'error') {
-              const errMsg = evt.detail || 'Local voice engine error';
+              const errMsg = evt.detail || evt.lastNativeError || 'Local voice engine error';
               setConnectionError(errMsg);
             }
             setLocalVoiceStatus(st);
@@ -3194,6 +3206,8 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
           stateMachine.recordUserUtteranceInHistory(text);
           const turnId = stateMachine.beginAssistantThinking();
+          // Ensure speaking state is false while thinking so speaker boost is NOT active before TTS starts
+          void plugin.setSpeakingState({ speaking: false, turnId }).catch(() => {});
           ttsQueue.beginTurn(turnId);
           const splitter = new LocalSentenceSplitter();
           let firstAudioLogged = false;
@@ -3221,6 +3235,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           });
 
           try {
+            const latestCfg = getLocalVoiceSettings();
             const customDirectives =
               (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
             const fullPrompt = buildLocalConversationPrompt({
@@ -3231,6 +3246,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               identity: companionIdentity,
               contentMode,
               customDirectives,
+              injectMemory: latestCfg.injectMemory ?? true,
             });
 
             const genRes = await plugin.generateLocalReply({
@@ -3240,6 +3256,18 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               chatTemplate: llmSpec.chatTemplate || 'llama3',
               ttsEngine: actualTtsEngine,
             });
+
+            if (!genRes || !genRes.ok) {
+              const errReason =
+                genRes?.reason || genRes?.lastNativeError || 'Local LLM generation returned an error';
+              setLocalVoiceStatus('error');
+              setIsThinking(false);
+              isThinkingRef.current = false;
+              addDebugLog('LocalLLM:Error', `[Turn #${turnId}] ${errReason}`);
+              setConnectionError(errReason);
+              toast.error(errReason);
+              return;
+            }
 
             const turnCancelled =
               Boolean(genRes.interrupted) ||
@@ -3258,10 +3286,10 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               }
             }
 
-            if (genRes.ok && genRes.replyText) {
+            if (genRes.replyText) {
               addDebugLog(
                 'LocalLLM:ReplyComplete',
-                `[Turn #${turnId}] speed=${genRes.tokensPerSec} tok/s, ttfa=${genRes.timeToFirstAudioMs}ms, totalLatency=${genRes.totalLatencyMs}ms, interrupted=${turnCancelled} | reply="${genRes.replyText}"`,
+                `[Turn #${turnId}] stopReason=${genRes.stopReason || 'done'}, tokens=${genRes.generatedTokens ?? 0}, speed=${genRes.tokensPerSec} tok/s, ttfa=${genRes.timeToFirstAudioMs}ms, totalLatency=${genRes.totalLatencyMs}ms, interrupted=${turnCancelled} | reply="${genRes.replyText}"`,
               );
               if (!turnCancelled && !isPlaceholderOrErrorTurn(genRes.replyText)) {
                 setTranscripts((prev) => [
@@ -3274,13 +3302,28 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                   },
                 ]);
               }
-            } else if (!genRes.ok) {
+            } else if (turnCancelled) {
+              addDebugLog(
+                'LocalLLM:Cancelled',
+                `[Turn #${turnId}] Generation cancelled before producing reply text (stopReason=${genRes.stopReason || 'cancelled'})`,
+              );
+            } else {
+              const emptyErr = `[Turn #${turnId}] LLM returned empty replyText without cancellation (stopReason=${genRes.stopReason || 'unknown'})`;
               setLocalVoiceStatus('error');
-              const errReason = genRes.reason || 'Local LLM generation failed';
-              addDebugLog('LocalLLM:Error', errReason);
-              setConnectionError(errReason);
-              toast.error(errReason);
+              setIsThinking(false);
+              isThinkingRef.current = false;
+              addDebugLog('LocalLLM:Error', emptyErr);
+              setConnectionError(emptyErr);
+              toast.error(emptyErr);
             }
+          } catch (genErr: any) {
+            const errMsg = genErr?.message || String(genErr) || 'Exception in generateLocalReply';
+            setLocalVoiceStatus('error');
+            setIsThinking(false);
+            isThinkingRef.current = false;
+            addDebugLog('LocalLLM:Error', `[Turn #${turnId}] Exception: ${errMsg}`);
+            setConnectionError(errMsg);
+            toast.error(errMsg);
           } finally {
             await tokListener.remove().catch(() => {});
           }
@@ -3319,7 +3362,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         setConnectionError(null);
         addDebugLog(
           'LocalVoice:SessionActive',
-          `Local (on-phone) session active: LLM=${llmSpec.filename}, Whisper=${whisperSpec.filename}, TTS=${sessionTtsEngine}`,
+          `Local (on-phone) session active: LLM=${llmSpec.filename}, Whisper=${whisperSpec.filename}, TTS=${sessionTtsEngine}, threads=${startRes.inferenceThreads ?? loadRes.inferenceThreads ?? 4}`,
         );
         toast.success('Local (on-phone) Voice active — 100% offline!');
         return;

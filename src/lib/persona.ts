@@ -2084,9 +2084,26 @@ export function clearConversationSummaries(): void {
   localStorage.removeItem(STORAGE_KEY_CONVERSATION_SUMMARIES);
 }
 
+export const STORAGE_KEY_MEMORY_INJECTION_ENABLED = 'sierra_memory_injection_enabled';
+export const MAX_INJECTED_MEMORY_SUMMARIES = 3;
+export const MAX_INJECTED_MEMORY_CHARS = 600;
+
+export function isMemoryInjectionEnabled(): boolean {
+  if (typeof localStorage === 'undefined') return true;
+  const raw = localStorage.getItem(STORAGE_KEY_MEMORY_INJECTION_ENABLED);
+  if (raw === 'false' || raw === '0') return false;
+  return true;
+}
+
+export function setMemoryInjectionEnabled(enabled: boolean): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(STORAGE_KEY_MEMORY_INJECTION_ENABLED, enabled ? 'true' : 'false');
+  } catch {}
+}
+
 /**
- * Builds the effective system instruction dynamically for any persona and content mode,
- * preserving consistent personality while activating the appropriate content directives,
+ * Builds the complete system instruction for Sierra/Tyler including persona, content mode,
  * honesty rules, Voice Style Directive, and recent on-device conversation summaries.
  */
 export function buildSierraSystemInstruction(
@@ -2097,7 +2114,13 @@ export function buildSierraSystemInstruction(
   identityParam?: CompanionIdentity,
   accentOverride?: string,
   toneOverride?: string,
-  capabilitiesOverride?: Partial<SierraVoiceCapabilitiesState>
+  capabilitiesOverride?: Partial<SierraVoiceCapabilitiesState>,
+  options?: {
+    injectMemory?: boolean;
+    maxSummaries?: number;
+    maxMemoryChars?: number;
+    omitCloudToolSchemas?: boolean;
+  }
 ): string {
   const activeIdentity = identityParam || getActiveIdentity();
   const safePersona: PersonaId = personaId in UNIFIED_PERSONAS ? (personaId as PersonaId) : getActivePersonaId();
@@ -2129,43 +2152,71 @@ export function buildSierraSystemInstruction(
       : `${instruction}\n\n${voiceStyleDirective}`;
 
   const modeConfig = CONTENT_MODES[contentMode] || CONTENT_MODES.sfw;
-  const honestyDirective = buildCapabilityHonestyDirective(capabilitiesOverride);
-  const voiceToolsPrompt = buildVoiceToolsSystemPromptSection();
-  const deviceToolsPrompt = buildDeviceControlSystemPromptSection();
-  const emailToolsPrompt = buildEmailToolsSystemPromptSection();
-
   const sections: string[] = [
     instructionWithVoiceStyle,
     `\n---\n${modeConfig.directives}`,
-    `\n---\n${honestyDirective}`,
-    `\n---\n${voiceToolsPrompt}`,
-    `\n---\n${deviceToolsPrompt}`,
-    `\n---\n${emailToolsPrompt}`,
   ];
 
-  // Re-read summaries fresh from localStorage at each session start (already filtered of non-Latin script)
-  const recentSummaries = getConversationSummaries();
-  const injectedSummaries = recentSummaries.slice(-15);
-  if (injectedSummaries.length > 0) {
-    const formattedSummaries = injectedSummaries
-      .map((item) => {
-        const dateStr = new Date(item.updatedAt).toISOString().split('T')[0];
-        const label = item.title ? `${item.source.toUpperCase()}: ${item.title}` : item.source.toUpperCase();
-        return `- [${dateStr} | ${label}] ${item.summary}`;
-      })
-      .join('\n');
-    addDebugLog(
-      'Memory',
-      `[Memory] Injected ${injectedSummaries.length} summaries, ${formattedSummaries.length} chars`
-    );
+  if (!options?.omitCloudToolSchemas) {
+    const honestyDirective = buildCapabilityHonestyDirective(capabilitiesOverride);
+    const voiceToolsPrompt = buildVoiceToolsSystemPromptSection();
+    const deviceToolsPrompt = buildDeviceControlSystemPromptSection();
+    const emailToolsPrompt = buildEmailToolsSystemPromptSection();
     sections.push(
-      `\n---\nInjected Conversation Summaries (On-Device Memory):\n${formattedSummaries}`
+      `\n---\n${honestyDirective}`,
+      `\n---\n${voiceToolsPrompt}`,
+      `\n---\n${deviceToolsPrompt}`,
+      `\n---\n${emailToolsPrompt}`
+    );
+  }
+
+  // Re-read summaries fresh from localStorage at each session start (capped at 3 most recent summaries & 600 chars max)
+  const memoryEnabled = options?.injectMemory !== undefined ? options.injectMemory : isMemoryInjectionEnabled();
+  const maxSummaries = options?.maxSummaries ?? MAX_INJECTED_MEMORY_SUMMARIES;
+  const maxMemoryChars = options?.maxMemoryChars ?? MAX_INJECTED_MEMORY_CHARS;
+
+  if (!memoryEnabled) {
+    addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars (memory injection disabled)`);
+    sections.push(
+      `\n---\nInjected Conversation Summaries (On-Device Memory):\nMemory injection is turned off in Settings.`
     );
   } else {
-    addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars`);
-    sections.push(
-      `\n---\nInjected Conversation Summaries (On-Device Memory):\nNo prior conversation summaries stored on this device yet.`
-    );
+    const recentSummaries = getConversationSummaries();
+    const candidates = recentSummaries.slice(-maxSummaries);
+    if (candidates.length > 0) {
+      const selectedLines: string[] = [];
+      let totalChars = 0;
+      // Pick from most recent backwards or in chronological order within the 3 most recent,
+      // ensuring total formatted length never exceeds maxMemoryChars (600 chars)
+      for (const item of candidates) {
+        const dateStr = new Date(item.updatedAt).toISOString().split('T')[0];
+        const label = item.title ? `${item.source.toUpperCase()}: ${item.title}` : item.source.toUpperCase();
+        const rawLine = `- [${dateStr} | ${label}] ${item.summary}`;
+        const separatorLen = selectedLines.length > 0 ? 1 : 0;
+        const remainingBudget = maxMemoryChars - totalChars - separatorLen;
+        if (remainingBudget <= 16) {
+          break;
+        }
+        const clippedLine =
+          rawLine.length > remainingBudget ? `${rawLine.slice(0, Math.max(0, remainingBudget - 3))}...` : rawLine;
+        selectedLines.push(clippedLine);
+        totalChars += separatorLen + clippedLine.length;
+      }
+
+      const formattedSummaries = selectedLines.join('\n').slice(0, maxMemoryChars);
+      addDebugLog(
+        'Memory',
+        `[Memory] Injected ${selectedLines.length} summaries, ${formattedSummaries.length} chars`
+      );
+      sections.push(
+        `\n---\nInjected Conversation Summaries (On-Device Memory):\n${formattedSummaries}`
+      );
+    } else {
+      addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars`);
+      sections.push(
+        `\n---\nInjected Conversation Summaries (On-Device Memory):\nNo prior conversation summaries stored on this device yet.`
+      );
+    }
   }
 
   // Language Lock: use derived locale and explicitly state "English with a [accent] accent" so it never contradicts Voice Style Directive
