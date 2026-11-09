@@ -504,8 +504,8 @@ export function LocalVoiceSettingsCard({
             onChange={(e) => handleUpdateSettings({ ttsEngine: e.target.value as LocalTtsEngineId })}
             className="w-full bg-zinc-950 border border-zinc-800 text-white rounded-lg h-9 px-2.5 text-xs"
           >
-            <option value="piper">Piper ONNX (en_US-lessac-medium + Android Fallback)</option>
-            <option value="android_tts">Android System Offline TextToSpeech</option>
+            <option value="android_tts">Android System Offline TextToSpeech (Active)</option>
+            <option value="piper">Piper Voice Assets + Android System TTS Playback</option>
           </select>
         </div>
       </div>

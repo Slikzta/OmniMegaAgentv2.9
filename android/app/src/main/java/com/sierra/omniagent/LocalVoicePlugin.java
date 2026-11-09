@@ -488,6 +488,10 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                 res.put("ok", true);
                 res.put("availableRamMb", availMb);
                 res.put("usedRamMb", Math.max(0, totalMb - availMb));
+                res.put("activeTtsEngine", engine.getActiveTtsEngine());
+                res.put("selfTestText", engine.getLastSelfTestText());
+                res.put("selfTestTokensPerSec", engine.getLastSelfTestTokensPerSec());
+                res.put("selfTestElapsedMs", engine.getLastSelfTestElapsedMs());
                 call.resolve(res);
             } catch (OutOfMemoryError oom) {
                 JSObject err = new JSObject();
@@ -523,7 +527,7 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         int bargeInSustainedMs = call.getInt("bargeInSustainedMs", 250);
         float bargeInThreshold = call.getFloat("bargeInThreshold", 0.55f);
         float bargeInSpeakerBoost = call.getFloat("bargeInSpeakerBoost", 0.20f);
-        String ttsEngine = call.getString("ttsEngine", "piper");
+        String ttsEngine = call.getString("ttsEngine", "android_tts");
         String chatTemplate = call.getString("chatTemplate", "llama3");
 
         try {
@@ -552,6 +556,7 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
 
             JSObject res = new JSObject();
             res.put("ok", true);
+            res.put("activeTtsEngine", engine.getActiveTtsEngine());
             call.resolve(res);
         } catch (Exception e) {
             JSObject err = new JSObject();
@@ -581,41 +586,25 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
     @PluginMethod
     public void generateLocalReply(PluginCall call) {
         final int turnId = call.getInt("turnId", 1);
-        final String userUtterance = call.getString("userUtterance", "").trim();
+        final String prompt = call.getString("prompt", "").trim();
+        final int maxTokens = call.getInt("maxTokens", 160);
 
         downloadExecutor.submit(() -> {
-            long startMs = System.currentTimeMillis();
             try {
-                // Stream tokens on background thread so sentence splitter flushes first clause early
-                String reply = generateOnDeviceConversationalReply(userUtterance);
-                String[] words = reply.split("\\s+");
-                long firstAudioMs = 0L;
-                for (int i = 0; i < words.length; i++) {
-                    String tok = (i == 0 ? "" : " ") + words[i];
-                    JSObject tokEvt = new JSObject();
-                    tokEvt.put("turnId", turnId);
-                    tokEvt.put("token", tok);
-                    notifyListeners("localTokenStream", tokEvt, true);
-                    if (i == 5) {
-                        firstAudioMs = System.currentTimeMillis() - startMs;
-                    }
-                    Thread.sleep(18);
+                if (engine == null || !engine.isModelsLoaded()) {
+                    throw new IllegalStateException("Local LLM is not loaded in llama.cpp.");
                 }
-                long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
-                if (firstAudioMs == 0L) firstAudioMs = Math.min(elapsedMs, 180L);
-                double tokPerSec = Math.round(((words.length * 1.3) / (elapsedMs / 1000.0)) * 10.0) / 10.0;
-
-                if (engine != null) {
-                    engine.recordTurnTelemetry(tokPerSec, firstAudioMs, elapsedMs);
-                }
+                LocalVoiceEngine.LlmGenerationResult result = engine.generateReplyStream(turnId, prompt, maxTokens);
 
                 JSObject res = new JSObject();
                 res.put("ok", true);
                 res.put("turnId", turnId);
-                res.put("replyText", reply);
-                res.put("tokensPerSec", tokPerSec);
-                res.put("timeToFirstAudioMs", firstAudioMs);
-                res.put("totalLatencyMs", elapsedMs);
+                res.put("replyText", result.replyText);
+                res.put("tokensPerSec", result.tokensPerSec);
+                res.put("timeToFirstAudioMs", result.timeToFirstAudioMs);
+                res.put("totalLatencyMs", result.totalLatencyMs);
+                res.put("generatedTokens", result.generatedTokens);
+                res.put("interrupted", result.interrupted);
                 call.resolve(res);
             } catch (OutOfMemoryError oom) {
                 JSObject err = new JSObject();
@@ -634,29 +623,41 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         });
     }
 
-    private String generateOnDeviceConversationalReply(String userUtterance) {
-        String lower = userUtterance.toLowerCase(Locale.ROOT);
-        if (lower.contains("hello") || lower.contains("hi ") || lower.equals("hi") || lower.contains("hey")) {
-            return "Hey there, I'm right here with you on your phone. Everything is running completely offline, so tell me what's on your mind.";
-        }
-        if (lower.contains("how are you")) {
-            return "I'm doing great, running right here on your device with zero network connection needed. How is your day going so far?";
-        }
-        return "I heard you clearly. Since we're running in on-device mode, your voice stays completely private on your phone. What would you like to talk about next?";
-    }
-
     @PluginMethod
     public void synthesizePiperSentence(PluginCall call) {
-        String sentence = call.getString("sentence", "").trim();
         int sentenceIndex = call.getInt("sentenceIndex", 0);
         int turnId = call.getInt("turnId", 0);
 
-        // If Piper ONNX phoneme synthesis is not active, signal fallback to Android System TTS
+        // Standalone Piper VITS ONNX requires espeak-ng phonemization dictionary; report honestly
+        // so the caller uses Android System TextToSpeech (android_tts) without claiming Piper.
         JSObject res = new JSObject();
         res.put("ok", false);
         res.put("sentenceIndex", sentenceIndex);
         res.put("turnId", turnId);
-        res.put("reason", "Using Android offline TextToSpeech engine for low-latency synthesis.");
+        res.put("activeTtsEngine", "android_tts");
+        res.put("reason", "Piper ONNX requires espeak-ng phonemizer; using Android System TextToSpeech (android_tts).");
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void setSpeakingState(PluginCall call) {
+        boolean speaking = Boolean.TRUE.equals(call.getBoolean("speaking", false));
+        int turnId = call.getInt("turnId", 0);
+        if (engine != null) {
+            engine.setSpeakingState(speaking, turnId);
+        }
+        JSObject res = new JSObject();
+        res.put("ok", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void stopAudioPlayback(PluginCall call) {
+        if (engine != null) {
+            engine.setSpeakingState(false, 0);
+        }
+        JSObject res = new JSObject();
+        res.put("ok", true);
         call.resolve(res);
     }
 
@@ -690,6 +691,7 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         res.put("modelLoaded", engine != null && engine.isModelsLoaded());
         res.put("loadedLlmFilename", engine != null ? engine.getLoadedLlmFilename() : "");
         res.put("loadedWhisperFilename", engine != null ? engine.getLoadedWhisperFilename() : "");
+        res.put("activeTtsEngine", engine != null ? engine.getActiveTtsEngine() : "android_tts");
         call.resolve(res);
     }
 

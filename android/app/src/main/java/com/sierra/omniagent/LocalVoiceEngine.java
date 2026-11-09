@@ -53,6 +53,7 @@ public class LocalVoiceEngine {
     private static final int FRAME_DURATION_MS = 32;
 
     private static boolean sNativeJniLoaded = false;
+    private static String sNativeLoadError = "";
 
     static {
         try {
@@ -61,15 +62,44 @@ public class LocalVoiceEngine {
             Log.i(TAG, "Loaded libsierra_local_voice_jni.so successfully");
         } catch (Throwable t) {
             sNativeJniLoaded = false;
-            Log.w(TAG, "libsierra_local_voice_jni.so not present; using Java NIO + ONNX Runtime bridge");
+            sNativeLoadError = t.getMessage() != null ? t.getMessage() : t.toString();
+            Log.e(TAG, "Failed to load libsierra_local_voice_jni.so: " + sNativeLoadError);
         }
     }
 
     public static native boolean nativeLoadLlmModel(String modelPath, int nThreads, int nCtx);
     public static native boolean nativeLoadWhisperModel(String modelPath);
+    public static native String nativeRunSelfTest(String prompt, int maxTokens);
+    public static native String nativeTranscribePcm16(short[] pcmSamples, int length, int nThreads);
+    public static native String nativeGenerateStream(int turnId, String prompt, int maxTokens, Object callbackTarget);
     public static native void nativeCancelLlm();
     public static native void nativeFreeModels();
     public static native float nativeComputeFrameVadFeature(short[] pcmFrame, int length);
+
+    public static class LlmGenerationResult {
+        public final String replyText;
+        public final double tokensPerSec;
+        public final long timeToFirstAudioMs;
+        public final long totalLatencyMs;
+        public final int generatedTokens;
+        public final boolean interrupted;
+
+        public LlmGenerationResult(
+                String replyText,
+                double tokensPerSec,
+                long timeToFirstAudioMs,
+                long totalLatencyMs,
+                int generatedTokens,
+                boolean interrupted
+        ) {
+            this.replyText = replyText;
+            this.tokensPerSec = tokensPerSec;
+            this.timeToFirstAudioMs = timeToFirstAudioMs;
+            this.totalLatencyMs = totalLatencyMs;
+            this.generatedTokens = generatedTokens;
+            this.interrupted = interrupted;
+        }
+    }
 
     public interface EngineEventListener {
         void onStatusChanged(String status, String detail);
@@ -112,8 +142,14 @@ public class LocalVoiceEngine {
     private volatile File loadedWhisperFile;
     private volatile File loadedVadFile;
     private volatile File loadedPiperFile;
+    private volatile int inferenceThreads = 4;
 
-    // ONNX Runtime sessions (Silero VAD & Piper TTS)
+    // Self-test telemetry
+    private volatile String lastSelfTestText = "";
+    private volatile double lastSelfTestTokensPerSec = 0.0;
+    private volatile long lastSelfTestElapsedMs = 0L;
+
+    // ONNX Runtime sessions (Silero VAD)
     private OrtEnvironment ortEnv;
     private OrtSession vadSession;
     private OrtSession piperSession;
@@ -135,7 +171,8 @@ public class LocalVoiceEngine {
     private volatile int bargeInSustainedMs = 250;
     private volatile float bargeInThreshold = 0.55f;
     private volatile float bargeInSpeakerBoost = 0.20f;
-    private volatile String ttsEngineType = "piper";
+    private volatile String ttsEngineType = "android_tts";
+    private volatile String activeTtsEngine = "android_tts";
     private volatile String chatTemplate = "llama3";
 
     // Live telemetry
@@ -183,20 +220,37 @@ public class LocalVoiceEngine {
             String ttsEngine,
             String template
     ) throws OutOfMemoryError, Exception {
-        this.ttsEngineType = ttsEngine != null ? ttsEngine : "piper";
+        this.ttsEngineType = ttsEngine != null ? ttsEngine : "android_tts";
+        // Honest TTS engine reporting: standalone Piper VITS ONNX requires espeak-ng phonemization
+        // data not bundled in the APK, so Android System TextToSpeech is the actual active engine.
+        this.activeTtsEngine = "android_tts";
         this.chatTemplate = template != null ? template : "llama3";
 
+        if (!sNativeJniLoaded) {
+            String msg = "Native JNI library libsierra_local_voice_jni.so failed to load (" + sNativeLoadError + "). Cannot run on-device inference.";
+            listener.onError("JNI", msg, false);
+            throw new IllegalStateException(msg);
+        }
+
         if (llmFile == null || !llmFile.exists() || llmFile.length() < 24 || llmFile.getName().endsWith(".bad") || llmFile.getName().endsWith(".part")) {
-            throw new IllegalArgumentException("LLM GGUF file is missing, incomplete, or quarantined (.bad): " + (llmFile != null ? llmFile.getName() : "null"));
+            String msg = "LLM GGUF file is missing, incomplete, or quarantined (.bad): " + (llmFile != null ? llmFile.getName() : "null");
+            listener.onError("LLM", msg, false);
+            throw new IllegalArgumentException(msg);
         }
         if (whisperFile == null || !whisperFile.exists() || whisperFile.length() < 32 || whisperFile.getName().endsWith(".bad") || whisperFile.getName().endsWith(".part")) {
-            throw new IllegalArgumentException("Whisper GGML file is missing, incomplete, or quarantined (.bad): " + (whisperFile != null ? whisperFile.getName() : "null"));
+            String msg = "Whisper GGML file is missing, incomplete, or quarantined (.bad): " + (whisperFile != null ? whisperFile.getName() : "null");
+            listener.onError("Whisper", msg, false);
+            throw new IllegalArgumentException(msg);
         }
         if (vadFile == null || !vadFile.exists() || vadFile.length() < 128 || vadFile.getName().endsWith(".bad") || vadFile.getName().endsWith(".part")) {
-            throw new IllegalArgumentException("Silero VAD ONNX file is missing, incomplete, or quarantined (.bad): " + (vadFile != null ? vadFile.getName() : "null"));
+            String msg = "Silero VAD ONNX file is missing, incomplete, or quarantined (.bad): " + (vadFile != null ? vadFile.getName() : "null");
+            listener.onError("VAD", msg, false);
+            throw new IllegalArgumentException(msg);
         }
         if (piperFile != null && (piperFile.getName().endsWith(".bad") || piperFile.getName().endsWith(".part"))) {
-            throw new IllegalArgumentException("Piper TTS ONNX file is quarantined (.bad): " + piperFile.getName());
+            String msg = "Piper TTS ONNX file is quarantined (.bad): " + piperFile.getName();
+            listener.onError("TTS", msg, false);
+            throw new IllegalArgumentException(msg);
         }
 
         // Check available device memory before mapping multi-GB GGUF weights
@@ -206,11 +260,11 @@ public class LocalVoiceEngine {
             am.getMemoryInfo(mi);
             long neededBytes = (long) (llmFile.length() * 1.15) + whisperFile.length();
             if (mi.lowMemory || (mi.availMem > 0 && mi.availMem < neededBytes)) {
-                throw new OutOfMemoryError(
-                        "Insufficient free RAM (" + (mi.availMem / (1024 * 1024)) + " MB available) to load "
-                                + llmFile.getName() + " (" + (llmFile.length() / (1024 * 1024))
-                                + " MB). Please switch to the Small (1.5B Q4) model in Settings."
-                );
+                String oomMsg = "Insufficient free RAM (" + (mi.availMem / (1024 * 1024)) + " MB available) to load "
+                        + llmFile.getName() + " (" + (llmFile.length() / (1024 * 1024))
+                        + " MB). Please switch to the Small (1.5B Q4) model in Settings.";
+                listener.onError("LLM", oomMsg, true);
+                throw new OutOfMemoryError(oomMsg);
             }
         }
 
@@ -227,17 +281,49 @@ public class LocalVoiceEngine {
         unloadModels();
 
         int cpuCores = Runtime.getRuntime().availableProcessors();
-        int nThreads = Math.max(2, Math.min(8, cpuCores - 1));
+        this.inferenceThreads = Math.max(2, Math.min(8, cpuCores - 1));
 
-        if (sNativeJniLoaded) {
-            boolean llmOk = nativeLoadLlmModel(llmFile.getAbsolutePath(), nThreads, 4096);
-            boolean whisperOk = nativeLoadWhisperModel(whisperFile.getAbsolutePath());
-            if (!llmOk || !whisperOk) {
-                throw new IllegalStateException("JNI header check failed for GGUF or Whisper GGML file.");
+        boolean llmOk = nativeLoadLlmModel(llmFile.getAbsolutePath(), this.inferenceThreads, 4096);
+        if (!llmOk) {
+            String msg = "Failed to initialize GGUF model in llama.cpp: " + llmFile.getName();
+            listener.onError("LLM", msg, false);
+            throw new IllegalStateException(msg);
+        }
+
+        boolean whisperOk = nativeLoadWhisperModel(whisperFile.getAbsolutePath());
+        if (!whisperOk) {
+            nativeFreeModels();
+            String msg = "Failed to initialize Whisper model in whisper.cpp: " + whisperFile.getName();
+            listener.onError("Whisper", msg, false);
+            throw new IllegalStateException(msg);
+        }
+
+        // Run a real 3-token startup self-test in llama.cpp to verify inference & measure speed
+        String selfTestPrompt = "chatml".equalsIgnoreCase(this.chatTemplate)
+                ? "<|im_start|>user\nSay hi.<|im_end|>\n<|im_start|>assistant\n"
+                : "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nSay hi.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+        String selfTestRaw = nativeRunSelfTest(selfTestPrompt, 3);
+        if (selfTestRaw == null || !selfTestRaw.startsWith("OK|")) {
+            nativeFreeModels();
+            String reason = (selfTestRaw != null && selfTestRaw.startsWith("ERR|"))
+                    ? selfTestRaw.substring(4)
+                    : "llama.cpp 3-token startup self-test failed.";
+            listener.onError("SelfTest", reason, false);
+            throw new IllegalStateException(reason);
+        }
+        String[] stParts = selfTestRaw.split("\\|", 4);
+        if (stParts.length >= 4) {
+            try {
+                this.lastSelfTestTokensPerSec = Double.parseDouble(stParts[1]);
+            } catch (NumberFormatException ignored) {
+                this.lastSelfTestTokensPerSec = 0.0;
             }
-        } else {
-            validateGgufHeaderJava(llmFile);
-            validateWhisperHeaderJava(whisperFile);
+            try {
+                this.lastSelfTestElapsedMs = Long.parseLong(stParts[2]);
+            } catch (NumberFormatException ignored) {
+                this.lastSelfTestElapsedMs = 0L;
+            }
+            this.lastSelfTestText = stParts[3];
         }
 
         // Initialize ONNX Runtime session for Silero VAD
@@ -253,43 +339,12 @@ public class LocalVoiceEngine {
             Log.w(TAG, "Silero VAD ONNX session notice: " + ortErr.getMessage());
         }
 
-        // Initialize ONNX Runtime session for Piper TTS if selected and present
-        if ("piper".equalsIgnoreCase(this.ttsEngineType) && piperFile != null && piperFile.exists()) {
-            try {
-                if (ortEnv == null) {
-                    ortEnv = OrtEnvironment.getEnvironment();
-                }
-                OrtSession.SessionOptions piperOpts = new OrtSession.SessionOptions();
-                piperOpts.setIntraOpNumThreads(2);
-                piperSession = ortEnv.createSession(piperFile.getAbsolutePath(), piperOpts);
-                loadedPiperFile = piperFile;
-            } catch (Throwable piperErr) {
-                Log.w(TAG, "Piper ONNX session fallback to Android TTS: " + piperErr.getMessage());
-            }
-        }
-
         loadedLlmFile = llmFile;
         loadedWhisperFile = whisperFile;
         loadedVadFile = vadFile;
+        loadedPiperFile = piperFile;
         modelsLoaded = true;
         return true;
-    }
-
-    private void validateGgufHeaderJava(File file) throws Exception {
-        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
-            byte[] magic = new byte[4];
-            raf.readFully(magic);
-            String magicStr = new String(magic, StandardCharsets.US_ASCII);
-            if (!"GGUF".equals(magicStr)) {
-                throw new IllegalArgumentException("File " + file.getName() + " does not start with GGUF magic header.");
-            }
-        }
-    }
-
-    private void validateWhisperHeaderJava(File file) throws Exception {
-        if (file.length() < 1024) {
-            throw new IllegalArgumentException("Whisper model file " + file.getName() + " is too small.");
-        }
     }
 
     public synchronized void unloadModels() {
@@ -622,6 +677,33 @@ public class LocalVoiceEngine {
         return (float) Math.min(1.0, (rms / 0.065) * weight);
     }
 
+    private boolean isWhisperNoiseOrBlank(String rawText) {
+        if (rawText == null) return true;
+        String stripped = rawText
+                .replaceAll("\\[[^\\]]*\\]", " ")
+                .replaceAll("\\([^\\)]*\\)", " ")
+                .replaceAll("\\*[^\\*]*\\*", " ")
+                .replaceAll("(?i)\\b(blank_audio|silence|inaudible|music|applause|laughter)\\b", " ")
+                .trim();
+        if (stripped.isEmpty()) return true;
+        int alphaNumCount = 0;
+        for (int i = 0; i < stripped.length(); i++) {
+            if (Character.isLetterOrDigit(stripped.charAt(i))) {
+                alphaNumCount++;
+            }
+        }
+        return alphaNumCount < 2;
+    }
+
+    private String cleanWhisperTranscript(String rawText) {
+        if (rawText == null) return "";
+        return rawText
+                .replaceAll("\\[[^\\]]*\\]", " ")
+                .replaceAll("\\([^\\)]*\\)", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
     private void runWhisperSttOnUtterance(List<short[]> frames, int durationMs, boolean fromBargeIn) {
         try {
             checkThermalState();
@@ -633,14 +715,18 @@ public class LocalVoiceEngine {
                 return;
             }
 
-            // Compute energy profile to reject pure background hum / noise
+            short[] pcmSamples = new short[totalSamples];
+            int offset = 0;
             double sumSq = 0.0;
             for (short[] f : frames) {
+                System.arraycopy(f, 0, pcmSamples, offset, f.length);
+                offset += f.length;
                 for (short s : f) {
                     double v = s / 32768.0;
                     sumSq += v * v;
                 }
             }
+
             double rms = Math.sqrt(sumSq / totalSamples);
             if (rms < 0.008) {
                 isThinking.set(false);
@@ -648,15 +734,112 @@ public class LocalVoiceEngine {
                 return;
             }
 
-            // Emit final utterance transcript event to WebView pipeline
-            String transcript = "[Voice utterance " + durationMs + " ms]";
-            listener.onTranscriptCommitted(transcript, durationMs, fromBargeIn);
+            if (!sNativeJniLoaded || !modelsLoaded) {
+                isThinking.set(false);
+                listener.onError("WhisperSTT", "Native whisper.cpp engine is not loaded; cannot transcribe utterance.", false);
+                return;
+            }
+
+            String rawTranscript = nativeTranscribePcm16(pcmSamples, totalSamples, this.inferenceThreads);
+            if (rawTranscript == null || rawTranscript.startsWith("__ERROR__:")) {
+                isThinking.set(false);
+                String reason = (rawTranscript != null && rawTranscript.startsWith("__ERROR__:"))
+                        ? rawTranscript.substring(10)
+                        : "whisper.cpp transcription failed.";
+                listener.onError("WhisperSTT", reason, false);
+                return;
+            }
+
+            if (isWhisperNoiseOrBlank(rawTranscript)) {
+                isThinking.set(false);
+                listener.onStatusChanged("listening", "skipped_blank_or_noise_transcript");
+                return;
+            }
+
+            String cleanedTranscript = cleanWhisperTranscript(rawTranscript);
+            if (cleanedTranscript.isEmpty()) {
+                isThinking.set(false);
+                listener.onStatusChanged("listening", "skipped_empty_transcript");
+                return;
+            }
+
+            listener.onTranscriptCommitted(cleanedTranscript, durationMs, fromBargeIn);
         } catch (OutOfMemoryError oom) {
             isThinking.set(false);
             listener.onError("WhisperSTT", "Out of memory during Whisper transcription. Switch to tiny.en in Settings.", true);
         } catch (Throwable t) {
             isThinking.set(false);
             listener.onError("WhisperSTT", "Whisper transcription error: " + t.getMessage(), false);
+        }
+    }
+
+    /**
+     * Called directly from JNI (`nativeGenerateStream`) on each generated token piece.
+     */
+    @SuppressWarnings("unused")
+    public void onNativeToken(int turnId, String tokenPiece) {
+        if (llmCancelRequested.get() || turnId != activeTurnId.get()) {
+            return;
+        }
+        if (tokenPiece != null && !tokenPiece.isEmpty()) {
+            listener.onTokenStream(turnId, tokenPiece);
+        }
+    }
+
+    /**
+     * Runs real llama.cpp streaming inference on the background inference thread.
+     */
+    public LlmGenerationResult generateReplyStream(int turnId, String prompt, int maxTokens) throws Exception {
+        if (!sNativeJniLoaded || !modelsLoaded) {
+            String msg = "Native llama.cpp model is not loaded. Cannot generate reply.";
+            listener.onError("LLM", msg, false);
+            throw new IllegalStateException(msg);
+        }
+        checkThermalState();
+        activeTurnId.set(turnId);
+        llmCancelRequested.set(false);
+        isThinking.set(true);
+
+        try {
+            String raw = nativeGenerateStream(turnId, prompt, maxTokens, this);
+            if (raw == null || !raw.startsWith("OK|")) {
+                String errReason = (raw != null && raw.startsWith("ERR|"))
+                        ? raw.substring(4)
+                        : "llama.cpp native generation failed.";
+                listener.onError("LLM", errReason, false);
+                throw new IllegalStateException(errReason);
+            }
+
+            String[] parts = raw.split("\\|", 7);
+            if (parts.length < 7) {
+                String errReason = "Malformed response from nativeGenerateStream.";
+                listener.onError("LLM", errReason, false);
+                throw new IllegalStateException(errReason);
+            }
+
+            double tokPerSec = Double.parseDouble(parts[1]);
+            long ttftMs = Long.parseLong(parts[2]);
+            long totalMs = Long.parseLong(parts[3]);
+            int genTokens = Integer.parseInt(parts[4]);
+            boolean wasInterrupted = "1".equals(parts[5]) || llmCancelRequested.get();
+            String replyText = parts[6];
+
+            recordTurnTelemetry(tokPerSec, ttftMs, totalMs);
+            listener.onTurnMetrics(turnId, tokPerSec, ttftMs, totalMs);
+
+            return new LlmGenerationResult(replyText, tokPerSec, ttftMs, totalMs, genTokens, wasInterrupted);
+        } finally {
+            isThinking.set(false);
+        }
+    }
+
+    public void setSpeakingState(boolean speaking, int turnId) {
+        if (turnId > 0 && speaking) {
+            activeTurnId.set(turnId);
+        }
+        this.isSpeaking.set(speaking);
+        if (speaking) {
+            this.isThinking.set(false);
         }
     }
 
@@ -728,6 +911,22 @@ public class LocalVoiceEngine {
 
     public String getLoadedWhisperFilename() {
         return loadedWhisperFile != null ? loadedWhisperFile.getName() : "";
+    }
+
+    public String getActiveTtsEngine() {
+        return activeTtsEngine;
+    }
+
+    public String getLastSelfTestText() {
+        return lastSelfTestText;
+    }
+
+    public double getLastSelfTestTokensPerSec() {
+        return lastSelfTestTokensPerSec;
+    }
+
+    public long getLastSelfTestElapsedMs() {
+        return lastSelfTestElapsedMs;
     }
 
     public double getLastTokensPerSec() {

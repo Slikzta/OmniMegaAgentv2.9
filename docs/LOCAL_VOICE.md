@@ -63,9 +63,14 @@ This document describes the architecture, verified model catalog, audio/VAD/STT/
    - **Size**: `63,201,294` bytes (~60.3 MB)
    - **SHA-256**: `5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f`
    - **Companion Config**: `en_US-lessac-medium.onnx.json` (`4,885` bytes, SHA-256 `efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0`)
-   - **Fallback**: Android's built-in offline `TextToSpeech` (via native Android `android.speech.tts.TextToSpeech` in foreground/background service and `@capacitor-community/text-to-speech`), behind the `LocalTtsEngine` interface so Piper ONNX and Android System TTS can be swapped at runtime or fallen back to automatically.
-6. **Checksum Verification & Quarantine Behavior**:
+   - **Active TTS Playback & Honest Reporting**: Because standalone Piper VITS `.onnx` synthesis requires `espeak-ng` phonemization dictionary data that is not bundled in the APK, runtime speech synthesis uses Android's built-in offline `TextToSpeech` (`android_tts`), and both `LocalVoicePlugin.loadModels` / `startLocalSession` and the debug log (`LocalVoice:SessionActive`, `LocalTTS:SentenceStart`, `LocalTTS:Speak`) honestly report `TTS=android_tts` (never `TTS=piper` when Android TTS is speaking).
+6. **Pinned Native JNI Inference Engines (`arm64-v8a`, `-O3 -DNDEBUG`)**:
+   - **LLM Runtime (`llama.cpp`)**: Pinned to tag `b4415` (`https://github.com/ggerganov/llama.cpp.git`) in `android/app/src/main/cpp/CMakeLists.txt`. Compiled with `-O3 -DNDEBUG` across all build types and linked into `libsierra_local_voice_jni.so`. Loads the downloaded `.gguf` via `llama_load_model_from_file`, runs a real 3-token startup self-test (`nativeRunSelfTest`), and streams real generated token pieces via `nativeGenerateStream` -> `LocalVoiceEngine.onNativeToken`.
+   - **STT Runtime (`whisper.cpp`)**: Pinned to tag `v1.7.4` (`https://github.com/ggerganov/whisper.cpp.git`) in `android/app/src/main/cpp/CMakeLists.txt` (shares the exact same `ggml` version as `llama.cpp` `b4415`). Loads `ggml-base.en.bin` / `ggml-tiny.en.bin` via `whisper_init_from_file_with_params` and transcribes committed 16 kHz PCM16 utterances via `whisper_full` in `nativeTranscribePcm16`.
+   - **No Simulation Policy**: If `libsierra_local_voice_jni.so` fails to load or either native model fails to initialize, `LocalVoiceEngine` transitions to `error` with a clear diagnostic message and never falls back to canned or simulated text.
+7. **Checksum Verification & Quarantine Behavior**:
    - Entries with a confirmed 64-character SHA-256 are verified after download. On mismatch, the full expected and actual SHA-256 hashes are displayed in the UI error and recorded in the persistent debug log, and the file is renamed to `<filename>.bad` (never deleted automatically, and never loaded by `LocalVoiceEngine`).
    - Entries with `sha256: null` are verified by exact byte size and log a `"checksum unverified"` warning to the debug log instead of failing the download.
-7. **Zero Bundled Models in APK**:
+8. **Zero Bundled Models in APK**:
    - No `.gguf`, `.bin`, or `.onnx` weights are bundled in `assets/` or `res/raw/`. All weights download on demand into `context.getFilesDir()/local_voice_models/` with HTTP `Range` resume and SHA-256 verification.
+

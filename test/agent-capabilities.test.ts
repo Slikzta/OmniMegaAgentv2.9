@@ -5070,6 +5070,143 @@ test("Test 62: Local (On-Phone) Voice Engine — Sentence Splitter, Turn/Barge-I
   assert.ok(maturePrompt.includes("LOCAL ON-DEVICE VOICE CONVERSATION RULES"));
   assert.ok(maturePrompt.includes("NEVER use markdown"));
 
+  // 7. Barge-In Queue Cancellation: when barge-in interrupts Sentence 1, queued Sentences 2 & 3 must NEVER be spoken
+  const spokenSentences: string[] = [];
+  let ttsStopCalled = 0;
+  let resolveSentence1Playback: (() => void) | null = null;
+
+  const bargeInTtsEngine = {
+    id: "android_tts" as const,
+    isAvailable: async () => true,
+    synthesizeSentence: async (text: string) => ({
+      engineId: "android_tts" as const,
+      sentence: text,
+      sampleRate: 22050,
+    }),
+    stop: async () => {
+      ttsStopCalled++;
+      if (resolveSentence1Playback) {
+        resolveSentence1Playback();
+      }
+    },
+  };
+
+  const bargeInQueue = new LocalTtsQueueCoordinator({
+    primaryEngine: bargeInTtsEngine,
+    fallbackEngine: bargeInTtsEngine,
+    playChunkFn: async (chunk) => {
+      spokenSentences.push(`start:${chunk.sentence}`);
+      if (chunk.sentence.includes("Sentence 1")) {
+        await new Promise<void>((resolve) => {
+          resolveSentence1Playback = resolve;
+        });
+      }
+      spokenSentences.push(`finish:${chunk.sentence}`);
+    },
+  });
+
+  bargeInQueue.beginTurn(42);
+  const s1Promise = bargeInQueue.enqueueSentence("Sentence 1 is speaking now.", 42);
+  const s2Promise = bargeInQueue.enqueueSentence("Sentence 2 was queued before barge-in.", 42);
+  const s3Promise = bargeInQueue.enqueueSentence("Sentence 3 was also queued before barge-in.", 42);
+
+  // Wait until Sentence 1 starts playing
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepStrictEqual(spokenSentences, ["start:Sentence 1 is speaking now."]);
+
+  // Trigger barge-in while Sentence 1 is mid-playback
+  await bargeInQueue.cancelAndClear();
+  assert.strictEqual(bargeInQueue.isTurnCancelled(42), true, "Turn 42 must be marked cancelled after barge-in");
+  assert.ok(ttsStopCalled >= 1, "TTS engine stop() must be invoked immediately on barge-in");
+
+  // Also test late tail sentence flush for Turn 42 after barge-in
+  await bargeInQueue.enqueueSentence("Late tail sentence from Turn 42.", 42);
+  await Promise.all([s1Promise, s2Promise, s3Promise]);
+
+  assert.strictEqual(
+    spokenSentences.some((s) => s.includes("Sentence 2") || s.includes("Sentence 3") || s.includes("Late tail")),
+    false,
+    "Queued sentences 2 and 3 or late tail sentence from an interrupted turn must NEVER be spoken"
+  );
+
+  // 8. Memory Safety: placeholder transcripts, canned replies, and error replies must NEVER be saved to Sierra's memory
+  const {
+    isPlaceholderOrErrorTurn,
+    summarizeAndSaveConversation,
+    saveConversationSummary,
+    getConversationSummaries,
+    STORAGE_KEY_CONVERSATION_SUMMARIES,
+  } = await import("../src/lib/persona");
+
+  assert.strictEqual(isPlaceholderOrErrorTurn("[Voice utterance 1184 ms]"), true);
+  assert.strictEqual(isPlaceholderOrErrorTurn("[BLANK_AUDIO]"), true);
+  assert.strictEqual(
+    isPlaceholderOrErrorTurn(
+      "I heard you clearly. Since we're running in on-device mode, your voice stays completely private on your phone. What would you like to talk about next?"
+    ),
+    true
+  );
+  assert.strictEqual(isPlaceholderOrErrorTurn("Real user speech about planning a weekend hike."), false);
+
+  localStorage.removeItem(STORAGE_KEY_CONVERSATION_SUMMARIES);
+  const rejectedPlaceholderSummary = summarizeAndSaveConversation(
+    "local-placeholder-session",
+    [
+      { role: "user", content: "[Voice utterance 1184 ms]" },
+      {
+        role: "model",
+        content:
+          "I heard you clearly. Since we're running in on-device mode, your voice stays completely private on your phone. What would you like to talk about next?",
+      },
+    ],
+    "Live Voice Conversation",
+    "live",
+    "en-US"
+  );
+  assert.strictEqual(rejectedPlaceholderSummary, null, "Placeholder/canned turn must never be summarized");
+  saveConversationSummary({
+    id: "bad-direct-summary",
+    updatedAt: Date.now(),
+    source: "live",
+    title: "Live Voice Conversation",
+    summary: "User said: [Voice utterance 1184 ms] | Sierra replied: I heard you clearly.",
+  });
+  assert.strictEqual(
+    getConversationSummaries().length,
+    0,
+    "Memory store must contain zero summaries from placeholder or canned simulation turns"
+  );
+
+  // 9. Verify native Java and C++ files contain real JNI calls and zero simulated/canned strings
+  const fsMod = await import("node:fs");
+  const engineJava = fsMod.readFileSync("android/app/src/main/java/com/sierra/omniagent/LocalVoiceEngine.java", "utf8");
+  const pluginJava = fsMod.readFileSync("android/app/src/main/java/com/sierra/omniagent/LocalVoicePlugin.java", "utf8");
+  const jniCpp = fsMod.readFileSync("android/app/src/main/cpp/sierra_local_voice_jni.cpp", "utf8");
+
+  assert.strictEqual(
+    engineJava.includes("[Voice utterance "),
+    false,
+    "LocalVoiceEngine.java must not contain placeholder '[Voice utterance ... ms]' string"
+  );
+  assert.strictEqual(
+    pluginJava.includes("I heard you clearly. Since we're running in on-device mode"),
+    false,
+    "LocalVoicePlugin.java must not contain canned simulation reply strings"
+  );
+  assert.strictEqual(
+    pluginJava.includes("generateOnDeviceConversationalReply"),
+    false,
+    "LocalVoicePlugin.java must not contain simulated reply generator"
+  );
+  assert.ok(
+    jniCpp.includes("llama_load_model_from_file") &&
+      jniCpp.includes("whisper_full") &&
+      jniCpp.includes("Java_com_sierra_omniagent_LocalVoiceEngine_nativeGenerateStream") &&
+      jniCpp.includes("Java_com_sierra_omniagent_LocalVoiceEngine_nativeTranscribePcm16") &&
+      jniCpp.includes("Java_com_sierra_omniagent_LocalVoiceEngine_nativeRunSelfTest"),
+    "sierra_local_voice_jni.cpp must implement real llama.cpp and whisper.cpp JNI inference functions"
+  );
+
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {
     process.exit(0);

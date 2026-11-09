@@ -75,7 +75,8 @@ import {
   validateThinkingLevel,
   isGeminiLiveExtendedThinkingModel,
   STORAGE_KEY_GEMINI_THINKING_LEVEL,
-  LIVE_VAD_SILENCE_DURATION_MS
+  LIVE_VAD_SILENCE_DURATION_MS,
+  isPlaceholderOrErrorTurn
 } from '../lib/persona';
 import {
   detectTranscriptLanguageMismatch,
@@ -108,6 +109,7 @@ import {
   getSierraLocalVoicePlugin,
   type LiveVoiceProviderId,
   type LocalVoiceStatus,
+  type LocalTtsEngineId,
 } from '../lib/localVoiceEngine';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
@@ -409,10 +411,14 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   }, [selectedLanguage]);
 
   useEffect(() => {
-    if (transcripts.length > 0) {
+    const validTranscripts = transcripts.filter(
+      (t) => t.text && t.text.trim().length > 0 && !isPlaceholderOrErrorTurn(t.text)
+    );
+    const lastEntry = validTranscripts[validTranscripts.length - 1];
+    if (validTranscripts.length >= 2 && lastEntry && lastEntry.sender !== 'user') {
       summarizeAndSaveConversation(
         liveSessionIdRef.current,
-        transcripts.map((t) => ({ role: t.sender === 'user' ? 'user' : 'model', content: t.text })),
+        validTranscripts.map((t) => ({ role: t.sender === 'user' ? 'user' : 'model', content: t.text })),
         'Live Voice Conversation',
         'live',
         selectedLanguageRef.current
@@ -822,16 +828,18 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   }, [transcripts]);
 
   const flushAndSaveLiveMemorySummary = (reason: string) => {
-    const items: Array<{ role: string; content: string }> = transcriptsRef.current.map((t) => ({
-      role: t.sender === 'user' ? 'user' : 'model',
-      content: t.text,
-    }));
+    const items: Array<{ role: string; content: string }> = transcriptsRef.current
+      .filter((t) => t.text && t.text.trim().length > 0 && !isPlaceholderOrErrorTurn(t.text))
+      .map((t) => ({
+        role: t.sender === 'user' ? 'user' : 'model',
+        content: t.text,
+      }));
     const pendingUser = userTranscriptBufferRef.current.trim();
-    if (pendingUser && pendingUser !== lastFinalizedUserTextRef.current) {
+    if (pendingUser && pendingUser !== lastFinalizedUserTextRef.current && !isPlaceholderOrErrorTurn(pendingUser)) {
       items.push({ role: 'user', content: pendingUser });
     }
     const pendingSierra = assistantTranscriptBufferRef.current.trim();
-    if (pendingSierra) {
+    if (pendingSierra && !isPlaceholderOrErrorTurn(pendingSierra)) {
       items.push({ role: 'model', content: pendingSierra });
     }
     const hasUser = items.some((m) => m.role === 'user' && m.content.trim().length > 0);
@@ -3008,8 +3016,22 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           return;
         }
 
+        const actualTtsEngine: LocalTtsEngineId = loadRes.activeTtsEngine || 'android_tts';
+        if (loadRes.selfTestText !== undefined) {
+          addDebugLog(
+            'LocalVoice:SelfTest',
+            `Startup 3-token llama.cpp self-test OK: generated="${loadRes.selfTestText}" speed=${loadRes.selfTestTokensPerSec ?? 0} tok/s elapsed=${loadRes.selfTestElapsedMs ?? 0}ms`,
+          );
+        }
+        if (localCfg.ttsEngine === 'piper' && actualTtsEngine === 'android_tts') {
+          addDebugLog(
+            'LocalVoice:TTSNotice',
+            'Native Piper ONNX phonemizer is not bundled; using Android System TextToSpeech (android_tts) for speech output.',
+          );
+        }
+
         const primaryTts =
-          localCfg.ttsEngine === 'piper' ? new PiperLocalTtsEngine() : new AndroidSystemLocalTtsEngine();
+          actualTtsEngine === 'piper' ? new PiperLocalTtsEngine() : new AndroidSystemLocalTtsEngine();
         const fallbackTts = new AndroidSystemLocalTtsEngine();
 
         const stateMachine = new LocalVoiceTurnStateMachine(localCfg, {
@@ -3023,10 +3045,18 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           },
           stopAndFlushAudioPlayback: () => {
             stopPlayback();
-            void plugin.interruptTurn();
+            if (Capacitor.isNativePlatform()) {
+              void TextToSpeech.stop().catch(() => {});
+            } else if (typeof window !== 'undefined' && window.speechSynthesis) {
+              try {
+                window.speechSynthesis.cancel();
+              } catch (_) {}
+            }
+            void plugin.setSpeakingState({ speaking: false, turnId: 0 }).catch(() => {});
+            void plugin.interruptTurn().catch(() => {});
           },
           cancelLlmGeneration: () => {
-            void plugin.interruptTurn();
+            void plugin.interruptTurn().catch(() => {});
           },
           cancelTtsAndEmptyQueue: () => {
             void localTtsQueueRef.current?.cancelAndClear();
@@ -3040,25 +3070,72 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         });
         localStateMachineRef.current = stateMachine;
 
+        const playLocalSentenceTts = async (sentence: string, turnId: number) => {
+          if (stateMachine.isTurnCancelled(turnId) || localTtsQueueRef.current?.isTurnCancelled(turnId)) {
+            return;
+          }
+          const cleanText = sentence.replace(/[*#_`~>]/g, '').trim();
+          if (!cleanText) return;
+
+          if (Capacitor.isNativePlatform()) {
+            addDebugLog(
+              'LocalTTS:Speak',
+              `[Turn #${turnId}] Speaking via ${actualTtsEngine} (${cleanText.length} chars): "${cleanText}"`,
+            );
+            try {
+              await TextToSpeech.speak({
+                text: cleanText,
+                lang: 'en-US',
+                rate: 1.0,
+              });
+            } catch (err: any) {
+              if (!stateMachine.isTurnCancelled(turnId)) {
+                addDebugLog('LocalTTS:Error', `Native TextToSpeech error: ${err?.message || String(err)}`);
+              }
+            }
+            return;
+          }
+
+          if (typeof window !== 'undefined' && window.speechSynthesis) {
+            await new Promise<void>((resolve) => {
+              const utterance = new SpeechSynthesisUtterance(cleanText);
+              utterance.lang = 'en-US';
+              utterance.onend = () => resolve();
+              utterance.onerror = () => resolve();
+              window.speechSynthesis.speak(utterance);
+            });
+          }
+        };
+
         const ttsQueue = new LocalTtsQueueCoordinator({
           primaryEngine: primaryTts,
           fallbackEngine: fallbackTts,
-          playChunkFn: async (chunk) => {
+          playChunkFn: async (chunk, turnId) => {
+            if (stateMachine.isTurnCancelled(turnId) || localTtsQueueRef.current?.isTurnCancelled(turnId)) {
+              return;
+            }
             if (chunk.pcmBase64) {
               await playAudio(chunk.pcmBase64);
             } else {
-              await playTextToSpeech(chunk.sentence);
+              await playLocalSentenceTts(chunk.sentence, turnId);
             }
           },
           onSentenceStarted: (sentence, idx, turnId) => {
+            if (stateMachine.isTurnCancelled(turnId)) return;
             stateMachine.markSentencePlaybackStarted(sentence, turnId);
-            addDebugLog('LocalTTS:SentenceStart', `[Turn #${turnId} Sentence #${idx}] "${sentence}"`);
+            void plugin.setSpeakingState({ speaking: true, turnId }).catch(() => {});
+            addDebugLog(
+              'LocalTTS:SentenceStart',
+              `[Turn #${turnId} Sentence #${idx} engine=${actualTtsEngine}] "${sentence}"`,
+            );
           },
           onSentenceFinished: (sentence, idx, turnId) => {
+            if (stateMachine.isTurnCancelled(turnId)) return;
             stateMachine.markSentencePlaybackCompleted(sentence, turnId);
             addDebugLog('LocalTTS:SentenceDone', `[Turn #${turnId} Sentence #${idx}] finished`);
           },
           onQueueDrained: (turnId) => {
+            void plugin.setSpeakingState({ speaking: false, turnId }).catch(() => {});
             stateMachine.completeAssistantTurn(turnId);
           },
         });
@@ -3073,17 +3150,33 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         const statusListener = await plugin.addListener('localVoiceStatus', (evt) => {
           if (evt?.status) {
             const st = evt.status as LocalVoiceStatus;
+            addDebugLog('LocalVoice:NativeStatus', `Native status="${st}" detail="${evt.detail || ''}"`);
+            if (st === 'interrupted') {
+              stateMachine.handleNativeBargeIn(evt.interruptedTurnId, evt.sustainedMs, evt.threshold);
+              return;
+            }
+            if (st === 'error') {
+              const errMsg = evt.detail || 'Local voice engine error';
+              setConnectionError(errMsg);
+            }
             setLocalVoiceStatus(st);
             setIsThinking(st === 'thinking');
             isThinkingRef.current = st === 'thinking';
             setIsSpeaking(st === 'speaking');
             isSpeakingRef.current = st === 'speaking';
-            addDebugLog('LocalVoice:NativeStatus', `Native status="${st}" detail="${evt.detail || ''}"`);
           }
         });
         const transcriptListener = await plugin.addListener('localTranscriptCommitted', async (evt) => {
           const text = String(evt?.transcript || '').trim();
-          if (!text) return;
+          if (!text || isPlaceholderOrErrorTurn(text)) {
+            if (text) {
+              addDebugLog('LocalWhisper:Skipped', `Ignored non-speech/placeholder transcript: "${text}"`);
+            }
+            return;
+          }
+          if (evt?.fromBargeIn) {
+            stateMachine.handleNativeBargeIn(stateMachine.getActiveTurnId());
+          }
           const speechEndMs = Date.now();
           addDebugLog(
             'LocalWhisper:Transcript',
@@ -3106,9 +3199,18 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           let firstAudioLogged = false;
 
           const tokListener = await plugin.addListener('localTokenStream', (tokEvt) => {
-            if (tokEvt?.turnId !== turnId) return;
+            if (
+              tokEvt?.turnId !== turnId ||
+              stateMachine.isTurnCancelled(turnId) ||
+              ttsQueue.isTurnCancelled(turnId)
+            ) {
+              return;
+            }
             const readySentences = splitter.pushToken(String(tokEvt.token || ''));
             for (const s of readySentences) {
+              if (stateMachine.isTurnCancelled(turnId) || ttsQueue.isTurnCancelled(turnId)) {
+                return;
+              }
               if (!firstAudioLogged) {
                 firstAudioLogged = true;
                 const ttfaMs = Date.now() - speechEndMs;
@@ -3136,32 +3238,48 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               prompt: fullPrompt,
               userUtterance: text,
               chatTemplate: llmSpec.chatTemplate || 'llama3',
-              ttsEngine: localCfg.ttsEngine,
+              ttsEngine: actualTtsEngine,
             });
 
-            const tailSentence = splitter.flush();
-            if (tailSentence) {
-              ttsQueue.enqueueSentence(tailSentence, turnId);
+            const turnCancelled =
+              Boolean(genRes.interrupted) ||
+              stateMachine.isTurnCancelled(turnId) ||
+              ttsQueue.isTurnCancelled(turnId);
+
+            if (!turnCancelled) {
+              const tailSentence = splitter.flush();
+              if (tailSentence) {
+                if (!firstAudioLogged) {
+                  firstAudioLogged = true;
+                  const ttfaMs = Date.now() - speechEndMs;
+                  addDebugLog('LocalVoice:TTFA', `[Turn #${turnId}] End-of-speech to first sentence ready: ${ttfaMs}ms`);
+                }
+                ttsQueue.enqueueSentence(tailSentence, turnId);
+              }
             }
 
             if (genRes.ok && genRes.replyText) {
               addDebugLog(
                 'LocalLLM:ReplyComplete',
-                `[Turn #${turnId}] speed=${genRes.tokensPerSec} tok/s, ttfa=${genRes.timeToFirstAudioMs}ms, totalLatency=${genRes.totalLatencyMs}ms`,
+                `[Turn #${turnId}] speed=${genRes.tokensPerSec} tok/s, ttfa=${genRes.timeToFirstAudioMs}ms, totalLatency=${genRes.totalLatencyMs}ms, interrupted=${turnCancelled} | reply="${genRes.replyText}"`,
               );
-              setTranscripts((prev) => [
-                ...prev,
-                {
-                  id: `sierra-local-${Date.now()}`,
-                  sender: 'sierra',
-                  text: genRes.replyText,
-                  timestamp: Date.now(),
-                },
-              ]);
+              if (!turnCancelled && !isPlaceholderOrErrorTurn(genRes.replyText)) {
+                setTranscripts((prev) => [
+                  ...prev,
+                  {
+                    id: `sierra-local-${Date.now()}`,
+                    sender: 'sierra',
+                    text: genRes.replyText,
+                    timestamp: Date.now(),
+                  },
+                ]);
+              }
             } else if (!genRes.ok) {
               setLocalVoiceStatus('error');
-              addDebugLog('LocalLLM:Error', genRes.reason || 'Local LLM generation failed');
-              toast.error(genRes.reason || 'Local LLM generation failed');
+              const errReason = genRes.reason || 'Local LLM generation failed';
+              addDebugLog('LocalLLM:Error', errReason);
+              setConnectionError(errReason);
+              toast.error(errReason);
             }
           } finally {
             await tokListener.remove().catch(() => {});
@@ -3177,7 +3295,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           bargeInSustainedMs: localCfg.bargeInSustainedMs,
           bargeInThreshold: localCfg.bargeInThreshold,
           bargeInSpeakerBoost: localCfg.bargeInSpeakerBoost,
-          ttsEngine: localCfg.ttsEngine,
+          ttsEngine: actualTtsEngine,
           chatTemplate: llmSpec.chatTemplate || 'llama3',
           systemPrompt: '',
         });
@@ -3192,6 +3310,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           return;
         }
 
+        const sessionTtsEngine: LocalTtsEngineId = startRes.activeTtsEngine || actualTtsEngine;
         stateMachine.startListening();
         setLocalVoiceStatus('listening');
         setIsActive(true);
@@ -3200,7 +3319,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         setConnectionError(null);
         addDebugLog(
           'LocalVoice:SessionActive',
-          `Local (on-phone) session active: LLM=${llmSpec.filename}, Whisper=${whisperSpec.filename}, TTS=${localCfg.ttsEngine}`,
+          `Local (on-phone) session active: LLM=${llmSpec.filename}, Whisper=${whisperSpec.filename}, TTS=${sessionTtsEngine}`,
         );
         toast.success('Local (on-phone) Voice active — 100% offline!');
         return;

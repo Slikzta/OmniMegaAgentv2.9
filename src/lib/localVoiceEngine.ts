@@ -830,6 +830,16 @@ export class LocalVoiceTurnStateMachine {
     this.commitUserTranscript(text);
   }
 
+  private cancelledTurnIds = new Set<number>();
+
+  public getActiveTurnId(): number {
+    return this.activeTurnId;
+  }
+
+  public isTurnCancelled(turnId: number): boolean {
+    return this.cancelledTurnIds.has(turnId) || turnId !== this.activeTurnId;
+  }
+
   public beginAssistantThinking(): number {
     this.activeTurnId += 1;
     this.currentTurnSpokenSentences = [];
@@ -846,8 +856,63 @@ export class LocalVoiceTurnStateMachine {
     this.hooks.onStatusChange?.('speaking');
   }
 
+  /**
+   * Executes the strict 3-step barge-in interruption sequence when native Android VAD
+   * detects sustained user speech over Sierra's output:
+   * 1. stopAndFlushAudioPlayback()
+   * 2. cancelLlmGeneration()
+   * 3. cancelTtsAndEmptyQueue()
+   * Records only the already-spoken sentences in chat history (interrupted: true)
+   * and marks the turn cancelled so no subsequent sentences from that turn can ever play.
+   */
+  public handleNativeBargeIn(
+    interruptedTurnId = this.activeTurnId,
+    sustainedSpeechMs = this.bargeInSustainedMs,
+    effectiveThreshold = Math.min(0.95, this.bargeInThreshold + this.speakerEchoMargin),
+  ): { spokenText: string; interruptedTurnId: number } {
+    const targetTurn = interruptedTurnId || this.activeTurnId;
+    if (this.cancelledTurnIds.has(targetTurn) && this.state === 'listening_utterance') {
+      return { spokenText: '', interruptedTurnId: targetTurn };
+    }
+    this.cancelledTurnIds.add(targetTurn);
+    this.cancelledTurnIds.add(this.activeTurnId);
+    this.activeTurnId += 1;
+
+    // (1) Stop and flush audio playback
+    this.hooks.stopAndFlushAudioPlayback();
+    // (2) Cancel LLM generation
+    this.hooks.cancelLlmGeneration();
+    // (3) Cancel TTS and empty its queue
+    this.hooks.cancelTtsAndEmptyQueue();
+
+    const spokenPrefix = this.currentTurnSpokenSentences.join(' ').trim();
+    if (spokenPrefix) {
+      this.pushHistoryMessage({
+        role: 'assistant',
+        content: spokenPrefix,
+        interrupted: true,
+        timestamp: Date.now(),
+      });
+    }
+    this.currentTurnSpokenSentences = [];
+    this.bargeInFrames = [];
+    this.bargeInAccumulatedMs = 0;
+    this.state = 'listening_utterance';
+
+    if (this.hooks.onBargeInTriggered) {
+      this.hooks.onBargeInTriggered({
+        spokenText: spokenPrefix,
+        interruptedTurnId: targetTurn,
+        sustainedSpeechMs,
+        effectiveThreshold,
+      });
+    }
+    this.hooks.onStatusChange?.('interrupted', 'User barge-in');
+    return { spokenText: spokenPrefix, interruptedTurnId: targetTurn };
+  }
+
   public markSentencePlaybackStarted(_sentence: string, turnId?: number): void {
-    if (turnId !== undefined && turnId !== this.activeTurnId) return;
+    if (turnId !== undefined && this.isTurnCancelled(turnId)) return;
     if (this.state !== 'speaking') {
       this.state = 'speaking';
       this.hooks.onStatusChange?.('speaking');
@@ -862,7 +927,7 @@ export class LocalVoiceTurnStateMachine {
   }
 
   public markSentencePlaybackCompleted(sentence: string, turnId?: number): void {
-    if (turnId !== undefined && turnId !== this.activeTurnId) return;
+    if (turnId !== undefined && this.isTurnCancelled(turnId)) return;
     this.recordSentenceSpoken(sentence);
   }
 
@@ -882,7 +947,7 @@ export class LocalVoiceTurnStateMachine {
   }
 
   public completeAssistantTurn(turnId?: number): void {
-    if (turnId !== undefined && turnId !== this.activeTurnId) return;
+    if (turnId !== undefined && this.isTurnCancelled(turnId)) return;
     this.finishAssistantSpeaking();
   }
 
@@ -1188,7 +1253,7 @@ export class AndroidSystemLocalTtsEngine implements LocalTtsEngine {
 export interface LocalTtsQueueCoordinatorOptions {
   primaryEngine: LocalTtsEngine;
   fallbackEngine?: LocalTtsEngine;
-  playChunkFn: (chunk: SynthesizedAudioChunk) => Promise<void>;
+  playChunkFn: (chunk: SynthesizedAudioChunk, turnId: number) => Promise<void>;
   onSentenceStarted?: (sentence: string, index: number, turnId: number) => void;
   onSentenceFinished?: (sentence: string, index: number, turnId: number) => void;
   onQueueDrained?: (turnId: number) => void;
@@ -1201,12 +1266,13 @@ export interface LocalTtsQueueCoordinatorOptions {
 export class LocalTtsQueueCoordinator {
   private readonly primaryEngine: LocalTtsEngine;
   private readonly fallbackEngine?: LocalTtsEngine;
-  private readonly playChunkFn: (chunk: SynthesizedAudioChunk) => Promise<void>;
+  private readonly playChunkFn: (chunk: SynthesizedAudioChunk, turnId: number) => Promise<void>;
   private readonly onSentenceStarted?: (sentence: string, index: number, turnId: number) => void;
   private readonly onSentenceFinished?: (sentence: string, index: number, turnId: number) => void;
   private readonly onQueueDrained?: (turnId: number) => void;
 
   private activeTurnId = 0;
+  private cancelledTurnIds = new Set<number>();
   private sentenceCounter = 0;
   private playbackChain: Promise<void> = Promise.resolve();
   private pendingCount = 0;
@@ -1227,7 +1293,7 @@ export class LocalTtsQueueCoordinator {
       this.primaryEngine = engineOrOptions;
       this.playChunkFn = async (chunk) => {
         if (legacyPlayFn) {
-          await legacyPlayFn(chunk.pcm16 || new Int16Array(0), chunk.sampleRate, chunk.sentence);
+          await legacyPlayFn(chunk.pcm16 || new Int16Array(0), chunk.sampleRate, chunk.sentence || '');
         }
       };
       this.onSentenceFinished = (sentence) => {
@@ -1243,7 +1309,14 @@ export class LocalTtsQueueCoordinator {
     this.playbackChain = Promise.resolve();
   }
 
+  public isTurnCancelled(turnId: number): boolean {
+    return this.cancelledTurnIds.has(turnId) || turnId !== this.activeTurnId;
+  }
+
   public enqueueSentence(sentence: string, turnId = this.activeTurnId): Promise<void> {
+    if (this.isTurnCancelled(turnId)) {
+      return Promise.resolve();
+    }
     const clean = sanitizeSpokenSentence(sentence);
     if (!clean) return Promise.resolve();
 
@@ -1253,6 +1326,9 @@ export class LocalTtsQueueCoordinator {
 
     // Start synthesis immediately in parallel so synthesis of N+1 overlaps playback of N
     const synthesisPromise: Promise<SynthesizedAudioChunk> = (async () => {
+      if (this.isTurnCancelled(capturedTurnId)) {
+        return { sentence: clean, sampleRate: 22050 };
+      }
       try {
         return await this.primaryEngine.synthesizeSentence(clean);
       } catch {
@@ -1265,20 +1341,20 @@ export class LocalTtsQueueCoordinator {
 
     // Chain playback strictly in sequential order
     const nextStep = this.playbackChain.then(async () => {
-      if (capturedTurnId !== this.activeTurnId) return;
+      if (this.isTurnCancelled(capturedTurnId)) return;
       const chunk = await synthesisPromise;
-      if (capturedTurnId !== this.activeTurnId) return;
+      if (this.isTurnCancelled(capturedTurnId)) return;
 
       this.onSentenceStarted?.(clean, idx, capturedTurnId);
-      await this.playChunkFn({ ...chunk, sentence: clean });
-      if (capturedTurnId !== this.activeTurnId) return;
+      await this.playChunkFn({ ...chunk, sentence: clean }, capturedTurnId);
+      if (this.isTurnCancelled(capturedTurnId)) return;
       this.onSentenceFinished?.(clean, idx, capturedTurnId);
     });
 
     this.playbackChain = nextStep
       .catch(() => {})
       .finally(() => {
-        if (capturedTurnId === this.activeTurnId) {
+        if (!this.isTurnCancelled(capturedTurnId)) {
           this.pendingCount = Math.max(0, this.pendingCount - 1);
           if (this.pendingCount === 0) {
             this.onQueueDrained?.(capturedTurnId);
@@ -1289,10 +1365,25 @@ export class LocalTtsQueueCoordinator {
     return this.playbackChain;
   }
 
-  public async cancelAndClear(): Promise<void> {
+  public async cancelAndClear(turnId?: number): Promise<void> {
+    if (turnId !== undefined) {
+      this.cancelledTurnIds.add(turnId);
+    }
+    this.cancelledTurnIds.add(this.activeTurnId);
     this.activeTurnId += 1;
     this.pendingCount = 0;
     this.playbackChain = Promise.resolve();
+
+    try {
+      if (Capacitor.isNativePlatform()) {
+        await TextToSpeech.stop();
+      }
+    } catch {}
+    try {
+      if (typeof window !== 'undefined' && window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {}
     await this.primaryEngine.stop().catch(() => {});
     if (this.fallbackEngine) {
       await this.fallbackEngine.stop().catch(() => {});
@@ -1425,7 +1516,15 @@ export interface SierraLocalVoicePluginInterface {
     piperConfigFilename?: string;
     ttsEngine: LocalTtsEngineId;
     chatTemplate: LocalChatTemplateId;
-  }): Promise<{ ok: boolean; oom?: boolean; reason?: string }>;
+  }): Promise<{
+    ok: boolean;
+    oom?: boolean;
+    reason?: string;
+    activeTtsEngine?: LocalTtsEngineId;
+    selfTestText?: string;
+    selfTestTokensPerSec?: number;
+    selfTestElapsedMs?: number;
+  }>;
   unloadModels(): Promise<{ ok: boolean }>;
   startLocalSession(options: {
     silenceTimeoutMs: number;
@@ -1437,27 +1536,32 @@ export interface SierraLocalVoicePluginInterface {
     ttsEngine: LocalTtsEngineId;
     chatTemplate: LocalChatTemplateId;
     systemPrompt: string;
-  }): Promise<{ ok: boolean; reason?: string }>;
+  }): Promise<{ ok: boolean; activeTtsEngine?: LocalTtsEngineId; reason?: string }>;
   stopLocalSession(): Promise<{ ok: boolean }>;
   interruptTurn(): Promise<{ ok: boolean }>;
+  setSpeakingState(options: { speaking: boolean; turnId?: number }): Promise<{ ok: boolean }>;
   generateLocalReply(options: {
     turnId: number;
     prompt: string;
     userUtterance: string;
     chatTemplate: LocalChatTemplateId;
     ttsEngine: LocalTtsEngineId;
+    maxTokens?: number;
   }): Promise<{
     ok: boolean;
     replyText: string;
     tokensPerSec: number;
     timeToFirstAudioMs: number;
     totalLatencyMs: number;
+    generatedTokens?: number;
+    interrupted?: boolean;
     reason?: string;
   }>;
   synthesizePiperSentence(options: { sentence: string }): Promise<{
     ok: boolean;
     pcmBase64?: string;
     sampleRate?: number;
+    activeTtsEngine?: LocalTtsEngineId;
     reason?: string;
   }>;
   stopAudioPlayback(): Promise<{ ok: boolean }>;
@@ -1526,6 +1630,9 @@ export function getSierraLocalVoicePlugin(): SierraLocalVoicePluginInterface {
     async interruptTurn() {
       return { ok: true };
     },
+    async setSpeakingState() {
+      return { ok: true };
+    },
     async generateLocalReply() {
       return {
         ok: false,
@@ -1537,7 +1644,7 @@ export function getSierraLocalVoicePlugin(): SierraLocalVoicePluginInterface {
       };
     },
     async synthesizePiperSentence() {
-      return { ok: false, reason: 'Piper ONNX requires Android runtime.' };
+      return { ok: false, activeTtsEngine: 'android_tts', reason: 'Piper ONNX requires Android runtime.' };
     },
     async stopAudioPlayback() {
       return { ok: true };

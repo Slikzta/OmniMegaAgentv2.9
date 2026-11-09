@@ -1733,8 +1733,26 @@ export interface ConversationSummary {
 }
 
 /**
+ * Detects placeholder transcripts (e.g. "[Voice utterance 1184 ms]"), legacy canned simulation
+ * strings, or error/fallback messages so they are never saved into or injected from Sierra's memory.
+ */
+export function isPlaceholderOrErrorTurn(text: string): boolean {
+  if (!text || typeof text !== 'string') return true;
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (/\[Voice utterance\s+\d+\s*ms\]/i.test(trimmed)) return true;
+  if (/\[BLANK_AUDIO\]|\[silence\]|\(inaudible\)/i.test(trimmed)) return true;
+  if (/I heard you clearly\.\s*Since we're running in on-device mode/i.test(trimmed)) return true;
+  if (/Hey there,\s*I'm right here with you on your phone\.\s*Everything is running completely offline/i.test(trimmed)) return true;
+  if (/I'm doing great,\s*running right here on your device with zero network connection needed/i.test(trimmed)) return true;
+  if (/^(Error:|Failed to |Out of memory |Native JNI library |Local LLM is not loaded)/i.test(trimmed)) return true;
+  return false;
+}
+
+/**
  * Retrieves short per-conversation summaries stored on-device in localStorage (capped at 30).
- * Ignores any stored summaries that contain non-Latin script characters.
+ * Ignores any stored summaries that contain non-Latin script characters, placeholder utterances,
+ * or simulated/error replies.
  */
 export function getConversationSummaries(): ConversationSummary[] {
   if (typeof localStorage === 'undefined') return [];
@@ -1750,9 +1768,15 @@ export function getConversationSummaries(): ConversationSummary[] {
         typeof item.id === 'string' &&
         typeof item.summary === 'string' &&
         item.summary.trim().length > 0 &&
+        !isPlaceholderOrErrorTurn(item.summary) &&
         !containsNonLatinScript(item.summary) &&
         (!item.title || !containsNonLatinScript(String(item.title)))
     );
+    if (valid.length !== parsed.length) {
+      try {
+        localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(valid.slice(-MAX_CONVERSATION_SUMMARIES)));
+      } catch {}
+    }
     return valid.slice(-MAX_CONVERSATION_SUMMARIES);
   } catch {
     return [];
@@ -1762,7 +1786,7 @@ export function getConversationSummaries(): ConversationSummary[] {
 /**
  * Stores or updates a short per-conversation summary in localStorage,
  * enforcing MAX_CONVERSATION_SUMMARIES (30 entries max, oldest dropped).
- * Rejects summaries containing non-Latin script.
+ * Rejects summaries containing non-Latin script, placeholder transcripts, or error/canned text.
  */
 export function saveConversationSummary(entry: {
   id: string;
@@ -1774,6 +1798,11 @@ export function saveConversationSummary(entry: {
   if (typeof localStorage === 'undefined') return [];
   const trimmedSummary = entry.summary.replace(/\s+/g, ' ').trim().slice(0, 300);
   if (!entry.id || !trimmedSummary) return getConversationSummaries();
+
+  if (isPlaceholderOrErrorTurn(trimmedSummary)) {
+    addDebugLog('Memory', `[Memory] Skipped saving summary containing placeholder or error text for id=${entry.id}`);
+    return getConversationSummaries();
+  }
 
   if (containsNonLatinScript(trimmedSummary) || (entry.title && containsNonLatinScript(entry.title))) {
     addDebugLog('Memory', `[Memory] Skipped saving summary containing non-Latin script for id=${entry.id}`);
@@ -1807,8 +1836,8 @@ export function saveConversationSummary(entry: {
 
 /**
  * Generates and stores a concise summary from a conversation's messages.
- * Requires at least one user turn AND at least one Sierra/model turn.
- * Filters out turns containing non-Latin script or foreign/garbled language drift.
+ * Requires at least one real user turn AND at least one real Sierra/model turn.
+ * Filters out turns containing non-Latin script, placeholder transcripts, error/canned replies, or foreign/garbled language drift.
  */
 export function summarizeAndSaveConversation(
   id: string,
@@ -1829,6 +1858,7 @@ export function summarizeAndSaveConversation(
       m &&
       typeof m.content === 'string' &&
       m.content.trim().length > 0 &&
+      !isPlaceholderOrErrorTurn(m.content) &&
       !containsNonLatinScript(m.content)
   );
   if (nonEmpty.length === 0) return null;
@@ -1842,7 +1872,7 @@ export function summarizeAndSaveConversation(
     .slice(-1)
     .map((m) => m.content.replace(/\s+/g, ' ').trim().slice(0, 90));
 
-  // Save a summary only if at least one user turn and one Sierra turn exist
+  // Save a summary only if at least one real user turn and one real Sierra turn exist
   if (userTurns.length === 0 || modelTurns.length === 0) {
     return null;
   }
@@ -1872,7 +1902,7 @@ export function summarizeAndSaveConversation(
   ];
 
   const summaryText = parts.join(' | ').slice(0, 260);
-  if (!summaryText || containsNonLatinScript(summaryText)) return null;
+  if (!summaryText || isPlaceholderOrErrorTurn(summaryText) || containsNonLatinScript(summaryText)) return null;
 
   const safeTitle = title && !containsNonLatinScript(title) ? title : undefined;
   const updatedList = saveConversationSummary({
