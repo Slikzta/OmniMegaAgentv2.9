@@ -4715,6 +4715,311 @@ test("OMNI MEGA AGENT 2.9: Shared Tools for Regular & Extended Thinking Live Mod
   __setDeviceControlPluginForTests(null);
   __setEmailPluginForTests(null);
   clearApiReportedModelCapabilitiesForTests();
+});
+
+test("Test 62: Local (On-Phone) Voice Engine — Sentence Splitter, Turn/Barge-In State Machine, Download Manager Resume Logic, and Sequential TTS Queue", async () => {
+  const {
+    LocalSentenceSplitter,
+    LocalVoiceTurnStateMachine,
+    LocalModelDownloadManager,
+    LocalTtsQueueCoordinator,
+    LOCAL_MODEL_CATALOG,
+    getRequiredModelsForSettings,
+    DEFAULT_LOCAL_VOICE_SETTINGS,
+    buildLocalConversationPrompt,
+  } = await import("../src/lib/localVoiceEngine");
+
+  // 1. Verify Verified Model Catalog & Required Models Selection
+  assert.ok(LOCAL_MODEL_CATALOG["llm-small-qwen2.5-1.5b"].sizeBytes > 900_000_000);
+  assert.ok(LOCAL_MODEL_CATALOG["llm-default-llama3.2-3b"].sizeBytes > 2_000_000_000);
+  assert.ok(LOCAL_MODEL_CATALOG["llm-large-dolphin3-8b"].sizeBytes > 4_500_000_000);
+  assert.strictEqual(LOCAL_MODEL_CATALOG["llm-large-dolphin3-8b"].speedHeatWarning, true);
+
+  const reqDefault = getRequiredModelsForSettings(DEFAULT_LOCAL_VOICE_SETTINGS);
+  assert.ok(reqDefault.some((m) => m.id === "llm-default-llama3.2-3b"));
+  assert.ok(reqDefault.some((m) => m.id === "stt-whisper-base-en"));
+  assert.ok(reqDefault.some((m) => m.id === "vad-silero"));
+  assert.ok(reqDefault.some((m) => m.id === "tts-piper-lessac-en"));
+
+  // Custom GGUF URL support
+  const reqCustom = getRequiredModelsForSettings({
+    ...DEFAULT_LOCAL_VOICE_SETTINGS,
+    llmTier: "custom",
+    customGgufUrl: "https://huggingface.co/example/model/resolve/main/custom-q4_k_m.gguf",
+    customGgufFilename: "custom-q4_k_m.gguf",
+  });
+  const customSpec = reqCustom.find((m) => m.id === "llm-custom-gguf");
+  assert.ok(customSpec, "Custom GGUF tier must produce a custom model spec");
+  assert.strictEqual(customSpec!.filename, "custom-q4_k_m.gguf");
+
+  // 2. Sentence Splitter: abbreviations, decimals, early first-clause flush, and markdown/emoji stripping
+  const splitter = new LocalSentenceSplitter({ minFirstClauseChars: 28 });
+
+  // Stream tokens containing abbreviations ("Dr.", "U.S."), decimals ("3.14"), and an early comma clause
+  const early1 = splitter.pushToken("Well hello there my friend, ");
+  // "Well hello there my friend," is 27 chars; next clause pushes it over 28 chars at comma/semicolon
+  assert.strictEqual(early1.length, 0);
+  const early2 = splitter.pushToken("I am right here with you, ");
+  assert.strictEqual(early2.length, 1, "Must early-flush first spoken clause at comma when >= 28 chars");
+  assert.strictEqual(early2[0], "Well hello there my friend, I am right here with you,");
+
+  // Now feed abbreviations and decimals — must NOT split at "Dr." or "3.14" or "e.g."
+  assert.strictEqual(splitter.pushToken("Dr. ").length, 0);
+  assert.strictEqual(splitter.pushToken("Smith measured ").length, 0);
+  assert.strictEqual(splitter.pushToken("3.14 ").length, 0);
+  assert.strictEqual(splitter.pushToken("meters (e.g. ").length, 0);
+  assert.strictEqual(splitter.pushToken("in the U.S. ").length, 0);
+  const fullSent = splitter.pushToken("yesterday)! Next sentence starts here.");
+  assert.strictEqual(fullSent.length, 2, "Must emit both completed sentences after ! and .");
+  assert.strictEqual(fullSent[0], "Dr. Smith measured 3.14 meters (e.g. in the U.S. yesterday)!");
+  assert.strictEqual(fullSent[1], "Next sentence starts here.");
+
+  // Markdown & emoji stripping + flush remaining
+  splitter.pushToken("**Bold text** with *italics* 😊 and tail without punctuation");
+  const tail = splitter.flush();
+  assert.strictEqual(tail, "Bold text with italics and tail without punctuation");
+
+  // 3. Turn & Barge-In State Machine
+  const hookOrder: string[] = [];
+  let finishedUtteranceAudio: Float32Array | null = null;
+  let bargeInTriggerAudio: Float32Array | null = null;
+
+  const sm = new LocalVoiceTurnStateMachine(
+    {
+      sampleRate: 16000,
+      preRollMs: 300, // 4,800 samples
+      speechStartMs: 90, // 3 frames of 30ms
+      silenceEndTimeoutMs: 600, // 20 frames of 30ms
+      minUtteranceDurationMs: 300,
+      vadThreshold: 0.45,
+      bargeInThreshold: 0.65,
+      speakerEchoMargin: 0.15, // Effective threshold during TTS = 0.80
+      bargeInSustainedMs: 240, // 8 frames of 30ms
+      maxHistoryTurns: 20,
+    },
+    {
+      stopAndFlushAudioPlayback: () => hookOrder.push("1:stopAndFlushAudioPlayback"),
+      cancelLlmGeneration: () => hookOrder.push("2:cancelLlmGeneration"),
+      cancelTtsAndEmptyQueue: () => hookOrder.push("3:cancelTtsAndEmptyQueue"),
+      onBargeInTriggered: (audio) => {
+        hookOrder.push("4:onBargeInTriggered");
+        bargeInTriggerAudio = audio;
+      },
+      onUtteranceFinished: (audio) => {
+        finishedUtteranceAudio = audio;
+      },
+    }
+  );
+
+  const makeFrame = (val: number, samples = 480): Float32Array => {
+    const f = new Float32Array(samples);
+    f.fill(val);
+    return f;
+  };
+
+  // Feed 10 silent pre-roll frames (300 ms total, value = 0.11 so we can verify pre-roll inclusion)
+  for (let i = 0; i < 10; i++) {
+    sm.processFrame(makeFrame(0.11), 0.1, 30);
+  }
+  assert.strictEqual(sm.getState(), "idle");
+
+  // Short noise burst (< 300 ms: 4 frames = 120 ms of speech followed by 20 frames = 600 ms of silence) -> discarded!
+  for (let i = 0; i < 4; i++) {
+    sm.processFrame(makeFrame(0.5), 0.8, 30);
+  }
+  assert.strictEqual(sm.getState(), "listening_utterance");
+  for (let i = 0; i < 20; i++) {
+    sm.processFrame(makeFrame(0.0), 0.05, 30);
+  }
+  assert.strictEqual(sm.getState(), "idle", "Utterance under 300ms must be discarded back to idle");
+  assert.strictEqual(finishedUtteranceAudio, null, "Short utterance must not fire onUtteranceFinished");
+
+  // Now feed pre-roll (10 frames of 0.22) + valid utterance (12 frames = 360 ms of 0.77) + 20 frames (600 ms) of silence
+  for (let i = 0; i < 10; i++) {
+    sm.processFrame(makeFrame(0.22), 0.05, 30);
+  }
+  for (let i = 0; i < 12; i++) {
+    sm.processFrame(makeFrame(0.77), 0.85, 30);
+  }
+  assert.strictEqual(sm.getState(), "listening_utterance");
+  for (let i = 0; i < 20; i++) {
+    sm.processFrame(makeFrame(0.0), 0.05, 30);
+  }
+  assert.strictEqual(sm.getState(), "transcribing", "Must transition to transcribing after 600ms of silence");
+  assert.ok(finishedUtteranceAudio, "Must emit finished utterance PCM buffer");
+  assert.ok(
+    Math.abs(finishedUtteranceAudio![0] - 0.22) < 1e-5,
+    "Finished utterance must start with the 300ms pre-roll buffer so the first syllable is not clipped"
+  );
+
+  // Commit user transcript and begin assistant speaking
+  sm.commitUserTranscript("Tell me a three sentence story.");
+  sm.beginAssistantSpeaking();
+  assert.strictEqual(sm.getState(), "speaking");
+
+  // Queue 3 sentences, but only mark the first 2 as actually spoken before barge-in occurs
+  sm.recordSentenceSpoken("Sentence one was spoken.");
+  sm.recordSentenceSpoken("Sentence two was spoken.");
+  // (Sentence three is still in the TTS queue and hasn't finished playing)
+
+  // While Sierra is speaking, speaker echo at VAD = 0.72 (< 0.65 + 0.15 = 0.80) must NOT trigger barge-in
+  for (let i = 0; i < 15; i++) {
+    const res = sm.processFrame(makeFrame(0.3), 0.72, 30);
+    assert.strictEqual(res.bargeInTriggered, false, "Echo below raised threshold (0.80) must not interrupt");
+  }
+  assert.strictEqual(sm.getState(), "speaking");
+
+  // Now user speaks above raised threshold (VAD = 0.90 >= 0.80) for 240 ms (8 frames of 30 ms)
+  let triggeredOnFrame = -1;
+  for (let i = 0; i < 8; i++) {
+    const res = sm.processFrame(makeFrame(0.88), 0.90, 30);
+    if (res.bargeInTriggered) triggeredOnFrame = i;
+  }
+  assert.strictEqual(triggeredOnFrame, 7, "Barge-in must trigger after sustained 240ms (8 x 30ms frames)");
+
+  // Verify strict barge-in execution order:
+  // 1. stop and flush audio playback
+  // 2. cancel LLM generation
+  // 3. cancel TTS and empty its queue
+  // 4. notify barge-in with captured trigger audio
+  assert.deepStrictEqual(
+    hookOrder,
+    [
+      "1:stopAndFlushAudioPlayback",
+      "2:cancelLlmGeneration",
+      "3:cancelTtsAndEmptyQueue",
+      "4:onBargeInTriggered",
+    ],
+    "Barge-in hooks must execute in exact order: stop audio -> cancel LLM -> cancel TTS -> capture new utterance"
+  );
+  assert.ok(bargeInTriggerAudio && bargeInTriggerAudio!.length > 0, "Must capture the audio that triggered the interrupt");
+  assert.strictEqual(
+    sm.getState(),
+    "listening_utterance",
+    "State machine must immediately be capturing the new utterance after barge-in"
+  );
+
+  // Verify chat history recorded ONLY the spoken prefix ("Sentence one was spoken. Sentence two was spoken.") marked interrupted
+  const historyAfterBargeIn = sm.getHistory();
+  assert.strictEqual(historyAfterBargeIn.length, 2);
+  assert.strictEqual(historyAfterBargeIn[0].role, "user");
+  assert.strictEqual(historyAfterBargeIn[1].role, "assistant");
+  assert.strictEqual(historyAfterBargeIn[1].content, "Sentence one was spoken. Sentence two was spoken.");
+  assert.strictEqual(historyAfterBargeIn[1].interrupted, true);
+
+  // Verify 20-turn (40-message) history cap
+  for (let t = 0; t < 25; t++) {
+    sm.commitUserTranscript(`User turn ${t}`);
+    sm.beginAssistantSpeaking();
+    sm.recordSentenceSpoken(`Assistant turn ${t}`);
+    sm.finishAssistantSpeaking();
+  }
+  assert.strictEqual(sm.getHistory().length, 40, "Chat history must be capped at 20 turns (40 messages)");
+
+  // 4. Download Manager: Preflight Warnings, Pause, Resume with HTTP Range header, Retry, SHA-256 Verification, and Delete
+  const dm = new LocalModelDownloadManager(["vad-silero", "stt-whisper-tiny-en"]);
+  const vadSpec = LOCAL_MODEL_CATALOG["vad-silero"];
+
+  // Preflight check: warn when not on Wi-Fi and when free storage is below 1.2x required bytes
+  const preflightWarn = dm.evaluateDownloadPreflight({
+    isWifi: false,
+    freeBytes: 1_000_000, // Only 1 MB free
+    selectedIds: ["vad-silero"],
+  });
+  assert.strictEqual(preflightWarn.wifiWarning, true, "Must warn when not on Wi-Fi");
+  assert.strictEqual(preflightWarn.lowStorageWarning, true, "Must warn when free storage is too low");
+
+  // Start download -> simulate 1,000,000 bytes -> pause -> verify Range header for resume
+  dm.startOrResume("vad-silero");
+  assert.deepStrictEqual(
+    dm.buildResumeHttpHeaders("vad-silero"),
+    {},
+    "Initial download at 0 bytes must not send Range header"
+  );
+
+  dm.onChunkReceived("vad-silero", 1_000_000, vadSpec.sizeBytes);
+  dm.pause("vad-silero");
+  assert.strictEqual(dm.getState("vad-silero").status, "paused");
+  assert.strictEqual(dm.getState("vad-silero").downloadedBytes, 1_000_000);
+
+  // Resume from paused offset -> must generate Range: bytes=1000000-
+  const resumeInfo = dm.startOrResume("vad-silero");
+  assert.strictEqual(resumeInfo.resumeFromByte, 1_000_000);
+  assert.deepStrictEqual(dm.buildResumeHttpHeaders("vad-silero"), {
+    Range: "bytes=1000000-",
+  });
+
+  // Simulate remaining bytes + SHA-256 mismatch first, then valid SHA-256
+  dm.onChunkReceived("vad-silero", vadSpec.sizeBytes - 1_000_000);
+  const badVerify = dm.verifyAndComplete("vad-silero", "0000000000000000000000000000000000000000000000000000000000000000");
+  assert.strictEqual(badVerify, false, "Mismatched SHA-256 must fail verification");
+  assert.strictEqual(dm.getState("vad-silero").status, "error");
+  assert.strictEqual(dm.getState("vad-silero").downloadedBytes, 0, "Corrupted file must reset byte offset to 0");
+
+  // Retry after error increments retryCount
+  const retryInfo = dm.retry("vad-silero");
+  assert.strictEqual(retryInfo.retryCount, 1);
+  dm.onChunkReceived("vad-silero", vadSpec.sizeBytes);
+  const goodVerify = dm.verifyAndComplete("vad-silero", vadSpec.sha256);
+  assert.strictEqual(goodVerify, true, "Matching SHA-256 must mark model ready");
+  assert.strictEqual(dm.getState("vad-silero").status, "ready");
+
+  // Delete all models resets state to not_downloaded
+  dm.deleteAll();
+  assert.strictEqual(dm.getState("vad-silero").status, "not_downloaded");
+  assert.strictEqual(dm.getState("vad-silero").downloadedBytes, 0);
+
+  // 5. Sequential TTS Queue Coordinator: Sentence N must NEVER play after Sentence N+1
+  const playedOrder: string[] = [];
+  const fakeTtsEngine = {
+    id: "piper" as const,
+    isAvailable: async () => true,
+    synthesizeSentence: async (text: string) => {
+      // Simulate sentence 1 taking longer to synthesize than sentence 2
+      const delayMs = text.includes("Sentence 1") ? 45 : 5;
+      await new Promise((r) => setTimeout(r, delayMs));
+      return { pcm16: new Int16Array(160), sampleRate: 22050 };
+    },
+    stop: async () => {},
+  };
+
+  const coordinator = new LocalTtsQueueCoordinator(
+    fakeTtsEngine,
+    async (_pcm, _sr, sentenceText) => {
+      playedOrder.push(sentenceText);
+    },
+    (sentenceText) => {
+      playedOrder.push(`spoken:${sentenceText}`);
+    }
+  );
+
+  const p1 = coordinator.enqueueSentence("Sentence 1 (slow synthesis).");
+  const p2 = coordinator.enqueueSentence("Sentence 2 (fast synthesis).");
+  await Promise.all([p1, p2]);
+
+  assert.deepStrictEqual(
+    playedOrder,
+    [
+      "Sentence 1 (slow synthesis).",
+      "spoken:Sentence 1 (slow synthesis).",
+      "Sentence 2 (fast synthesis).",
+      "spoken:Sentence 2 (fast synthesis).",
+    ],
+    "Sentence 1 must strictly play and finish before Sentence 2 even when Sentence 2 synthesizes faster"
+  );
+
+  // 6. Prompt Builder: preserves 18+ contentMode setting, local memory summaries, and spoken-reply instruction
+  const maturePrompt = buildLocalConversationPrompt({
+    personaId: "classy",
+    contentMode: "mature",
+    identity: "sierra",
+    chatTemplate: "llama3",
+    turns: [{ role: "user", content: "Hey Sierra!", timestamp: Date.now() }],
+    userMessage: "Tell me something bold.",
+  });
+  assert.ok(maturePrompt.includes("<|begin_of_text|><|start_header_id|>system<|end_header_id|>"));
+  assert.ok(maturePrompt.includes("LOCAL ON-DEVICE VOICE CONVERSATION RULES"));
+  assert.ok(maturePrompt.includes("NEVER use markdown"));
 
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {

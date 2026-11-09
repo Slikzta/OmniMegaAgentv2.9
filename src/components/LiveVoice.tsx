@@ -88,6 +88,27 @@ import {
   stopWakeWordListener
 } from '../lib/backgroundVoiceService';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
+import { LocalVoiceSettingsCard } from './LocalVoiceSettingsCard';
+import {
+  getLiveVoiceProvider,
+  setLiveVoiceProvider,
+  getLocalVoiceSettings,
+  getRequiredModelsForSettings,
+  getActiveLlmArtifactSpec,
+  LOCAL_WHISPER_MODELS,
+  LOCAL_SILERO_VAD_MODEL,
+  LOCAL_PIPER_VOICE_MODEL,
+  LOCAL_PIPER_VOICE_CONFIG,
+  LocalSentenceSplitter,
+  LocalVoiceTurnStateMachine,
+  LocalTtsQueueCoordinator,
+  PiperLocalTtsEngine,
+  AndroidSystemLocalTtsEngine,
+  buildLocalConversationPrompt,
+  getSierraLocalVoicePlugin,
+  type LiveVoiceProviderId,
+  type LocalVoiceStatus,
+} from '../lib/localVoiceEngine';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
@@ -330,6 +351,12 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const [isPushing, setIsPushing] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([]);
+  const [liveProvider, setLiveProviderState] = useState<LiveVoiceProviderId>(() => getLiveVoiceProvider());
+  const [localVoiceStatus, setLocalVoiceStatus] = useState<LocalVoiceStatus>('idle');
+  const [showLocalDownloadModal, setShowLocalDownloadModal] = useState(false);
+  const localStateMachineRef = useRef<LocalVoiceTurnStateMachine | null>(null);
+  const localTtsQueueRef = useRef<LocalTtsQueueCoordinator | null>(null);
+  const localListenersRef = useRef<Array<{ remove: () => Promise<void> }>>([]);
   const liveSessionIdRef = useRef<string>(`live-${Date.now()}`);
   const lastLocalVoiceChunkTimeRef = useRef<number>(0);
   const emptyServerMsgCountRef = useRef<number>(0);
@@ -2914,6 +2941,271 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     setConnectionError(null);
 
     try {
+      if (liveProvider === 'local') {
+        const localCfg = getLocalVoiceSettings();
+        const requiredSpecs = getRequiredModelsForSettings(localCfg);
+        const plugin = getSierraLocalVoicePlugin();
+
+        // Do NOT use native SpeechRecognizer plugin for Local provider (prevents errorCode 5 loops)
+        if (Capacitor.isNativePlatform()) {
+          try {
+            await withNativeTimeout(CapSpeechRecognition.stop(), 1000, undefined, 'CapSpeechRecognition.stop()');
+          } catch (_) {}
+        }
+        await teardownNativeListeners();
+
+        const modStatus = await plugin.getModelsStatus({
+          models: requiredSpecs.map((s) => ({
+            id: s.id,
+            filename: s.filename,
+            sizeBytes: s.sizeBytes,
+            sha256: s.sha256,
+          })),
+        });
+
+        const missingSpecs = requiredSpecs.filter((s) => !modStatus?.models?.[s.id]?.downloaded);
+        if (missingSpecs.length > 0) {
+          setLocalVoiceStatus('downloading');
+          setShowLocalDownloadModal(true);
+          setIsConnecting(false);
+          addDebugLog(
+            'LocalVoice:FirstUseDownload',
+            `Missing ${missingSpecs.length} local model(s) (${missingSpecs.map((m) => m.filename).join(', ')}) — prompting user to download`,
+          );
+          toast.info('Please download the selected Local Voice models first.');
+          return;
+        }
+
+        setLocalVoiceStatus('loading_model');
+        const llmSpec = getActiveLlmArtifactSpec(localCfg);
+        const whisperSpec = LOCAL_WHISPER_MODELS[localCfg.whisperSize] || LOCAL_WHISPER_MODELS['base.en'];
+        addDebugLog(
+          'LocalVoice:LoadModel',
+          `Loading LLM="${llmSpec.filename}" + Whisper="${whisperSpec.filename}" + SileroVAD="${LOCAL_SILERO_VAD_MODEL.filename}"...`,
+        );
+
+        const loadRes = await plugin.loadModels({
+          llmFilename: llmSpec.filename,
+          whisperFilename: whisperSpec.filename,
+          vadFilename: LOCAL_SILERO_VAD_MODEL.filename,
+          piperFilename: LOCAL_PIPER_VOICE_MODEL.filename,
+          piperConfigFilename: LOCAL_PIPER_VOICE_CONFIG.filename,
+          ttsEngine: localCfg.ttsEngine,
+          chatTemplate: llmSpec.chatTemplate || 'llama3',
+        });
+
+        if (!loadRes.ok) {
+          setLocalVoiceStatus('error');
+          const errReason =
+            loadRes.reason ||
+            (loadRes.oom
+              ? 'Out of memory loading model. Switch to the Small (1.5B Q4) model in Settings.'
+              : 'Failed to load local models.');
+          addDebugLog('LocalVoice:LoadError', errReason);
+          setConnectionError(errReason);
+          setIsConnecting(false);
+          toast.error(errReason);
+          return;
+        }
+
+        const primaryTts =
+          localCfg.ttsEngine === 'piper' ? new PiperLocalTtsEngine() : new AndroidSystemLocalTtsEngine();
+        const fallbackTts = new AndroidSystemLocalTtsEngine();
+
+        const stateMachine = new LocalVoiceTurnStateMachine(localCfg, {
+          onStatusChange: (st, reason) => {
+            setLocalVoiceStatus(st);
+            setIsThinking(st === 'thinking');
+            isThinkingRef.current = st === 'thinking';
+            setIsSpeaking(st === 'speaking');
+            isSpeakingRef.current = st === 'speaking';
+            addDebugLog('LocalVoice:Status', `Status -> ${st}${reason ? ` (${reason})` : ''}`);
+          },
+          stopAndFlushAudioPlayback: () => {
+            stopPlayback();
+            void plugin.interruptTurn();
+          },
+          cancelLlmGeneration: () => {
+            void plugin.interruptTurn();
+          },
+          cancelTtsAndEmptyQueue: () => {
+            void localTtsQueueRef.current?.cancelAndClear();
+          },
+          onBargeInTriggered: ({ spokenText, interruptedTurnId, sustainedSpeechMs, effectiveThreshold }) => {
+            addDebugLog(
+              'LocalVoice:BargeIn',
+              `Barge-in interrupted turn #${interruptedTurnId} after ${sustainedSpeechMs}ms speech (threshold=${effectiveThreshold.toFixed(2)}). Spoken prefix recorded: "${spokenText}"`,
+            );
+          },
+        });
+        localStateMachineRef.current = stateMachine;
+
+        const ttsQueue = new LocalTtsQueueCoordinator({
+          primaryEngine: primaryTts,
+          fallbackEngine: fallbackTts,
+          playChunkFn: async (chunk) => {
+            if (chunk.pcmBase64) {
+              await playAudio(chunk.pcmBase64);
+            } else {
+              await playTextToSpeech(chunk.sentence);
+            }
+          },
+          onSentenceStarted: (sentence, idx, turnId) => {
+            stateMachine.markSentencePlaybackStarted(sentence, turnId);
+            addDebugLog('LocalTTS:SentenceStart', `[Turn #${turnId} Sentence #${idx}] "${sentence}"`);
+          },
+          onSentenceFinished: (sentence, idx, turnId) => {
+            stateMachine.markSentencePlaybackCompleted(sentence, turnId);
+            addDebugLog('LocalTTS:SentenceDone', `[Turn #${turnId} Sentence #${idx}] finished`);
+          },
+          onQueueDrained: (turnId) => {
+            stateMachine.completeAssistantTurn(turnId);
+          },
+        });
+        localTtsQueueRef.current = ttsQueue;
+
+        // Clean up any prior listeners
+        for (const l of localListenersRef.current) {
+          await l.remove().catch(() => {});
+        }
+        localListenersRef.current = [];
+
+        const statusListener = await plugin.addListener('localVoiceStatus', (evt) => {
+          if (evt?.status) {
+            const st = evt.status as LocalVoiceStatus;
+            setLocalVoiceStatus(st);
+            setIsThinking(st === 'thinking');
+            isThinkingRef.current = st === 'thinking';
+            setIsSpeaking(st === 'speaking');
+            isSpeakingRef.current = st === 'speaking';
+            addDebugLog('LocalVoice:NativeStatus', `Native status="${st}" detail="${evt.detail || ''}"`);
+          }
+        });
+        const transcriptListener = await plugin.addListener('localTranscriptCommitted', async (evt) => {
+          const text = String(evt?.transcript || '').trim();
+          if (!text) return;
+          const speechEndMs = Date.now();
+          addDebugLog(
+            'LocalWhisper:Transcript',
+            `Committed utterance (${evt?.utteranceDurationMs || 0}ms, bargeIn=${Boolean(evt?.fromBargeIn)}): "${text}"`,
+          );
+          setTranscripts((prev) => [
+            ...prev,
+            {
+              id: `user-local-${Date.now()}`,
+              sender: 'user',
+              text,
+              timestamp: Date.now(),
+            },
+          ]);
+
+          stateMachine.recordUserUtteranceInHistory(text);
+          const turnId = stateMachine.beginAssistantThinking();
+          ttsQueue.beginTurn(turnId);
+          const splitter = new LocalSentenceSplitter();
+          let firstAudioLogged = false;
+
+          const tokListener = await plugin.addListener('localTokenStream', (tokEvt) => {
+            if (tokEvt?.turnId !== turnId) return;
+            const readySentences = splitter.pushToken(String(tokEvt.token || ''));
+            for (const s of readySentences) {
+              if (!firstAudioLogged) {
+                firstAudioLogged = true;
+                const ttfaMs = Date.now() - speechEndMs;
+                addDebugLog('LocalVoice:TTFA', `[Turn #${turnId}] End-of-speech to first sentence ready: ${ttfaMs}ms`);
+              }
+              ttsQueue.enqueueSentence(s, turnId);
+            }
+          });
+
+          try {
+            const customDirectives =
+              (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
+            const fullPrompt = buildLocalConversationPrompt({
+              history: stateMachine.getChatHistory(),
+              userUtterance: text,
+              chatTemplate: llmSpec.chatTemplate || 'llama3',
+              personaId: selectedPersona as PersonaId,
+              identity: companionIdentity,
+              contentMode,
+              customDirectives,
+            });
+
+            const genRes = await plugin.generateLocalReply({
+              turnId,
+              prompt: fullPrompt,
+              userUtterance: text,
+              chatTemplate: llmSpec.chatTemplate || 'llama3',
+              ttsEngine: localCfg.ttsEngine,
+            });
+
+            const tailSentence = splitter.flush();
+            if (tailSentence) {
+              ttsQueue.enqueueSentence(tailSentence, turnId);
+            }
+
+            if (genRes.ok && genRes.replyText) {
+              addDebugLog(
+                'LocalLLM:ReplyComplete',
+                `[Turn #${turnId}] speed=${genRes.tokensPerSec} tok/s, ttfa=${genRes.timeToFirstAudioMs}ms, totalLatency=${genRes.totalLatencyMs}ms`,
+              );
+              setTranscripts((prev) => [
+                ...prev,
+                {
+                  id: `sierra-local-${Date.now()}`,
+                  sender: 'sierra',
+                  text: genRes.replyText,
+                  timestamp: Date.now(),
+                },
+              ]);
+            } else if (!genRes.ok) {
+              setLocalVoiceStatus('error');
+              addDebugLog('LocalLLM:Error', genRes.reason || 'Local LLM generation failed');
+              toast.error(genRes.reason || 'Local LLM generation failed');
+            }
+          } finally {
+            await tokListener.remove().catch(() => {});
+          }
+        });
+
+        localListenersRef.current.push(statusListener, transcriptListener);
+
+        const startRes = await plugin.startLocalSession({
+          silenceTimeoutMs: localCfg.silenceTimeoutMs,
+          minUtteranceMs: localCfg.minUtteranceMs,
+          preRollMs: localCfg.preRollMs,
+          bargeInSustainedMs: localCfg.bargeInSustainedMs,
+          bargeInThreshold: localCfg.bargeInThreshold,
+          bargeInSpeakerBoost: localCfg.bargeInSpeakerBoost,
+          ttsEngine: localCfg.ttsEngine,
+          chatTemplate: llmSpec.chatTemplate || 'llama3',
+          systemPrompt: '',
+        });
+
+        if (!startRes.ok) {
+          setLocalVoiceStatus('error');
+          const msg = startRes.reason || 'Failed to start local voice audio pipeline.';
+          addDebugLog('LocalVoice:StartError', msg);
+          setConnectionError(msg);
+          setIsConnecting(false);
+          toast.error(msg);
+          return;
+        }
+
+        stateMachine.startListening();
+        setLocalVoiceStatus('listening');
+        setIsActive(true);
+        isActiveRef.current = true;
+        setIsConnecting(false);
+        setConnectionError(null);
+        addDebugLog(
+          'LocalVoice:SessionActive',
+          `Local (on-phone) session active: LLM=${llmSpec.filename}, Whisper=${whisperSpec.filename}, TTS=${localCfg.ttsEngine}`,
+        );
+        toast.success('Local (on-phone) Voice active — 100% offline!');
+        return;
+      }
+
       if (voiceInputEngine === 'raw_streaming') {
         // When raw-mic Live mode is active, do NOT start or auto-restart the old native recognizer (CapSpeechRecognition).
         // It competes with getUserMedia for the Android mic and can leave the worklet receiving silence.
@@ -3178,6 +3470,23 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     stopSpeechToText();
     teardownNativeListeners();
     stopPlayback();
+
+    if (localTtsQueueRef.current) {
+      localTtsQueueRef.current.cancelAndClear().catch(() => {});
+      localTtsQueueRef.current = null;
+    }
+    if (localListenersRef.current.length > 0) {
+      for (const l of localListenersRef.current) {
+        l.remove().catch(() => {});
+      }
+      localListenersRef.current = [];
+    }
+    if (liveProvider === 'local') {
+      const plugin = getSierraLocalVoicePlugin();
+      plugin.stopLocalSession().catch(() => {});
+      plugin.unloadModels().catch(() => {});
+      setLocalVoiceStatus('idle');
+    }
 
     // If Wake Word is enabled in Settings, resume the on-device wake word listener once the Live session ends
     if (isWakeWordEnabled()) {
@@ -4716,9 +5025,45 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               <span>Voice Model & Engine</span>
             </div>
             <div className="flex items-center gap-1.5">
+              {liveProvider === 'local' && (
+                <span
+                  data-testid="local-voice-status-badge"
+                  className={cn(
+                    'text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border',
+                    localVoiceStatus === 'error'
+                      ? 'bg-red-500/20 border-red-500/40 text-red-300'
+                      : localVoiceStatus === 'interrupted'
+                        ? 'bg-orange-500/20 border-orange-500/40 text-orange-300'
+                        : localVoiceStatus === 'speaking'
+                          ? 'bg-purple-500/20 border-purple-500/40 text-purple-200'
+                          : localVoiceStatus === 'thinking' || localVoiceStatus === 'loading_model' || localVoiceStatus === 'downloading'
+                            ? 'bg-amber-500/20 border-amber-500/40 text-amber-200'
+                            : 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300',
+                  )}
+                >
+                  {localVoiceStatus === 'downloading'
+                    ? 'Downloading'
+                    : localVoiceStatus === 'loading_model'
+                      ? 'Loading model'
+                      : localVoiceStatus === 'listening'
+                        ? 'Listening'
+                        : localVoiceStatus === 'thinking'
+                          ? 'Thinking'
+                          : localVoiceStatus === 'speaking'
+                            ? 'Speaking'
+                            : localVoiceStatus === 'interrupted'
+                              ? 'Interrupted'
+                              : localVoiceStatus === 'error'
+                                ? 'Error'
+                                : 'Offline Ready'}
+                </span>
+              )}
               <span className="text-[9px] font-mono text-zinc-400">
-                {customVoiceModel.trim() || voiceModel}
-                {isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) ? ` (${thinkingLevel})` : ''} • {selectedVoice}
+                {liveProvider === 'local'
+                  ? `Local (${getLocalVoiceSettings().llmPreset.toUpperCase()})`
+                  : `${customVoiceModel.trim() || voiceModel}${isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) ? ` (${thinkingLevel})` : ''}`}
+                {' • '}
+                {selectedVoice}
               </span>
               <ChevronDown className={cn("w-3 h-3 text-zinc-500 transition-transform duration-200", isConfigExpanded ? "rotate-180" : "")} />
             </div>
@@ -4726,44 +5071,79 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
 
           {isConfigExpanded && (
             <div className="space-y-2 pt-2 mt-1.5 border-t border-zinc-800/60 animate-in fade-in">
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <div>
                   <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                    Live Model
+                    Live Provider
                   </label>
-                  <Select value={voiceModel} onValueChange={setVoiceModel} disabled={isActive}>
-                    <SelectTrigger className="w-full bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg">
-                      <SelectValue placeholder="Model" />
-                    </SelectTrigger>
-                    <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-200 text-xs">
-                      {LIVE_VOICE_MODELS.map((m) => {
-                        const supportsTools = doesModelSupportFunctionCalling(m.id);
-                        return (
-                          <SelectItem key={m.id} value={m.id} className="text-xs">
-                            {m.name}{!supportsTools ? ' — no tool support' : ''}
-                          </SelectItem>
-                        );
-                      })}
-                    </SelectContent>
-                  </Select>
-                  {!doesModelSupportFunctionCalling(customVoiceModel.trim() || voiceModel) && (
-                    <span className="mt-1 inline-block text-[9.5px] font-semibold text-amber-400">
-                      no tool support
-                    </span>
-                  )}
-                </div>
-                <div>
-                  <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                    Custom Model Override
-                  </label>
-                  <Input
-                    placeholder="gemini-3.8-live"
-                    value={customVoiceModel}
-                    onChange={(e) => setCustomVoiceModel(e.target.value)}
+                  <select
+                    data-testid="live-provider-select"
+                    value={liveProvider}
                     disabled={isActive}
-                    className="bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg"
-                  />
+                    onChange={(e) => {
+                      const next = setLiveVoiceProvider(e.target.value as LiveVoiceProviderId);
+                      setLiveProviderState(next);
+                      addDebugLog('LiveVoice:ProviderSwitch', `Switched Live provider to "${next}"`);
+                    }}
+                    className="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg px-2"
+                  >
+                    <option value="gemini">Gemini Live (Cloud)</option>
+                    <option value="local">Local (on-phone)</option>
+                  </select>
                 </div>
+                {liveProvider === 'gemini' ? (
+                  <>
+                    <div>
+                      <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
+                        Live Model
+                      </label>
+                      <Select value={voiceModel} onValueChange={setVoiceModel} disabled={isActive}>
+                        <SelectTrigger className="w-full bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg">
+                          <SelectValue placeholder="Model" />
+                        </SelectTrigger>
+                        <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-200 text-xs">
+                          {LIVE_VOICE_MODELS.map((m) => {
+                            const supportsTools = doesModelSupportFunctionCalling(m.id);
+                            return (
+                              <SelectItem key={m.id} value={m.id} className="text-xs">
+                                {m.name}{!supportsTools ? ' — no tool support' : ''}
+                              </SelectItem>
+                            );
+                          })}
+                        </SelectContent>
+                      </Select>
+                      {!doesModelSupportFunctionCalling(customVoiceModel.trim() || voiceModel) && (
+                        <span className="mt-1 inline-block text-[9.5px] font-semibold text-amber-400">
+                          no tool support
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
+                        Custom Model Override
+                      </label>
+                      <Input
+                        placeholder="gemini-3.8-live"
+                        value={customVoiceModel}
+                        onChange={(e) => setCustomVoiceModel(e.target.value)}
+                        disabled={isActive}
+                        className="bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg"
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div className="sm:col-span-2 flex items-end">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      data-testid="open-local-models-modal-btn"
+                      onClick={() => setShowLocalDownloadModal(true)}
+                      className="w-full border-purple-500/40 text-purple-200 hover:bg-purple-950/40 text-xs h-8 rounded-lg"
+                    >
+                      Manage Local Models &amp; Offline Settings
+                    </Button>
+                  </div>
+                )}
               </div>
 
               {isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) && (
@@ -5374,6 +5754,27 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                 Close
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* First-Use Local (on-phone) Model Download & Configuration Modal */}
+      {showLocalDownloadModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="local-voice-download-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-3 overflow-y-auto"
+        >
+          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto">
+            <LocalVoiceSettingsCard
+              isModal
+              onCloseModal={() => setShowLocalDownloadModal(false)}
+              onAllRequiredReady={() => {
+                setShowLocalDownloadModal(false);
+                setLocalVoiceStatus('idle');
+              }}
+            />
           </div>
         </div>
       )}

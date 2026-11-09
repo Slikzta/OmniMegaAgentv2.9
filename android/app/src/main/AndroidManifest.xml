@@ -25,6 +25,14 @@
                 <action android:name="android.intent.action.SEARCH_LONG_PRESS" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="com.googleusercontent.apps.1081438983961-gtrhb2po2mcdf3mhh0jctm19g2iu9gtl" android:path="/oauth2redirect" />
+                <data android:scheme="com.sierra.omniagent" android:path="/oauth2redirect" />
+                <data android:scheme="msauth" android:host="com.sierra.omniagent" />
+            </intent-filter>
         </activity>
 
         <provider

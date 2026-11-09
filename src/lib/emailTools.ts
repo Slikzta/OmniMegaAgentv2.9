@@ -845,10 +845,12 @@ export async function startNativeGmailOAuthSignIn(options?: {
   clientId?: string;
   redirectUri?: string;
   emailHint?: string;
+  email?: string;
   displayName?: string;
 }): Promise<{ ok: boolean; status?: string; reason?: string; authUrl?: string; redirectUri?: string }> {
   const clientId = (options?.clientId || DEFAULT_GMAIL_OAUTH_CLIENT_ID).trim();
   const redirectUri = (options?.redirectUri || deriveGoogleAndroidRedirectUri(clientId)).trim();
+  const hint = (options?.emailHint || options?.email || '').trim() || undefined;
   const plugin = getSierraEmailPlugin();
 
   if (typeof plugin.startOAuthSignIn === 'function' && (Boolean(testEmailPluginOverride) || Capacitor.getPlatform() === 'android')) {
@@ -856,7 +858,7 @@ export async function startNativeGmailOAuthSignIn(options?: {
       provider: 'gmail',
       clientId,
       redirectUri,
-      emailHint: options?.emailHint?.trim() || undefined,
+      emailHint: hint,
       displayName: options?.displayName?.trim() || undefined,
       scopes: [...EMAIL_PROVIDER_SETUP_GUIDES.gmail.scopes],
     });
@@ -866,7 +868,7 @@ export async function startNativeGmailOAuthSignIn(options?: {
     provider: 'gmail',
     clientId,
     redirectUri,
-    loginHint: options?.emailHint,
+    loginHint: hint,
   });
   if (typeof window !== 'undefined' && typeof window.open === 'function') {
     window.open(authUrl, '_blank', 'noopener,noreferrer');

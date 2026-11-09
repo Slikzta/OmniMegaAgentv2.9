@@ -100,6 +100,7 @@ import {
 import { exportLocalBackupData, importLocalBackupData } from '../lib/chatStore';
 import { speakTextChatReply, stopSpeaking } from '../lib/ttsService';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
+import { LocalVoiceSettingsCard } from './LocalVoiceSettingsCard';
 import { useContentMode } from '../lib/contentModeStore';
 import { 
   PROVIDER_CONTENT_CAPABILITIES, 
@@ -2576,6 +2577,9 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                 })}
               </div>
             </Card>
+
+            {/* 6a. Local (on-phone) Offline Live Voice Section */}
+            <LocalVoiceSettingsCard />
 
             {/* 6b. Unified Email Layer (Gmail, Outlook, Yahoo — Android Keystore Encrypted) */}
             <Card

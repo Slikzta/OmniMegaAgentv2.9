@@ -96,10 +96,10 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK
+      - name: Set up Android SDK, NDK, and CMake
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platforms;android-36 build-tools;35.0.0 platform-tools'
+          packages: 'platforms;android-36 build-tools;35.0.0 platform-tools ndk;27.0.12077973 cmake;3.22.1'
 
       - name: Make Gradle Wrapper Executable
         run: chmod +x android/gradlew
