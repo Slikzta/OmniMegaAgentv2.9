@@ -1616,7 +1616,9 @@ export function logSessionStartSummary(
     console.log(line);
   } else {
     const chatCfg = getChatVoiceConfig(safePersona, identity);
-    const line = `[Session:Start:Chat] identity: ${identity}, persona: ${personaId}, contentMode: ${contentMode}, provider: ${chatCfg.provider}, voice: ${voiceId || chatCfg.voiceId}, speed: ${chatCfg.speed}, pitch: ${chatCfg.pitch}, accent: ${chatCfg.accent}, tone: ${chatCfg.tone}, speechEnabled: ${chatCfg.enabled}`;
+    const activeChatProvider =
+      (typeof localStorage !== 'undefined' && localStorage.getItem('omni_active_provider')) || 'gemini';
+    const line = `[Session:Start:Chat] identity: ${identity}, persona: ${personaId}, contentMode: ${contentMode}, chatProvider: ${activeChatProvider}, provider: ${chatCfg.provider}, voice: ${voiceId || chatCfg.voiceId}, speed: ${chatCfg.speed}, pitch: ${chatCfg.pitch}, accent: ${chatCfg.accent}, tone: ${chatCfg.tone}, speechEnabled: ${chatCfg.enabled}`;
     addDebugLog('Session:Start:Chat', line);
     console.log(line);
   }
@@ -1775,7 +1777,7 @@ export function isPlaceholderOrErrorTurn(text: string): boolean {
 /**
  * Retrieves short per-conversation summaries stored on-device in localStorage (capped at 30).
  * Ignores any stored summaries that contain non-Latin script characters, placeholder utterances,
- * or simulated/error replies.
+ * or simulated/error replies, and deduplicates identical summary texts.
  */
 export function getConversationSummaries(): ConversationSummary[] {
   if (typeof localStorage === 'undefined') return [];
@@ -1785,16 +1787,34 @@ export function getConversationSummaries(): ConversationSummary[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    const valid = parsed.filter(
-      (item: any) =>
-        item &&
-        typeof item.id === 'string' &&
-        typeof item.summary === 'string' &&
-        item.summary.trim().length > 0 &&
-        !isPlaceholderOrErrorTurn(item.summary) &&
-        !containsNonLatinScript(item.summary) &&
-        (!item.title || !containsNonLatinScript(String(item.title)))
-    );
+    const seenIds = new Set<string>();
+    const seenTexts = new Set<string>();
+    const validReversed: ConversationSummary[] = [];
+
+    for (let i = parsed.length - 1; i >= 0; i--) {
+      const item = parsed[i];
+      if (
+        !item ||
+        typeof item.id !== 'string' ||
+        typeof item.summary !== 'string' ||
+        item.summary.trim().length === 0 ||
+        isPlaceholderOrErrorTurn(item.summary) ||
+        containsNonLatinScript(item.summary) ||
+        (item.title && containsNonLatinScript(String(item.title)))
+      ) {
+        continue;
+      }
+      const normId = item.id.trim();
+      const normText = item.summary.replace(/\s+/g, ' ').trim().toLowerCase();
+      if (seenIds.has(normId) || seenTexts.has(normText)) {
+        continue;
+      }
+      seenIds.add(normId);
+      seenTexts.add(normText);
+      validReversed.push(item);
+    }
+
+    const valid = validReversed.reverse();
     if (valid.length !== parsed.length) {
       try {
         localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(valid.slice(-MAX_CONVERSATION_SUMMARIES)));
@@ -1809,7 +1829,8 @@ export function getConversationSummaries(): ConversationSummary[] {
 /**
  * Stores or updates a short per-conversation summary in localStorage,
  * enforcing MAX_CONVERSATION_SUMMARIES (30 entries max, oldest dropped).
- * Rejects summaries containing non-Latin script, placeholder transcripts, or error/canned text.
+ * Deduplicates by session ID and normalized summary text so each turn summary
+ * is saved and logged at most once.
  */
 export function saveConversationSummary(entry: {
   id: string;
@@ -1832,7 +1853,22 @@ export function saveConversationSummary(entry: {
     return getConversationSummaries();
   }
 
-  const existing = getConversationSummaries().filter((item) => item.id !== entry.id);
+  const current = getConversationSummaries();
+  const normalizedTarget = trimmedSummary.toLowerCase();
+  const alreadySaved = current.some(
+    (item) =>
+      (item.id === entry.id && item.summary.replace(/\s+/g, ' ').trim().toLowerCase() === normalizedTarget) ||
+      item.summary.replace(/\s+/g, ' ').trim().toLowerCase() === normalizedTarget,
+  );
+  if (alreadySaved) {
+    return current;
+  }
+
+  const existing = current.filter(
+    (item) =>
+      item.id !== entry.id &&
+      item.summary.replace(/\s+/g, ' ').trim().toLowerCase() !== normalizedTarget,
+  );
   const nextEntry: ConversationSummary = {
     id: entry.id,
     source: entry.source || 'chat',

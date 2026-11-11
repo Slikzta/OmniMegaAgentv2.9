@@ -453,13 +453,14 @@ export function createWavFromPcm(
 
 /**
  * Helper to fetch a single audio chunk from OpenRouter as a WAV Blob.
+ * Note: HeyGen Voice rejects the `speed` parameter with HTTP 400
+ * ("speed is not supported by HeyGen Voice; omit it"), so `speed` is strictly omitted.
  */
 async function fetchOpenRouterChunkWav(
   chunkText: string,
   apiKey: string,
   voice: string,
   signal: AbortSignal,
-  speed: number = 1.0
 ): Promise<{ ok: boolean; wavBlob?: Blob; error?: string; latencyMs: number; bytes: number }> {
   const startTime = Date.now();
   try {
@@ -475,7 +476,6 @@ async function fetchOpenRouterChunkWav(
         input: chunkText,
         voice,
         response_format: 'pcm',
-        speed,
       }),
       signal,
     });
@@ -658,19 +658,14 @@ export function computeNativeVoiceParameters(options: {
 }
 
 /**
- * Plays an individual audio Blob through HTMLAudioElement with configurable playbackRate.
+ * Plays an individual audio Blob through HTMLAudioElement.
  */
-async function playAudioBlob(wavBlob: Blob, playbackSpeed = 1.0): Promise<void> {
+async function playAudioBlob(wavBlob: Blob): Promise<void> {
   if (!isSpeakingActive) return;
   const audioUrl = URL.createObjectURL(wavBlob);
   try {
     await new Promise<void>((resolve, reject) => {
       const audio = new Audio(audioUrl);
-      const safeRate = Math.max(0.5, Math.min(2.0, playbackSpeed || 1.0));
-      try {
-        audio.playbackRate = safeRate;
-        audio.defaultPlaybackRate = safeRate;
-      } catch {}
       currentAudioElement = audio;
 
       audio.onended = () => {
@@ -701,9 +696,9 @@ async function playAudioBlob(wavBlob: Blob, playbackSpeed = 1.0): Promise<void> 
 /**
  * Synthesizes and plays audio via OpenRouter Text-to-Speech API with chunked pipelined playback.
  * 1. Splits reply into 200-300 char sentence chunks.
- * 2. Fetches chunk 0 immediately and begins playback as soon as it arrives.
+ * 2. Fetches chunk 0 immediately (omitting `speed` so HeyGen Voice succeeds with 200 OK) and begins playback as soon as it arrives.
  * 3. Prefetches chunk N+1 in the background while chunk N is playing.
- * 4. Falls back to native TTS per-chunk if a chunk request fails so remaining speech is never killed.
+ * 4. Falls back to native TTS per-chunk (applying `speed` only on the native fallback) if a chunk request fails.
  * 5. Logs reply-received to first-audio latency, per-chunk latency, playback start/end, and errors.
  */
 export async function playOpenRouterTts(options: {
@@ -733,7 +728,6 @@ export async function playOpenRouterTts(options: {
     rawRequestedVoice && !SUPPORTED_LIVE_VOICES.includes(rawRequestedVoice as any) && !rawRequestedVoice.startsWith('tts-')
       ? rawRequestedVoice
       : OPENROUTER_TTS_DEFAULT_VOICE;
-  const speed = options.speed ?? getTtsRate();
 
   await stopSpeaking('New playback started');
   setSpeakingActiveState(true);
@@ -745,12 +739,12 @@ export async function playOpenRouterTts(options: {
 
   addDebugLog(
     'TTS:OpenRouter',
-    `[Config] model=${OPENROUTER_TTS_MODEL}, voice=${voice} (selected=${rawRequestedVoice || voice}), speed=${speed} (note: accent/tone chips are not supported by HeyGen TTS endpoint)`
+    `[Config] model=${OPENROUTER_TTS_MODEL}, voice=${voice} (selected=${rawRequestedVoice || voice}) (speed omitted for HeyGen TTS; applied only on native fallback)`
   );
 
   try {
-    // Pipeline: start prefetching chunk 0
-    let nextChunkPromise = fetchOpenRouterChunkWav(chunks[0], apiKey, voice, controller.signal, speed);
+    // Pipeline: start prefetching chunk 0 without `speed`
+    let nextChunkPromise = fetchOpenRouterChunkWav(chunks[0], apiKey, voice, controller.signal);
 
     for (let i = 0; i < chunks.length; i++) {
       if (!isSpeakingActive || controller.signal.aborted) {
@@ -762,7 +756,7 @@ export async function playOpenRouterTts(options: {
 
       // Start prefetching next chunk immediately while current chunk plays
       if (i + 1 < chunks.length && isSpeakingActive && !controller.signal.aborted) {
-        nextChunkPromise = fetchOpenRouterChunkWav(chunks[i + 1], apiKey, voice, controller.signal, speed);
+        nextChunkPromise = fetchOpenRouterChunkWav(chunks[i + 1], apiKey, voice, controller.signal);
       }
 
       if (!isSpeakingActive || controller.signal.aborted) {
@@ -785,7 +779,7 @@ export async function playOpenRouterTts(options: {
         );
 
         try {
-          await playAudioBlob(currentResult.wavBlob, speed);
+          await playAudioBlob(currentResult.wavBlob);
           addDebugLog(
             'TTS:OpenRouter',
             `status: chunk_done, chunk: ${i + 1}/${chunks.length}, playback: END`
@@ -796,14 +790,14 @@ export async function playOpenRouterTts(options: {
             `status: playback_error, chunk: ${i + 1}/${chunks.length}, error: "${playErr?.message || playErr}", falling back to native TTS for chunk`
           );
           const chatCfg = getChatVoiceConfig();
-          // Per-chunk native fallback on playback error
+          // Per-chunk native fallback on playback error (apply speed here)
           await executeSpeechCore({
             text: chunks[i],
             voiceId: chatCfg.voiceId,
             identity: getActiveIdentity(),
             personaId: getActivePersonaId(),
             pitch: chatCfg.pitch,
-            rate: chatCfg.speed,
+            rate: options.speed ?? chatCfg.speed,
             accent: chatCfg.accent,
             tone: chatCfg.tone,
             source: options.source,
@@ -811,7 +805,7 @@ export async function playOpenRouterTts(options: {
           });
         }
       } else {
-        // Chunk request failed: log error and fall back to native TTS for this chunk only
+        // Chunk request failed: log error and fall back to native TTS for this chunk only (apply speed here)
         addDebugLog(
           'TTS:OpenRouter',
           `status: chunk_error, chunk: ${i + 1}/${chunks.length}, reqLatency: ${currentResult.latencyMs}ms, error: "${currentResult.error}", falling back to native TTS for chunk`
@@ -832,7 +826,7 @@ export async function playOpenRouterTts(options: {
           identity: getActiveIdentity(),
           personaId: getActivePersonaId(),
           pitch: chatCfg.pitch,
-          rate: chatCfg.speed,
+          rate: options.speed ?? chatCfg.speed,
           accent: chatCfg.accent,
           tone: chatCfg.tone,
           source: options.source,

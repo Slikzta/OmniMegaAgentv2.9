@@ -146,7 +146,13 @@ export function saveStoredMessages(sessionId: string, messages: ChatMessage[]) {
       saveStoredChatSessions(sessions);
     }
 
-    if (messages.length > 0) {
+    const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+    if (
+      lastMessage &&
+      (lastMessage.role === 'model' || (lastMessage as any).role === 'assistant') &&
+      lastMessage.content &&
+      lastMessage.content.trim().length > 0
+    ) {
       summarizeAndSaveConversation(
         sessionId,
         messages.map((m) => ({ role: m.role, content: m.content })),
@@ -257,6 +263,9 @@ export interface LocalBackupPayload {
     geminiThinkingLevel?: string | null;
     liveLanguage?: string | null;
     voiceProvider?: string | null;
+    liveVoiceProvider?: string | null;
+    activeChatProvider?: string | null;
+    openRouterModelSettings?: string | null;
     bargeInSensitivity?: string | null;
     [key: string]: any;
   };
@@ -347,6 +356,9 @@ export function exportLocalBackupData(): string {
       geminiThinkingLevel: localStorage.getItem('sierra_gemini_thinking_level'),
       liveLanguage: localStorage.getItem('sierra_live_language'),
       voiceProvider: localStorage.getItem('sierra_voice_provider'),
+      liveVoiceProvider: localStorage.getItem('sierra_live_voice_provider'),
+      activeChatProvider: localStorage.getItem('omni_active_provider'),
+      openRouterModelSettings: localStorage.getItem('sierra_openrouter_model_settings_v1'),
       bargeInSensitivity: localStorage.getItem('sierra_bargein_sensitivity'),
     } : undefined,
   };
@@ -493,6 +505,18 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
       }
       if (typeof prefs.voiceProvider === 'string') {
         localStorage.setItem('sierra_voice_provider', prefs.voiceProvider);
+        configsCount++;
+      }
+      if (typeof prefs.liveVoiceProvider === 'string') {
+        localStorage.setItem('sierra_live_voice_provider', prefs.liveVoiceProvider);
+        configsCount++;
+      }
+      if (typeof prefs.activeChatProvider === 'string') {
+        localStorage.setItem('omni_active_provider', prefs.activeChatProvider);
+        configsCount++;
+      }
+      if (typeof prefs.openRouterModelSettings === 'string') {
+        localStorage.setItem('sierra_openrouter_model_settings_v1', prefs.openRouterModelSettings);
         configsCount++;
       }
       if (typeof prefs.bargeInSensitivity === 'string') {

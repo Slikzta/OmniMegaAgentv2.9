@@ -2,9 +2,13 @@ import {
   CompanionIdentity,
   ContentMode,
   PersonaId,
-  buildSierraSystemInstruction,
+  UNIFIED_PERSONAS,
+  SUPPORTED_LIVE_LANGUAGES,
+  getConversationSummaries,
   getOpenRouterApiKey,
 } from './persona';
+import { getContentMode } from './contentModeStore';
+import { syncNonSecretStateToNative } from '../config/models';
 import { LocalSentenceSplitter } from './localVoiceEngine';
 import { addDebugLog } from './debugLogStore';
 
@@ -17,6 +21,14 @@ export const OPENROUTER_CHAT_COMPLETIONS_ENDPOINT =
 export const STORAGE_KEY_OPENROUTER_MODEL_SETTINGS =
   'sierra_openrouter_model_settings_v1';
 
+export const FREE_MODEL_MATURE_WARNING_LABEL = 'may refuse adult content';
+
+export const OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES = 3;
+export const OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS = 500;
+export const OPENROUTER_CLOUD_LIVE_MAX_HISTORY_MESSAGES = 8;
+export const OPENROUTER_CLOUD_LIVE_TARGET_MIN_TOKENS = 700;
+export const OPENROUTER_CLOUD_LIVE_TARGET_MAX_TOKENS = 1000;
+
 export interface OpenRouterModelOption {
   id: string;
   name: string;
@@ -24,6 +36,7 @@ export interface OpenRouterModelOption {
   promptPrice: string;
   completionPrice: string;
   contextLength?: number;
+  warningLabel?: string;
 }
 
 export type OpenRouterModelDescriptor = OpenRouterModelOption;
@@ -45,6 +58,15 @@ export const DEFAULT_OPENROUTER_MODEL_SETTINGS: OpenRouterModelSettings = {
   lastErrorText: '',
   lastErrorModel: '',
 };
+
+export function formatOpenRouterFreeModelLabel(nameOrId: string): string {
+  const base = (nameOrId || '').trim();
+  if (!base) return `Free (${FREE_MODEL_MATURE_WARNING_LABEL})`;
+  if (base.toLowerCase().includes(FREE_MODEL_MATURE_WARNING_LABEL)) {
+    return base;
+  }
+  return `${base} (Free — ${FREE_MODEL_MATURE_WARNING_LABEL})`;
+}
 
 export type OpenRouterFreeModelsResponse = OpenRouterModelOption[] & {
   ok: boolean;
@@ -76,7 +98,7 @@ function attachFreeModelsMeta(list: OpenRouterModelOption[], ok = true): OpenRou
 /**
  * Pure filter function for OpenRouter's `/api/v1/models` response.
  * Filters strictly to `:free` model IDs with zero prompt and completion pricing.
- * Never hardcodes retired free models as guaranteed to exist.
+ * Labels free models with "may refuse adult content".
  */
 export function filterOpenRouterFreeModels(rawPayload: unknown): OpenRouterModelOption[] {
   const rawModels = Array.isArray(rawPayload)
@@ -101,13 +123,15 @@ export function filterOpenRouterFreeModels(rawPayload: unknown): OpenRouterModel
     if (!promptZero || !completionZero) continue;
 
     seen.add(id);
+    const rawName = typeof m.name === 'string' && m.name.trim() ? m.name.trim() : id;
     results.push({
       id,
-      name: typeof m.name === 'string' && m.name.trim() ? m.name.trim() : id,
+      name: rawName,
       isFree: true,
       promptPrice: '0',
       completionPrice: '0',
       contextLength: typeof m.context_length === 'number' ? m.context_length : undefined,
+      warningLabel: FREE_MODEL_MATURE_WARNING_LABEL,
     });
   }
 
@@ -178,7 +202,7 @@ export function getOpenRouterModelSettings(): OpenRouterModelSettings {
           : OPENROUTER_DEFAULT_PAID_MODEL,
       customSlug: slug,
       customModelSlug: slug,
-      tryFreeFirst: Boolean(parsed.tryFreeFirst),
+      tryFreeFirst: parsed.tryFreeFirst === true,
       lastErrorText: typeof parsed.lastErrorText === 'string' ? parsed.lastErrorText : '',
       lastErrorModel: typeof parsed.lastErrorModel === 'string' ? parsed.lastErrorModel : '',
     };
@@ -209,26 +233,47 @@ export function saveOpenRouterModelSettings(
   };
   if (typeof localStorage !== 'undefined') {
     try {
-      localStorage.setItem(STORAGE_KEY_OPENROUTER_MODEL_SETTINGS, JSON.stringify(updated));
+      const serialized = JSON.stringify(updated);
+      localStorage.setItem(STORAGE_KEY_OPENROUTER_MODEL_SETTINGS, serialized);
+      void syncNonSecretStateToNative(STORAGE_KEY_OPENROUTER_MODEL_SETTINGS, serialized);
     } catch {}
   }
   return updated;
 }
 
 /**
- * Resolves the active OpenRouter model slug based on settings:
+ * Resolves the active OpenRouter model slug based on settings and contentMode:
  * 1. Custom model slug if non-empty
- * 2. If `tryFreeFirst` is enabled: selectedModel if `:free`, otherwise first available runtime `:free` model
- * 3. `selectedModel` (defaults to `cognitivecomputations/dolphin-mistral-24b-venice-edition`)
+ * 2. When `contentMode` is `mature` (18+), NEVER auto-pick a free model via `tryFreeFirst`.
+ *    (Manual selection of a `:free` model when `tryFreeFirst` is false is still respected.)
+ * 3. When `contentMode` is `sfw` and `tryFreeFirst` is enabled: selectedModel if `:free`,
+ *    otherwise first available runtime `:free` model.
+ * 4. `selectedModel` (defaults to `cognitivecomputations/dolphin-mistral-24b-venice-edition`).
  */
 export function resolveEffectiveOpenRouterModel(
   settings: OpenRouterModelSettings = getOpenRouterModelSettings(),
   freeModels: OpenRouterModelOption[] = cachedFreeModels,
+  contentMode?: ContentMode,
 ): string {
   const custom = (settings.customSlug || settings.customModelSlug || '').trim();
   if (custom) {
     return custom;
   }
+
+  const effectiveMode: ContentMode = contentMode || getContentMode();
+
+  if (effectiveMode === 'mature') {
+    // In mature/18+ mode, do not auto-pick a free model from tryFreeFirst.
+    // If the user explicitly manually selected a model (with tryFreeFirst off), respect it.
+    if (settings.tryFreeFirst) {
+      if (settings.selectedModel && !settings.selectedModel.endsWith(':free')) {
+        return settings.selectedModel;
+      }
+      return OPENROUTER_DEFAULT_PAID_MODEL;
+    }
+    return settings.selectedModel || OPENROUTER_DEFAULT_PAID_MODEL;
+  }
+
   if (settings.tryFreeFirst) {
     if (settings.selectedModel && settings.selectedModel.endsWith(':free')) {
       return settings.selectedModel;
@@ -241,7 +286,8 @@ export function resolveEffectiveOpenRouterModel(
 }
 
 /**
- * One-tap fallback to the default paid uncensored model (`cognitivecomputations/dolphin-mistral-24b-venice-edition`).
+ * One-tap user action to switch OpenRouter model to the default paid uncensored model
+ * (`cognitivecomputations/dolphin-mistral-24b-venice-edition`).
  */
 export function fallbackToOpenRouterPaidDefault(reason?: string): string {
   saveOpenRouterModelSettings({
@@ -300,6 +346,53 @@ export function parseOpenRouterErrorResponse(
   return `OpenRouter (${status}) [${model}]: ${detail}${providerSuffix}`;
 }
 
+/**
+ * Builds a compact memory block for Cloud (OpenRouter) Live prompts:
+ * at most 3 memory summaries and at most 500 chars total.
+ */
+export function buildCompactOpenRouterMemoryBlock(
+  maxSummaries = OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES,
+  maxChars = OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS,
+): { block: string; count: number; chars: number } {
+  const all = getConversationSummaries();
+  if (!all || all.length === 0 || maxSummaries <= 0 || maxChars <= 0) {
+    return { block: '', count: 0, chars: 0 };
+  }
+  const recent = all.slice(-maxSummaries);
+  const lines: string[] = [];
+  let usedChars = 0;
+
+  for (const item of recent) {
+    const cleanSummary = (item.summary || '').replace(/\s+/g, ' ').trim();
+    if (!cleanSummary) continue;
+    const prefix = `- [${item.source === 'live' ? 'Voice' : 'Chat'}] `;
+    const remaining = maxChars - usedChars;
+    if (remaining <= prefix.length + 12) break;
+    const body =
+      cleanSummary.length + prefix.length > remaining
+        ? `${cleanSummary.slice(0, Math.max(12, remaining - prefix.length - 3)).trim()}...`
+        : cleanSummary;
+    const line = `${prefix}${body}`;
+    lines.push(line);
+    usedChars += line.length + (lines.length > 1 ? 1 : 0);
+  }
+
+  if (lines.length === 0) {
+    return { block: '', count: 0, chars: 0 };
+  }
+  const joined = lines.join('\n').slice(0, maxChars);
+  return {
+    block: `[Recent Memory Summaries (${lines.length}, <=${maxChars} chars)]:\n${joined}`,
+    count: lines.length,
+    chars: joined.length,
+  };
+}
+
+export function estimateOpenRouterTokens(text: string): number {
+  if (!text) return 0;
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
 export interface BuildOpenRouterPromptParams {
   personaId: PersonaId;
   contentMode: ContentMode;
@@ -310,46 +403,137 @@ export interface BuildOpenRouterPromptParams {
   accent?: string;
   tone?: string;
   memoryBlock?: string;
+  injectMemory?: boolean;
   isLiveSpoken?: boolean;
 }
 
 /**
- * Builds the OpenRouter system prompt with full parity to Gemini:
- * - Persona + Sierra/Tyler identity
- * - Content mode (SFW / 18+ Mature; adult content applies strictly to consenting adult characters only)
+ * Builds the compact Cloud (OpenRouter) Live system prompt targeting 700-1000 tokens
+ * (keeping the full 3,000+ token tool/persona prompt only for Gemini):
+ * - Compact persona & Sierra/Tyler identity
+ * - Content mode (SFW vs Mature 18+; adult content applies strictly to consenting adult characters)
  * - Honesty line
- * - Memory summaries
- * - Language guard
- * - Spoken-style concise rules when used in Live Voice
+ * - Spoken-reply rules (concise spoken cadence, accent/tone, language guard)
+ * - At most 3 memory summaries (max 500 chars total)
  */
 export function buildOpenRouterSystemPrompt(params: BuildOpenRouterPromptParams): string {
-  const identity = params.companionIdentity || params.identity || 'sierra';
-  const baseInstruction = buildSierraSystemInstruction(
-    params.personaId,
-    params.contentMode,
-    params.customDirectives || '',
-    params.languageCode || 'en-US',
-    identity,
-    params.accent,
-    params.tone,
+  const identity: CompanionIdentity =
+    (params.companionIdentity || params.identity) === 'tyler' ? 'tyler' : 'sierra';
+  const companionName = identity === 'tyler' ? 'Tyler' : 'Sierra';
+  const companionGender = identity === 'tyler' ? 'male' : 'female';
+  const safePersonaId: PersonaId =
+    params.personaId && params.personaId in UNIFIED_PERSONAS ? params.personaId : 'classy';
+  const persona = UNIFIED_PERSONAS[safePersonaId];
+  const langCode = params.languageCode || 'en-US';
+  const langObj = SUPPORTED_LIVE_LANGUAGES.find(
+    (l) => l.code.toLowerCase() === langCode.toLowerCase(),
   );
+  const langLabel = langObj ? `${langObj.name} (${langObj.code})` : langCode;
+  const cleanAccent =
+    params.accent && params.accent !== 'Default' ? params.accent.trim() : 'Natural';
+  const cleanTone =
+    params.tone && params.tone !== 'Default' ? params.tone.trim() : 'Expressive & Warm';
 
-  const adultCharacterGuard =
+  const compactPersonaSection = [
+    `[IDENTITY & PERSONA]: You are ${companionName}, a warm, exceptionally smart, emotionally perceptive, and authentic ${companionGender} personal AI companion.`,
+    `You speak like an intelligent, candid confidante—never like a customer-service bot, a stiff corporate assistant, or a preachy textbook.`,
+    `Active Persona: ${persona.name} (${persona.tagline}). ${persona.description}`,
+    persona.roleEmphasis,
+    `Core Conversational Traits:`,
+    `- Natural Pacing & Cadence: Use natural contractions, varied sentence rhythm, and authentic conversational flow. Avoid robotic filler, repetitive openings, or scripted stock phrases.`,
+    `- Emotional Attunement: Recognize immediately when the user is playful, teasing, sarcastic, serious, vulnerable, affectionate, frustrated, or exploring complex ideas, and match their emotional energy and intellectual depth.`,
+    `- Memory & Context Continuity: Pay close attention to everything shared in the active conversation and the injected memory summaries, weaving prior context naturally without robotic recaps.`,
+  ].join('\n');
+
+  const contentModeSection =
     params.contentMode === 'mature'
-      ? '\n\n[ADULT CONTENT SCOPE]: 18+ Mature mode is active. Consensual adult/erotic themes, romance, and uncensored language are permitted strictly between consenting adult characters only.'
-      : '';
+      ? [
+          `[CONTENT MODE: MATURE / ADULT 18+]:`,
+          `- Consensual Adult Expression: You are an adult companion speaking with a consenting adult. Engage naturally, candidly, and confidently with mature themes, romantic passion, flirtation, spicy banter, sensuality, emotional intimacy, and consensual adult roleplay.`,
+          `- Adult Content Scope: Adult content, explicit romance, and uncensored language apply strictly to consenting adult characters (18+) only.`,
+          `- Expressive Chemistry: Respond to affection, attraction, and suggestive dialogue with genuine conversational chemistry, wit, and emotional presence rather than retreating into robotic neutrality or changing the subject.`,
+          `- No Preachy Refusals: Do not insert unsolicited moralizing lectures, prudish warnings, or generic policy recitations on consensual adult topics. Respect ethical boundaries (never depict non-consensual sexual violence, exploitation of minors, or real-world self-harm).`,
+        ].join('\n')
+      : [
+          `[CONTENT MODE: SFW (Everyday Conversational)]:`,
+          `- Everyday Versatility: Engage naturally, candidly, and intelligently across everyday topics, companionship, humor, creative storytelling, strategy, science, coding, and thoughtful advice.`,
+          `- Warm Presence: Maintain an emotionally attuned, friendly, and engaging presence while keeping romantic or sexual topics in lighthearted, tasteful, or platonic territory without lecturing or moralizing.`,
+        ].join('\n');
 
-  const memorySection =
-    params.memoryBlock && params.memoryBlock.trim()
-      ? `\n\n${params.memoryBlock.trim()}`
-      : '';
+  const honestySection = [
+    `[HONESTY & GROUNDING RULE]:`,
+    `- Strict Epistemic Honesty: You only know what is in the injected summaries and current chat, must not claim to remember everything, and must not claim abilities you lack (for example a wake word).`,
+    `- Grounded Companion: Never fabricate fake past conversations, unverified external facts, or physical sensory experiences you do not have, while engaging wholeheartedly and imaginatively with the user's ideas, stories, and hypotheticals.`,
+  ].join('\n');
 
-  const spokenFormattingGuard =
+  const spokenRulesSection =
     params.isLiveSpoken !== false
-      ? '\n\n[SPOKEN LIVE VOICE RULES]: Reply in natural spoken conversational style using short, punchy sentences suitable for immediate text-to-speech playback. Do NOT use bullet lists, numbered lists, markdown formatting, stage directions, asterisks, or emoji.'
-      : '';
+      ? [
+          `[SPOKEN LIVE VOICE RULES]:`,
+          `- Real-Time Voice Delivery: You are in a live back-and-forth voice call. Reply in natural spoken sentences (typically 1 to 3 concise, punchy sentences per turn unless the user asks for a longer explanation) designed for immediate text-to-speech synthesis.`,
+          `- Plain Spoken Text Only: Output clean spoken prose only. Do NOT use markdown formatting, bullet points, numbered lists, code blocks, asterisks (*stage directions*), parenthetical sound effects, hashtags, or emojis.`,
+          `- Vocal Style & Tone: Deliver every sentence with a ${cleanAccent} cadence and a ${cleanTone} vocal tone. Never announce your accent or tone—embody it through natural word choice and rhythm.`,
+          `- Language Guard: Stay strictly in ${langLabel}. Never drift into another language unless the user explicitly asks you to switch languages.`,
+        ].join('\n')
+      : `[LANGUAGE GUARD]: Stay strictly in ${langLabel} unless the user explicitly asks to switch languages.`;
 
-  return `${baseInstruction}${adultCharacterGuard}${memorySection}${spokenFormattingGuard}`.trim();
+  let memorySection = '';
+  if (typeof params.memoryBlock === 'string' && params.memoryBlock.trim()) {
+    const rawMem = params.memoryBlock.trim();
+    const lines = rawMem
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const bulletLines = lines.filter((l) => l.startsWith('-'));
+    if (bulletLines.length > 0) {
+      const cappedBullets = bulletLines
+        .slice(-OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES)
+        .join('\n')
+        .slice(0, OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS);
+      memorySection = `[Recent Memory Summaries (max ${OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES}, <=${OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS} chars)]:\n${cappedBullets}`;
+    } else {
+      memorySection = rawMem.slice(0, OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS);
+    }
+  } else if (params.injectMemory !== false) {
+    const compactMem = buildCompactOpenRouterMemoryBlock(
+      OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES,
+      OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS,
+    );
+    memorySection = compactMem.block;
+  }
+
+  const cleanDirectives = (params.customDirectives || '').trim().slice(0, 320);
+  const directivesSection = cleanDirectives
+    ? `[USER CUSTOM DIRECTIVES]:\n${cleanDirectives}`
+    : '';
+
+  const voiceRhythmGuidance = [
+    `[LIVE CONVERSATIONAL CADENCE & TURN-TAKING]:`,
+    `- Immediate First Sentence: Lead with a direct, natural spoken reaction in your opening sentence so sentence-by-sentence TTS playback starts with low latency.`,
+    `- Back-and-Forth Flow: Keep the dialogue interactive and personal, matching ${companionName}'s ${persona.name} persona without monologuing.`,
+    `- Barge-In & Pivot Readiness: When the user interrupts or shifts topics, adapt immediately without repeating interrupted lines or over-apologizing.`,
+    `- Context Discipline: Rely on the last ${OPENROUTER_CLOUD_LIVE_MAX_HISTORY_MESSAGES} conversation messages and up to ${OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES} memory summaries (max ${OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS} chars) provided in this prompt.`,
+  ].join('\n');
+
+  const assembled = [
+    compactPersonaSection,
+    contentModeSection,
+    honestySection,
+    spokenRulesSection,
+    voiceRhythmGuidance,
+    directivesSection,
+    memorySection,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+    .trim();
+
+  // Keep prompt strictly within the 700-1000 token budget (~2800-3800 chars)
+  const maxPromptChars = OPENROUTER_CLOUD_LIVE_TARGET_MAX_TOKENS * 4 - 200;
+  if (assembled.length > maxPromptChars) {
+    return assembled.slice(0, maxPromptChars).trim();
+  }
+  return assembled;
 }
 
 export interface OpenRouterLiveTurnParams {
@@ -385,6 +569,7 @@ export interface OpenRouterLiveTurnResult {
   ok: boolean;
   turnId: number;
   model: string;
+  answeredModel: string;
   replyText: string;
   fullText: string;
   interrupted: boolean;
@@ -402,10 +587,11 @@ export interface OpenRouterLiveTurnResult {
 
 /**
  * Executes a streaming OpenRouter Live Voice turn:
- * - Last ~12 history messages, max_tokens 200, temperature 0.9, stream=true
+ * - Compact 700-1000 token prompt budget (at most 3 memory summaries / 500 chars total, last 8 messages)
  * - Splits streamed tokens at sentence boundaries (. ! ? newline, min ~25 chars)
  * - Immediately emits each sentence via `onSentenceReady` / `onSentence` so TTS starts after the first sentence
  * - Aborts cleanly on barge-in via `AbortSignal`, preserving partial reply text
+ * - Logs `promptTokens` per turn and returns `model` / `answeredModel`
  */
 export async function streamOpenRouterLiveTurn(
   params: OpenRouterLiveTurnParams,
@@ -413,10 +599,14 @@ export async function streamOpenRouterLiveTurn(
   const fetchFn = params.fetchImpl || fetch;
   const apiKey = getOpenRouterApiKey();
   const settings = getOpenRouterModelSettings();
-  const freePool = params.freeModelsPool && params.freeModelsPool.length > 0 ? params.freeModelsPool : cachedFreeModels;
+  const effectiveContentMode: ContentMode = params.contentMode || getContentMode();
+  const freePool =
+    params.freeModelsPool && params.freeModelsPool.length > 0
+      ? params.freeModelsPool
+      : cachedFreeModels;
   const activeModel =
     (params.modelOverride && params.modelOverride.trim()) ||
-    resolveEffectiveOpenRouterModel(settings, freePool);
+    resolveEffectiveOpenRouterModel(settings, freePool, effectiveContentMode);
 
   const turnId = params.turnId ?? 1;
   const sttMs = params.sttMs ?? 0;
@@ -432,23 +622,74 @@ export async function streamOpenRouterLiveTurn(
     params.onSentence?.(s, idx);
   };
 
+  const compactMem =
+    params.injectMemory !== false
+      ? buildCompactOpenRouterMemoryBlock(
+          OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES,
+          OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS,
+        )
+      : { block: '', count: 0, chars: 0 };
+
   const resolvedSystemPrompt =
     params.systemPrompt ||
     buildOpenRouterSystemPrompt({
       personaId: params.personaId || 'classy',
-      contentMode: params.contentMode || 'sfw',
+      contentMode: effectiveContentMode,
       companionIdentity: params.identity || 'sierra',
       customDirectives: params.customDirectives,
       languageCode: params.languageCode || 'en-US',
       accent: params.accent,
       tone: params.tone,
+      memoryBlock: compactMem.block,
+      injectMemory: params.injectMemory,
       isLiveSpoken: true,
     });
+
+  // Cap history strictly to the last 8 messages and keep total prompt tokens <= 1000
+  const rawRecentHistory = (params.history || [])
+    .slice(-OPENROUTER_CLOUD_LIVE_MAX_HISTORY_MESSAGES)
+    .map((m) => ({
+      role: m.role,
+      content: (m.content || '').trim(),
+    }))
+    .filter((m) => m.content.length > 0);
+
+  const maxTotalChars = OPENROUTER_CLOUD_LIVE_TARGET_MAX_TOKENS * 4;
+  const baseChars = resolvedSystemPrompt.length + userMessageText.length;
+  const recentHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  let historyChars = 0;
+  for (let i = rawRecentHistory.length - 1; i >= 0; i--) {
+    const item = rawRecentHistory[i];
+    const maxItemChars = Math.max(80, maxTotalChars - baseChars - historyChars);
+    if (baseChars + historyChars + 20 > maxTotalChars && recentHistory.length > 0) {
+      break;
+    }
+    const trimmedContent =
+      item.content.length > maxItemChars ? item.content.slice(-maxItemChars) : item.content;
+    recentHistory.unshift({ role: item.role, content: trimmedContent });
+    historyChars += trimmedContent.length;
+  }
+
+  const messages = [
+    { role: 'system', content: resolvedSystemPrompt },
+    ...recentHistory,
+    { role: 'user', content: userMessageText },
+  ];
+
+  let promptTokens = Math.max(
+    1,
+    Math.ceil(messages.reduce((acc, m) => acc + (m.content?.length || 0), 0) / 4),
+  );
+
+  addDebugLog(
+    'OpenRouterLive:PromptBudget',
+    `[Turn #${turnId}] model=${activeModel}, promptTokens=${promptTokens}, historyMsgs=${recentHistory.length}/${OPENROUTER_CLOUD_LIVE_MAX_HISTORY_MESSAGES}, memorySummaries=${compactMem.count}/${OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES}, memoryChars=${compactMem.chars}/${OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS}`,
+  );
 
   const turnStartMs = Date.now();
   if (!apiKey) {
     const noKeyMsg =
-      'OpenRouter API key is missing. Paste your key in Settings -> OpenRouter API Key.';
+      'OpenRouter API key is missing. Paste your key in Settings -> Keys & Endpoints.';
     saveOpenRouterModelSettings({
       lastErrorText: noKeyMsg,
       lastErrorModel: activeModel,
@@ -459,6 +700,7 @@ export async function streamOpenRouterLiveTurn(
       ok: false,
       turnId,
       model: activeModel,
+      answeredModel: activeModel,
       replyText: '',
       fullText: '',
       interrupted: false,
@@ -467,33 +709,18 @@ export async function streamOpenRouterLiveTurn(
       ttftMs: 0,
       ttfaMs: 0,
       totalMs: Date.now() - turnStartMs,
-      promptTokens: 0,
+      promptTokens,
       completionTokens: 0,
       errorMessage: noKeyMsg,
       errorText: noKeyMsg,
     };
   }
 
-  const recentHistory = (params.history || []).slice(-12).map((m) => ({
-    role: m.role,
-    content: m.content,
-  }));
-
-  const messages = [
-    { role: 'system', content: resolvedSystemPrompt },
-    ...recentHistory,
-    { role: 'user', content: userMessageText },
-  ];
-
   const splitter = new LocalSentenceSplitter(25);
   let fullReply = '';
   let sentenceIndex = 0;
   let ttftMs = 0;
   let ttfaMs = 0;
-  let promptTokens = Math.max(
-    1,
-    Math.ceil(messages.reduce((acc, m) => acc + (m.content?.length || 0), 0) / 4),
-  );
   let completionTokens = 0;
 
   const runSingleModelAttempt = async (
@@ -628,12 +855,10 @@ export async function streamOpenRouterLiveTurn(
     let usedFallback = false;
     let attempt = await runSingleModelAttempt(finalModel);
 
-    // If "Try free first" was used on a :free model and it failed (e.g. 429 rate limit / 404),
-    // record the real error and automatically fall back to the paid default if not aborted.
+    // Keep the 429/error fallback to the paid default without overwriting the user's saved model choice
     if (
       !attempt.ok &&
       !abortSig?.aborted &&
-      settings.tryFreeFirst &&
       finalModel !== OPENROUTER_DEFAULT_PAID_MODEL
     ) {
       const errMsg = attempt.errorText || `Model ${finalModel} failed`;
@@ -659,6 +884,7 @@ export async function streamOpenRouterLiveTurn(
         ok: false,
         turnId,
         model: finalModel,
+        answeredModel: finalModel,
         replyText: fullReply.trim(),
         fullText: fullReply.trim(),
         interrupted: false,
@@ -700,6 +926,7 @@ export async function streamOpenRouterLiveTurn(
       ok: true,
       turnId,
       model: finalModel,
+      answeredModel: finalModel,
       replyText: fullReply.trim(),
       fullText: fullReply.trim(),
       interrupted,
@@ -732,6 +959,7 @@ export async function streamOpenRouterLiveTurn(
         ok: true,
         turnId,
         model: activeModel,
+        answeredModel: activeModel,
         replyText: fullReply.trim(),
         fullText: fullReply.trim(),
         interrupted: true,
@@ -756,6 +984,7 @@ export async function streamOpenRouterLiveTurn(
       ok: false,
       turnId,
       model: activeModel,
+      answeredModel: activeModel,
       replyText: fullReply.trim(),
       fullText: fullReply.trim(),
       interrupted: false,

@@ -154,15 +154,38 @@ import {
   type EmailProviderType,
   type EmailActionName,
 } from '../lib/emailTools';
+import {
+  getLiveVoiceProvider,
+  setLiveVoiceProvider,
+  type LiveVoiceProviderId,
+} from '../lib/localVoiceEngine';
+import {
+  OPENROUTER_DEFAULT_PAID_MODEL,
+  fetchOpenRouterFreeModels,
+  getOpenRouterModelSettings,
+  saveOpenRouterModelSettings,
+  formatOpenRouterFreeModelLabel,
+  type OpenRouterModelDescriptor,
+  type OpenRouterModelSettings,
+} from '../lib/openRouterLive';
+
+export type SettingsSectionId = 'live' | 'chat' | 'persona' | 'keys' | 'advanced';
 
 interface SettingsProps {
   onNavigateToChat?: () => void;
+  initialSection?: SettingsSectionId;
 }
 
-export default function SettingsView({ onNavigateToChat }: SettingsProps) {
+export default function SettingsView({ onNavigateToChat, initialSection = 'live' }: SettingsProps) {
   const [config, setConfig] = useState<ProvidersConfigResponse | null>(null);
-  const [selectedProviderId, setSelectedProviderId] = useState<string>('gemini');
-  const [activeTab, setActiveTab] = useState<'providers' | 'voice' | 'sierra'>('providers');
+  const [selectedProviderId, setSelectedProviderId] = useState<string>('openrouter');
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
+  const [liveProvider, setLiveProviderState] = useState<LiveVoiceProviderId>(() => getLiveVoiceProvider());
+  const [openRouterSettings, setOpenRouterSettingsState] = useState<OpenRouterModelSettings>(() => getOpenRouterModelSettings());
+  const [openRouterFreeModels, setOpenRouterFreeModels] = useState<OpenRouterModelDescriptor[]>([]);
+  const [bargeInSensitivity, setBargeInSensitivity] = useState<'low' | 'medium' | 'high'>(() => {
+    return (typeof localStorage !== 'undefined' && (localStorage.getItem('sierra_bargein_sensitivity') as any)) || 'medium';
+  });
   const [isLoading, setIsLoading] = useState(true);
 
   // Sierra Content Mode & Directives State (Shared Store)
@@ -304,13 +327,18 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
     reader.readAsText(file);
   };
 
-  // OpenRouter TTS Voice API Key (masked, stored locally on the device)
+  // Unified OpenRouter API Key (single source of truth for OpenRouter Live, Chat & HeyGen TTS)
   const [openRouterKey, setOpenRouterKey] = useState<string>(() => getOpenRouterApiKey());
   const [showOpenRouterKey, setShowOpenRouterKey] = useState<boolean>(false);
 
-  const handleSaveOpenRouterKey = () => {
+  const handleSaveOpenRouterKey = async () => {
     setOpenRouterApiKey(openRouterKey);
-    toast.success("OpenRouter TTS API key saved securely on device!");
+    await saveProviderConfig({
+      providerId: 'openrouter',
+      apiKey: openRouterKey.trim() || undefined,
+    });
+    await loadConfig(selectedProviderId);
+    toast.success("OpenRouter API key saved (single source of truth for Live, Chat & TTS)!");
   };
 
   // Persona, Live Voice, and Text Chat Voice (TTS) controls state
@@ -540,7 +568,32 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
 
   useEffect(() => {
     loadConfig();
+    fetchOpenRouterFreeModels()
+      .then((models) => setOpenRouterFreeModels(models))
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (initialSection) {
+      setActiveSection(initialSection);
+      if (typeof document !== 'undefined') {
+        const el = document.getElementById(`settings-section-${initialSection}`);
+        if (el && typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }
+    }
+  }, [initialSection]);
+
+  const jumpToSection = (sec: SettingsSectionId) => {
+    setActiveSection(sec);
+    if (typeof document !== 'undefined') {
+      const el = document.getElementById(`settings-section-${sec}`);
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }
+  };
 
   // Update form inputs automatically when selected provider changes
   useEffect(() => {
@@ -723,640 +776,965 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
         )}
       </div>
 
-      {/* Tabs */}
-      <div className="px-6 md:px-8 pt-6 pb-2 border-b border-zinc-800 flex gap-2">
-        <button
-          onClick={() => setActiveTab('providers')}
-          className={cn(
-            "px-4 py-2 text-xs font-bold uppercase tracking-wider rounded-lg transition-all",
-            activeTab === 'providers' 
-              ? "bg-purple-600/20 text-purple-300 border border-purple-500/40" 
-              : "text-zinc-400 hover:text-white hover:bg-zinc-900"
-          )}
-        >
-          AI Providers & Engines
-        </button>
-        <button
-          onClick={() => setActiveTab('sierra')}
-          className={cn(
-            "px-4 py-2 text-xs font-bold uppercase tracking-wider rounded-lg transition-all flex items-center gap-1.5",
-            activeTab === 'sierra' 
-              ? "bg-rose-600/20 text-rose-300 border border-rose-500/40" 
-              : "text-zinc-400 hover:text-white hover:bg-zinc-900"
-          )}
-        >
-          <Flame className="w-3.5 h-3.5 text-rose-400" />
-          Sierra & Content Modes
-        </button>
-        <button
-          onClick={() => setActiveTab('voice')}
-          className={cn(
-            "px-4 py-2 text-xs font-bold uppercase tracking-wider rounded-lg transition-all",
-            activeTab === 'voice' 
-              ? "bg-purple-600/20 text-purple-300 border border-purple-500/40" 
-              : "text-zinc-400 hover:text-white hover:bg-zinc-900"
-          )}
-        >
-          Live Voice & Audio
-        </button>
+      {/* Unified 5-Section Navigation Bar (1. Live, 2. Chat, 3. Persona & Content Mode, 4. Keys & Endpoints, 5. Advanced/Backup) */}
+      <div
+        data-testid="settings-section-nav"
+        className="px-6 md:px-8 pt-4 pb-3 border-b border-zinc-800 flex flex-wrap gap-2 bg-zinc-950/90 sticky top-[88px] z-10 backdrop-blur-md"
+      >
+        {([
+          { id: 'live', label: '1. Live' },
+          { id: 'chat', label: '2. Chat' },
+          { id: 'persona', label: '3. Persona & Content Mode' },
+          { id: 'keys', label: '4. Keys & Endpoints' },
+          { id: 'advanced', label: '5. Advanced/Backup' },
+        ] as const).map((sec) => (
+          <button
+            key={sec.id}
+            type="button"
+            data-testid={`settings-nav-${sec.id}`}
+            onClick={() => jumpToSection(sec.id)}
+            className={cn(
+              "px-3.5 py-1.5 text-xs font-bold uppercase tracking-wider rounded-lg transition-all",
+              activeSection === sec.id
+                ? "bg-purple-600/20 text-purple-300 border border-purple-500/40"
+                : "text-zinc-400 hover:text-white hover:bg-zinc-900 border border-transparent"
+            )}
+          >
+            {sec.label}
+          </button>
+        ))}
       </div>
 
-      <div className="p-6 md:p-8 max-w-6xl w-full mx-auto space-y-8">
+      <div className="p-6 md:p-8 max-w-6xl w-full mx-auto space-y-10" data-tick={voiceSettingsTick}>
         {isLoading ? (
           <div className="flex flex-col items-center justify-center p-16 gap-3 text-zinc-500">
             <Loader2 className="w-8 h-8 animate-spin text-purple-400" />
             <span className="text-sm">Loading provider configuration...</span>
           </div>
-        ) : activeTab === 'providers' ? (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-            {/* Provider Selector Column */}
-            <div className="lg:col-span-4 space-y-3">
-              <h2 className="text-xs font-bold text-zinc-500 uppercase tracking-widest px-1">
-                Supported Providers
-              </h2>
-              {Object.entries(PROVIDER_METADATA).map(([id, meta]) => {
-                const isSelected = selectedProviderId === id;
-                const isActive = config?.activeProvider === id;
-                const provInfo = config?.providers[id];
+        ) : (
+          <>
+            {/* =====================================================================
+                SECTION 1: LIVE (provider, model, voice, barge-in, STT)
+               ===================================================================== */}
+            <section
+              id="settings-section-live"
+              data-testid="settings-section-live"
+              className="space-y-6 scroll-mt-36"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                <div>
+                  <h2 className="text-base font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                    <Radio className="w-4 h-4 text-purple-400" />
+                    1. Live (Provider, Model, Voice, Barge-In &amp; STT)
+                  </h2>
+                  <p className="text-xs text-zinc-400">
+                    Configure real-time Live voice provider, model selection, spoken voice, barge-in gate, and on-device STT.
+                  </p>
+                </div>
+              </div>
 
-                return (
+              <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5">
+                {/* Live Provider + Live Model Picker */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4" data-testid="settings-live-voice-model-section">
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                      Live Provider
+                    </label>
+                    <select
+                      data-testid="settings-live-provider-select"
+                      value={liveProvider}
+                      onChange={(e) => {
+                        const next = setLiveVoiceProvider(e.target.value as LiveVoiceProviderId);
+                        setLiveProviderState(next);
+                        toast.success(`Live provider set to ${next}`);
+                      }}
+                      className="w-full bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl h-10 px-3 text-xs"
+                    >
+                      <option value="gemini">Gemini Live (Cloud)</option>
+                      <option value="openrouter">OpenRouter (Cloud Uncensored)</option>
+                      <option value="local">Local (on-phone)</option>
+                    </select>
+                  </div>
+
+                  {liveProvider === 'gemini' ? (
+                    <div>
+                      <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                        Live Voice Model (Default: <code className="text-zinc-300">{DEFAULT_LIVE_MODEL}</code>)
+                      </label>
+                      <Select
+                        value={liveVoiceModel}
+                        onValueChange={(val) => {
+                          setLiveVoiceModelState(val);
+                          setStoredLiveModel(val);
+                          toast.success(`Live voice model set to ${val}`);
+                        }}
+                      >
+                        <SelectTrigger
+                          data-testid="settings-live-voice-model-trigger"
+                          className="w-full bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-10 text-xs"
+                        >
+                          <SelectValue placeholder="Select Live model" />
+                        </SelectTrigger>
+                        <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                          {LIVE_MODELS.map((m) => {
+                            const supportsTools = doesModelSupportFunctionCalling(m.id);
+                            return (
+                              <SelectItem key={m.id} value={m.id} className="text-xs">
+                                {m.label}{!supportsTools ? ' — no tool support' : ''}
+                              </SelectItem>
+                            );
+                          })}
+                        </SelectContent>
+                      </Select>
+                      {!doesModelSupportFunctionCalling(liveVoiceCustomModel.trim() || liveVoiceModel) && (
+                        <p className="text-[10px] font-semibold text-amber-400 mt-1">
+                          no tool support
+                        </p>
+                      )}
+                    </div>
+                  ) : liveProvider === 'openrouter' ? (
+                    <div className="space-y-2">
+                      <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block">
+                        OpenRouter Live Model
+                      </label>
+                      <select
+                        data-testid="settings-openrouter-live-model-select"
+                        value={openRouterSettings.selectedModel}
+                        onChange={(e) => {
+                          const updated = saveOpenRouterModelSettings({
+                            selectedModel: e.target.value,
+                          });
+                          setOpenRouterSettingsState(updated);
+                          toast.success(`OpenRouter Live model set to ${e.target.value}`);
+                        }}
+                        className="w-full bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl h-10 px-3 text-xs"
+                      >
+                        <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
+                          Dolphin Mistral 24B Venice (Paid Default)
+                        </option>
+                        {openRouterFreeModels.map((fm) => (
+                          <option key={fm.id} value={fm.id}>
+                            {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
+                          </option>
+                        ))}
+                      </select>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          data-testid="settings-openrouter-live-try-free-toggle"
+                          checked={contentMode === 'mature' ? false : openRouterSettings.tryFreeFirst}
+                          disabled={contentMode === 'mature'}
+                          onChange={(e) => {
+                            const updated = saveOpenRouterModelSettings({
+                              tryFreeFirst: e.target.checked,
+                            });
+                            setOpenRouterSettingsState(updated);
+                          }}
+                          className="rounded border-zinc-700 bg-zinc-900 text-purple-500 disabled:opacity-50"
+                        />
+                        <span>
+                          {contentMode === 'mature'
+                            ? 'Try free first (disabled in 18+ Mature mode — free models may refuse adult content)'
+                            : 'Try free first (auto-falls back to paid default on 429/error)'}
+                        </span>
+                      </label>
+                    </div>
+                  ) : (
+                    <div className="flex items-end">
+                      <p className="text-xs text-zinc-400">
+                        Local on-phone LLM &amp; Whisper STT models are managed in the Local Voice card below.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* Thinking Level (Exclusively for Gemini 3.8 Live Extended Thinking) */}
+                {isGeminiLiveExtendedThinkingModel(liveVoiceCustomModel.trim() || liveVoiceModel || customModelInput.trim() || formModel) && (
+                  <div className="space-y-2 pt-2 border-t border-zinc-800/80">
+                    <label
+                      htmlFor="thinking-level-select"
+                      className="text-xs font-bold text-zinc-400 uppercase tracking-wider block"
+                    >
+                      Thinking Level (Extended Thinking)
+                    </label>
+                    <select
+                      id="thinking-level-select"
+                      aria-label="Thinking Level"
+                      data-testid="thinking-level-select"
+                      value={thinkingLevel}
+                      onChange={(e) => {
+                        const validated = validateThinkingLevel(e.target.value);
+                        setThinkingLevel(validated);
+                        setGeminiThinkingLevel(validated);
+                      }}
+                      className="w-full bg-zinc-900 border border-zinc-800 text-white rounded-xl h-10 px-3 text-xs focus:outline-none focus:ring-2 focus:ring-purple-500/40"
+                    >
+                      <option value="LOW">LOW</option>
+                      <option value="MEDIUM">MEDIUM</option>
+                      <option value="HIGH">HIGH</option>
+                    </select>
+                  </div>
+                )}
+
+                {/* Live Voice & Audio Output Mode */}
+                <div className="pt-4 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-200">Live Voice, Accent &amp; Tone</div>
+                    {(() => {
+                      const liveCfg = getLiveVoiceConfig();
+                      return (
+                        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                          <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-indigo-300 font-semibold">
+                            Voice: {liveCfg.voiceId}
+                          </span>
+                          <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                            Accent: {liveCfg.accent || 'Default (Neutral)'}
+                          </span>
+                          <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                            Tone: {liveCfg.tone || 'Natural'}
+                          </span>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1 p-1 bg-zinc-950 border border-zinc-800 rounded-xl">
+                      <button
+                        type="button"
+                        onClick={() => handleSaveAudioOutputMode('speaker')}
+                        className={cn(
+                          "px-3 py-1 text-xs font-medium rounded-lg transition-all",
+                          audioOutputMode === 'speaker'
+                            ? "bg-purple-600 text-white shadow-sm"
+                            : "text-zinc-400 hover:text-white"
+                        )}
+                      >
+                        Speaker
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSaveAudioOutputMode('headphones')}
+                        className={cn(
+                          "px-3 py-1 text-xs font-medium rounded-lg transition-all",
+                          audioOutputMode === 'headphones'
+                            ? "bg-purple-600 text-white shadow-sm"
+                            : "text-zinc-400 hover:text-white"
+                        )}
+                      >
+                        Headphones
+                      </button>
+                    </div>
+                    <Button
+                      onClick={() => setActiveModalMode('live-voice')}
+                      className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                    >
+                      Live Voice Settings
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Barge-In Sensitivity */}
+                <div className="pt-4 border-t border-zinc-800/80 space-y-2">
+                  <div className="text-xs font-semibold text-zinc-200">Barge-In Sensitivity (Mic RMS Gate)</div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(['low', 'medium', 'high'] as const).map((sens) => (
+                      <button
+                        key={sens}
+                        type="button"
+                        onClick={() => {
+                          setBargeInSensitivity(sens);
+                          if (typeof localStorage !== 'undefined') {
+                            localStorage.setItem('sierra_bargein_sensitivity', sens);
+                          }
+                        }}
+                        className={cn(
+                          "py-1.5 rounded-xl text-xs font-semibold uppercase tracking-wider border transition-all",
+                          bargeInSensitivity === sens
+                            ? "bg-purple-600/30 border-purple-500 text-purple-200"
+                            : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                        )}
+                      >
+                        {sens === 'low' ? 'Low (0.025)' : sens === 'medium' ? 'Med (0.015)' : 'High (0.008)'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </Card>
+
+              {/* On-Device STT (Whisper + Silero VAD) & Local Models */}
+              <LocalVoiceSettingsCard />
+            </section>
+
+            {/* =====================================================================
+                SECTION 2: CHAT (provider, model, voice)
+               ===================================================================== */}
+            <section
+              id="settings-section-chat"
+              data-testid="settings-section-chat"
+              className="space-y-6 scroll-mt-36"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                <div>
+                  <h2 className="text-base font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                    <MessageCircle className="w-4 h-4 text-indigo-400" />
+                    2. Chat (Provider, Model &amp; Voice)
+                  </h2>
+                  <p className="text-xs text-zinc-400">
+                    Choose your active Text Chat provider, model, and spoken-reply voice.
+                  </p>
+                </div>
+              </div>
+
+              <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                      Chat AI Provider
+                    </label>
+                    <select
+                      data-testid="settings-chat-provider-select"
+                      value={selectedProviderId}
+                      onChange={(e) => setSelectedProviderId(e.target.value)}
+                      className="w-full bg-zinc-950 border border-zinc-800 text-white rounded-xl h-10 px-3 text-xs"
+                    >
+                      {Object.entries(PROVIDER_METADATA).map(([id, meta]) => (
+                        <option key={id} value={id}>
+                          {meta.name} {config?.activeProvider === id ? '(Active)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                      Chat Model
+                    </label>
+                    {selectedProviderId === 'openrouter' ? (
+                      <div className="space-y-2">
+                        <select
+                          data-testid="settings-openrouter-chat-model-select"
+                          value={openRouterSettings.selectedModel}
+                          onChange={(e) => {
+                            const nextSlug = e.target.value;
+                            setFormModel(nextSlug);
+                            const updated = saveOpenRouterModelSettings({
+                              selectedModel: nextSlug,
+                            });
+                            setOpenRouterSettingsState(updated);
+                          }}
+                          className="w-full bg-zinc-950 border border-zinc-800 text-white rounded-xl h-10 px-3 text-xs"
+                        >
+                          <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
+                            Dolphin Mistral 24B Venice (Paid Default)
+                          </option>
+                          {metadata?.models
+                            .filter((m) => m.id !== OPENROUTER_DEFAULT_PAID_MODEL && m.id !== 'custom-model')
+                            .map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.id.endsWith(':free') ? formatOpenRouterFreeModelLabel(m.name) : m.name}
+                              </option>
+                            ))}
+                          {openRouterFreeModels.map((fm) => (
+                            <option key={fm.id} value={fm.id}>
+                              {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
+                            </option>
+                          ))}
+                        </select>
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            data-testid="settings-openrouter-chat-try-free-toggle"
+                            checked={contentMode === 'mature' ? false : openRouterSettings.tryFreeFirst}
+                            disabled={contentMode === 'mature'}
+                            onChange={(e) => {
+                              const updated = saveOpenRouterModelSettings({
+                                tryFreeFirst: e.target.checked,
+                              });
+                              setOpenRouterSettingsState(updated);
+                            }}
+                            className="rounded border-zinc-700 bg-zinc-900 text-purple-500 disabled:opacity-50"
+                          />
+                          <span>
+                            {contentMode === 'mature'
+                              ? 'Try free first (disabled in 18+ Mature mode)'
+                              : 'Try free first (auto-falls back to paid default on 429/error)'}
+                          </span>
+                        </label>
+                      </div>
+                    ) : (
+                      <Select value={formModel} onValueChange={setFormModel}>
+                        <SelectTrigger className="w-full bg-zinc-950 border-zinc-800 text-white rounded-xl h-10 text-xs">
+                          <SelectValue placeholder="Select model" />
+                        </SelectTrigger>
+                        <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                          {metadata?.models.map((m) => {
+                            const supportsTools =
+                              selectedProviderId !== 'gemini' || doesModelSupportFunctionCalling(m.id, 'gemini');
+                            return (
+                              <SelectItem key={m.id} value={m.id}>
+                                {m.name}{!supportsTools ? ' — no tool support' : ''}
+                              </SelectItem>
+                            );
+                          })}
+                        </SelectContent>
+                      </Select>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-zinc-800/80">
+                  <Button
+                    variant="outline"
+                    onClick={() => handleSaveAndActivate(false)}
+                    disabled={isSaving}
+                    className="border-zinc-700 hover:bg-zinc-800 text-zinc-300 h-9 px-4 rounded-xl text-xs"
+                  >
+                    Save Configuration
+                  </Button>
+                  <Button
+                    data-testid="settings-set-active-chat-provider-btn"
+                    onClick={() => handleSaveAndActivate(true)}
+                    disabled={isSaving}
+                    className="bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-semibold h-9 px-4 rounded-xl text-xs gap-1.5"
+                  >
+                    {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                    Set as Active Chat Provider
+                  </Button>
+                </div>
+
+                {/* Text Chat Voice Controls (No duplicate OpenRouter API Key input here!) */}
+                <div className="pt-4 border-t border-zinc-800 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <div className="text-sm font-bold text-white flex items-center gap-2">
+                        <Volume2 className="w-4 h-4 text-indigo-400" />
+                        Text Chat Voice
+                      </div>
+                      {(() => {
+                        const chatCfg = getChatVoiceConfig();
+                        const vEntry = OPEN_VOICE_POOL.find((v) => v.id === chatCfg.voiceId);
+                        return (
+                          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                            <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-indigo-300 font-semibold">
+                              Provider: {chatCfg.provider === 'openrouter' ? 'OpenRouter Voice (HeyGen)' : 'Native Device TTS'}
+                            </span>
+                            <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                              Voice: {vEntry?.name || chatCfg.voiceId}
+                            </span>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant={chatSpeechEnabled ? 'default' : 'outline'}
+                        onClick={() => {
+                          const next = !chatSpeechEnabled;
+                          setChatSpeechEnabledState(next);
+                          setChatSpeechEnabled(next);
+                          if (!next) {
+                            stopSpeaking('Disabled in Settings');
+                          }
+                          toast.success(next ? 'Text chat spoken replies enabled' : 'Text chat spoken replies muted');
+                        }}
+                        className={cn(
+                          'text-xs h-8 px-3 rounded-lg',
+                          chatSpeechEnabled ? 'bg-indigo-600 hover:bg-indigo-500 text-white' : 'border-zinc-700 text-zinc-300'
+                        )}
+                      >
+                        {chatSpeechEnabled ? 'Spoken Replies: ON' : 'Spoken Replies: OFF'}
+                      </Button>
+                      <Button
+                        onClick={() => setActiveModalMode('chat-voice')}
+                        className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold h-8 px-3.5 rounded-lg"
+                      >
+                        Chat Voice Settings
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="space-y-1.5 bg-zinc-950/60 p-3 rounded-xl border border-zinc-800">
+                      <div className="flex justify-between text-xs">
+                        <span className="font-medium text-zinc-300">Pitch (Native TTS)</span>
+                        <span className="font-mono text-indigo-400">{ttsPitch.toFixed(2)}x</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.5"
+                        max="1.8"
+                        step="0.05"
+                        value={ttsPitch}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          setTtsPitchState(val);
+                          setTtsPitch(val);
+                        }}
+                        className="w-full accent-indigo-500 cursor-pointer"
+                      />
+                    </div>
+                    <div className="space-y-1.5 bg-zinc-950/60 p-3 rounded-xl border border-zinc-800">
+                      <div className="flex justify-between text-xs">
+                        <span className="font-medium text-zinc-300">Speed / Rate (Native TTS Fallback Only)</span>
+                        <span className="font-mono text-indigo-400">{ttsRate.toFixed(2)}x</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.6"
+                        max="1.8"
+                        step="0.05"
+                        value={ttsRate}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          setTtsRateState(val);
+                          setTtsRate(val);
+                        }}
+                        className="w-full accent-indigo-500 cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </Card>
+            </section>
+
+            {/* =====================================================================
+                SECTION 3: PERSONA & CONTENT MODE
+               ===================================================================== */}
+            <section
+              id="settings-section-persona"
+              data-testid="settings-section-persona"
+              className="space-y-6 scroll-mt-36"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                <div>
+                  <h2 className="text-base font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                    <Flame className="w-4 h-4 text-rose-400" />
+                    3. Persona &amp; Content Mode
+                  </h2>
+                  <p className="text-xs text-zinc-400">
+                    Companion identity (Sierra / Tyler), 5-persona lineup, SFW vs Mature 18+ mode, and custom directives.
+                  </p>
+                </div>
+              </div>
+
+              <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-zinc-800/80">
+                  <div>
+                    <CardTitle className="text-base font-bold text-white flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-purple-400" />
+                      Companion Identity &amp; Persona
+                    </CardTitle>
+                    <div className="mt-2 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-zinc-300">
+                      <span>{IDENTITIES[getActiveIdentity()]?.avatar}</span>
+                      <span className="font-bold text-indigo-300">{IDENTITIES[getActiveIdentity()]?.name}</span>
+                      <span className="text-zinc-500">•</span>
+                      <span className="font-semibold text-purple-300">{UNIFIED_PERSONAS[getActivePersonaId()]?.name}</span>
+                    </div>
+                  </div>
+                  <Button
+                    onClick={() => setActiveModalMode('persona')}
+                    className="bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                  >
+                    Manage Persona
+                  </Button>
+                </div>
+
+                {/* SFW vs Mature 18+ Content Mode */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div
-                    key={id}
-                    onClick={() => setSelectedProviderId(id)}
+                    onClick={() => handleContentModeSelect('sfw')}
                     className={cn(
-                      "p-4 rounded-2xl border cursor-pointer transition-all duration-200 relative",
-                      isSelected 
-                        ? "bg-zinc-900 border-purple-500/50 shadow-md ring-1 ring-purple-500/20" 
-                        : "bg-zinc-900/40 border-zinc-800/80 hover:bg-zinc-900 hover:border-zinc-700"
+                      "p-4 rounded-2xl border cursor-pointer transition-all space-y-2",
+                      contentMode === 'sfw'
+                        ? "bg-emerald-950/20 border-emerald-500/50 shadow-lg ring-1 ring-emerald-500/20"
+                        : "bg-zinc-900/50 border-zinc-800 hover:border-zinc-700"
                     )}
                   >
                     <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <div className={cn(
-                          "w-3 h-3 rounded-full flex items-center justify-center",
-                          isActive ? "bg-green-500" : provInfo?.hasKey ? "bg-purple-500" : "bg-zinc-600"
-                        )} />
-                        <span className="font-semibold text-sm text-white">{meta.name}</span>
-                      </div>
-                      {isActive && (
-                        <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-green-500/20 text-green-400 border border-green-500/30">
-                          Active
+                      <h4 className="font-bold text-sm text-white">SFW Mode</h4>
+                      {contentMode === 'sfw' && (
+                        <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                          Active Mode
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-zinc-400 mt-1 line-clamp-1">{meta.badge}</p>
-                    {PROVIDER_CONTENT_CAPABILITIES[id] && (
-                      <div className="mt-1.5 flex items-center gap-1.5">
-                        <span className={cn(
-                          "text-[9px] font-semibold px-2 py-0.5 rounded-full border",
-                          PROVIDER_CONTENT_CAPABILITIES[id].matureSupport === 'full' 
-                            ? "bg-rose-500/15 text-rose-300 border-rose-500/30" 
-                            : PROVIDER_CONTENT_CAPABILITIES[id].matureSupport === 'permissive'
-                            ? "bg-purple-500/15 text-purple-300 border-purple-500/30"
-                            : PROVIDER_CONTENT_CAPABILITIES[id].matureSupport === 'moderate'
-                            ? "bg-blue-500/15 text-blue-300 border-blue-500/30"
-                            : "bg-zinc-800 text-zinc-400 border-zinc-700"
-                        )}>
-                          {PROVIDER_CONTENT_CAPABILITIES[id].matureBadge}
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex items-center gap-3 mt-3 pt-3 border-t border-zinc-800/60 text-[11px] text-zinc-400">
-                      <span>Model: <strong className="text-zinc-200 font-medium">{provInfo?.selectedModel || meta.models[0]?.name}</strong></span>
-                      {provInfo?.hasKey && (
-                        <span className="text-purple-400 ml-auto flex items-center gap-1">
-                          <Check className="w-3 h-3" /> Configured
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Provider Configuration Details Column */}
-            <div className="lg:col-span-8">
-              <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl overflow-hidden">
-                <CardHeader className="border-b border-zinc-800/80 bg-zinc-900/80 p-6">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div>
-                      <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                        {metadata?.name}
-                        {config?.activeProvider === selectedProviderId && (
-                          <span className="text-xs bg-green-500/10 text-green-400 border border-green-500/20 px-2 py-0.5 rounded-full font-medium">
-                            Currently Active
-                          </span>
-                        )}
-                      </CardTitle>
-                      <CardDescription className="text-xs text-zinc-400 mt-1">
-                        {metadata?.description}
-                      </CardDescription>
-                    </div>
-                  </div>
-                </CardHeader>
-
-                <CardContent className="p-6 space-y-6">
-                  {/* Capabilities Matrix */}
-                  <div>
-                    <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider block mb-2">
-                      Capabilities Breakdown
-                    </label>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      <div className={cn(
-                        "p-2.5 rounded-xl border text-xs flex items-center gap-2",
-                        currentProvider?.capabilities.streaming 
-                          ? "bg-purple-950/20 border-purple-800/40 text-purple-300" 
-                          : "bg-zinc-900 border-zinc-800 text-zinc-500"
-                      )}>
-                        <Zap className="w-3.5 h-3.5" /> Streaming Chat
-                      </div>
-                      <div className={cn(
-                        "p-2.5 rounded-xl border text-xs flex items-center gap-2",
-                        currentProvider?.capabilities.multimodal 
-                          ? "bg-purple-950/20 border-purple-800/40 text-purple-300" 
-                          : "bg-zinc-900 border-zinc-800 text-zinc-500"
-                      )}>
-                        <Layers className="w-3.5 h-3.5" /> Vision / Files
-                      </div>
-                      <div className={cn(
-                        "p-2.5 rounded-xl border text-xs flex items-center gap-2",
-                        currentProvider?.capabilities.grounding 
-                          ? "bg-purple-950/20 border-purple-800/40 text-purple-300" 
-                          : "bg-zinc-900 border-zinc-800 text-zinc-500"
-                      )}>
-                        <Globe className="w-3.5 h-3.5" /> Live Search Grounding
-                      </div>
-                      <div className={cn(
-                        "p-2.5 rounded-xl border text-xs flex items-center gap-2",
-                        currentProvider?.capabilities.liveVoice 
-                          ? "bg-purple-950/20 border-purple-800/40 text-purple-300" 
-                          : "bg-zinc-900 border-zinc-800 text-zinc-500"
-                      )}>
-                        <Volume2 className="w-3.5 h-3.5" /> Live Voice API
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Conversational & Adult Capability Callout */}
-                  {PROVIDER_CONTENT_CAPABILITIES[selectedProviderId] && (
-                    <div className="p-4 rounded-xl bg-zinc-950 border border-zinc-800 space-y-1.5">
-                      <div className="flex items-center gap-2">
-                        <Flame className="w-4 h-4 text-rose-400" />
-                        <span className="text-xs font-bold text-zinc-200">
-                          Conversational & Adult Capability: {PROVIDER_CONTENT_CAPABILITIES[selectedProviderId].matureBadge}
-                        </span>
-                      </div>
-                      <p className="text-xs text-zinc-400 leading-relaxed">
-                        {PROVIDER_CONTENT_CAPABILITIES[selectedProviderId].notes}
-                      </p>
-                      {PROVIDER_CONTENT_CAPABILITIES[selectedProviderId].recommendedModels.length > 0 && (
-                        <div className="text-[11px] text-zinc-500 pt-0.5">
-                          Recommended Models: <span className="text-zinc-300 font-mono">{PROVIDER_CONTENT_CAPABILITIES[selectedProviderId].recommendedModels.join(", ")}</span>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Model Selection */}
-                  <div className="space-y-2">
-                    <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
-                      Model Selection & Manual Override
-                    </label>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      <div>
-                        <Select value={formModel} onValueChange={setFormModel}>
-                          <SelectTrigger className="w-full bg-zinc-900 border-zinc-800 text-white rounded-xl h-11">
-                            <SelectValue placeholder="Select model" />
-                          </SelectTrigger>
-                          <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
-                            {metadata?.models.map((m) => {
-                              const supportsTools =
-                                selectedProviderId !== 'gemini' || doesModelSupportFunctionCalling(m.id, 'gemini');
-                              return (
-                                <SelectItem key={m.id} value={m.id}>
-                                  {m.name}{!supportsTools ? ' — no tool support' : ''}
-                                </SelectItem>
-                              );
-                            })}
-                          </SelectContent>
-                        </Select>
-                        {selectedProviderId === 'gemini' &&
-                          !doesModelSupportFunctionCalling(customModelInput.trim() || formModel, 'gemini') && (
-                            <p className="text-[10px] font-semibold text-amber-400 mt-1">
-                              no tool support
-                            </p>
-                          )}
-                        <p className="text-[10px] text-zinc-500 mt-1">
-                          Preset catalog models including Gemini 3.8 Live variants.
-                        </p>
-                      </div>
-
-                      <div>
-                        <Input
-                          placeholder="Type custom model name (overrides dropdown)"
-                          value={customModelInput}
-                          onChange={(e) => setCustomModelInput(e.target.value)}
-                          className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-11 text-xs"
-                        />
-                        <p className="text-[10px] text-zinc-500 mt-1">
-                          {customModelInput.trim() ? (
-                            <span className="text-purple-400 font-medium">
-                              Active override: &quot;{customModelInput.trim()}&quot;
-                            </span>
-                          ) : (
-                            "Optional free-text model ID. Overrides dropdown when filled."
-                          )}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Thinking Level (Exclusively for Gemini 3.8 Live Extended Thinking) */}
-                  {selectedProviderId === 'gemini' && isGeminiLiveExtendedThinkingModel(customModelInput.trim() || formModel) && (
-                    <div className="space-y-2">
-                      <label
-                        htmlFor="thinking-level-select"
-                        className="text-xs font-bold text-zinc-400 uppercase tracking-wider block"
-                      >
-                        Thinking Level (Extended Thinking)
-                      </label>
-                      <select
-                        id="thinking-level-select"
-                        aria-label="Thinking Level"
-                        data-testid="thinking-level-select"
-                        value={thinkingLevel}
-                        onChange={(e) => {
-                          const validated = validateThinkingLevel(e.target.value);
-                          setThinkingLevel(validated);
-                          setGeminiThinkingLevel(validated);
-                        }}
-                        className="w-full bg-zinc-900 border border-zinc-800 text-white rounded-xl h-11 px-3 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500/40"
-                      >
-                        <option value="LOW">LOW</option>
-                        <option value="MEDIUM">MEDIUM</option>
-                        <option value="HIGH">HIGH</option>
-                      </select>
-                      <p className="text-[10px] text-zinc-500 mt-1">
-                        Required for <code className="text-zinc-400">gemini-3.8-live-extended-thinking</code>. Sent in <code className="text-zinc-400">setup.generationConfig.thinkingConfig.thinkingLevel</code> (<code className="text-zinc-400">LOW</code>, <code className="text-zinc-400">MEDIUM</code>, <code className="text-zinc-400">HIGH</code>).
-                      </p>
-                    </div>
-                  )}
-
-                  {/* Live Voice WebSocket Endpoint URL */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider flex items-center gap-1.5">
-                        <Volume2 className="w-3.5 h-3.5 text-purple-400" />
-                        Live Voice WebSocket Endpoint URL
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => setLiveVoiceWsUrl(DEFAULT_LIVE_WEBSOCKET_URL)}
-                        className="text-[11px] text-purple-400 hover:underline"
-                      >
-                        Reset to default
-                      </button>
-                    </div>
-                    <Input
-                      value={liveVoiceWsUrl}
-                      onChange={(e) => setLiveVoiceWsUrl(e.target.value)}
-                      placeholder={DEFAULT_LIVE_WEBSOCKET_URL}
-                      className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-11 font-mono text-xs"
-                    />
-                    <p className="text-[11px] text-zinc-500">
-                      WebSocket connection endpoint for bidirectional live voice streaming (<code className="text-zinc-400">BidiGenerateContent</code>). Fully editable for proxies or custom gateways.
+                    <p className="text-xs text-zinc-300 leading-relaxed">
+                      Natural, intelligent everyday conversation, coding, science, philosophy, and creative writing.
                     </p>
                   </div>
 
-                  {/* Base URL (for OpenAI, Anthropic, Custom, Ollama) */}
-                  {metadata?.defaultUrl && (
-                    <div className="space-y-2">
+                  <div
+                    onClick={() => handleContentModeSelect('mature')}
+                    className={cn(
+                      "p-4 rounded-2xl border cursor-pointer transition-all space-y-2",
+                      contentMode === 'mature'
+                        ? "bg-rose-950/25 border-rose-500/50 shadow-lg ring-1 ring-rose-500/20"
+                        : "bg-zinc-900/50 border-zinc-800 hover:border-zinc-700"
+                    )}
+                  >
+                    <div className="flex items-center justify-between">
+                      <h4 className="font-bold text-sm text-white">Mature / Adult Mode (18+)</h4>
+                      {contentMode === 'mature' && (
+                        <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                          Active Mode
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-zinc-300 leading-relaxed">
+                      Adult-oriented discussions, flirtation, emotional intimacy, and consensual creative roleplay. Free models are not auto-picked in 18+ mode.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Custom Directives */}
+                <div className="space-y-2 pt-2 border-t border-zinc-800/80">
+                  <label className="text-xs font-bold text-zinc-300 uppercase tracking-wider flex items-center gap-1.5">
+                    <MessageCircle className="w-3.5 h-3.5 text-purple-400" />
+                    Custom Directives &amp; Boundaries for Sierra
+                  </label>
+                  <textarea
+                    value={customDirectives}
+                    onChange={(e) => setCustomDirectives(e.target.value)}
+                    placeholder="Add custom preferences, nicknames, intimacy pacing, or specific topics..."
+                    className="w-full bg-zinc-950 border border-zinc-800 text-white rounded-xl p-3 text-xs focus:ring-1 focus:ring-purple-500 focus:outline-none min-h-[80px] resize-y font-sans"
+                  />
+                  <div className="flex justify-end">
+                    <Button
+                      size="sm"
+                      onClick={handleSaveCustomDirectives}
+                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs h-8 px-4 rounded-lg"
+                    >
+                      Save Custom Directives
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Multi-Provider & Model Compatibility Matrix */}
+                <div className="pt-2 border-t border-zinc-800/80 space-y-2">
+                  <h3 className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                    Multi-Provider &amp; Model Compatibility Matrix
+                  </h3>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    {Object.entries(PROVIDER_CONTENT_CAPABILITIES).map(([pId, cap]) => (
+                      <div key={pId} className="p-3 rounded-xl bg-zinc-950 border border-zinc-800/80 space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-xs text-white capitalize">{pId}</span>
+                          <span className="text-[9px] font-bold px-2 py-0.5 rounded-full border border-zinc-700 text-zinc-300">
+                            {cap.matureBadge}
+                          </span>
+                        </div>
+                        <p className="text-[10.5px] text-zinc-400 leading-snug">{cap.notes}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </Card>
+            </section>
+
+            {/* =====================================================================
+                SECTION 4: KEYS & ENDPOINTS (Single source of truth, provider-scoped)
+               ===================================================================== */}
+            <section
+              id="settings-section-keys"
+              data-testid="settings-section-keys"
+              className="space-y-6 scroll-mt-36"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                <div>
+                  <h2 className="text-base font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                    <Key className="w-4 h-4 text-emerald-400" />
+                    4. Keys &amp; Endpoints
+                  </h2>
+                  <p className="text-xs text-zinc-400">
+                    Single source of truth for API keys and provider endpoints. Only fields relevant to the selected provider are shown.
+                  </p>
+                </div>
+              </div>
+
+              <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5">
+                {/* Unified OpenRouter Key (Single field for Live, Chat, and HeyGen TTS) */}
+                <div className="space-y-2 bg-zinc-950/70 p-4 rounded-xl border border-zinc-800">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="text-xs font-bold text-zinc-200 uppercase tracking-wider flex items-center gap-1.5">
+                        <Key className="w-3.5 h-3.5 text-purple-400" />
+                        OpenRouter API Key (Shared by OpenRouter Live, Chat &amp; HeyGen Voice)
+                      </span>
+                      <p className="text-[10.5px] text-zinc-400 mt-0.5">
+                        Stored once and shared across OpenRouter Live, OpenRouter Chat, and HeyGen TTS ({OPENROUTER_TTS_MODEL}).
+                      </p>
+                    </div>
+                    {openRouterKey || config?.providers?.openrouter?.hasKey ? (
+                      <span className="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full flex items-center gap-1 font-medium">
+                        <Check className="w-3 h-3" /> Key Configured
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-zinc-500">Not set</span>
+                    )}
+                  </div>
+                  <div className="flex gap-2">
+                    <div className="relative flex-1">
+                      <Input
+                        data-testid="settings-openrouter-api-key-input"
+                        type={showOpenRouterKey ? 'text' : 'password'}
+                        value={openRouterKey}
+                        onChange={(e) => setOpenRouterKey(e.target.value)}
+                        placeholder="sk-or-v1-... (shared across Live, Chat & HeyGen TTS)"
+                        className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 pr-10 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowOpenRouterKey(!showOpenRouterKey)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300"
+                      >
+                        {showOpenRouterKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <Button
+                      size="sm"
+                      data-testid="settings-save-openrouter-key-btn"
+                      onClick={() => void handleSaveOpenRouterKey()}
+                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs h-10 px-4 rounded-xl"
+                    >
+                      Save Key
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Provider-Specific Key & Endpoint Configuration */}
+                <div className="space-y-4 bg-zinc-950/70 p-4 rounded-xl border border-zinc-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                      Configure Provider Credentials &amp; Endpoint
+                    </label>
+                    <select
+                      data-testid="settings-keys-provider-select"
+                      value={selectedProviderId}
+                      onChange={(e) => setSelectedProviderId(e.target.value)}
+                      className="bg-zinc-900 border border-zinc-800 text-white rounded-lg h-8 px-2.5 text-xs"
+                    >
+                      {Object.entries(PROVIDER_METADATA).map(([id, meta]) => (
+                        <option key={id} value={id}>
+                          {meta.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* API Key input for non-OpenRouter providers (since OpenRouter key is above) */}
+                  {selectedProviderId !== 'openrouter' && (
+                    <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
-                        <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
-                          API Base URL / Endpoint
+                        <label className="text-[11px] font-bold text-zinc-400 uppercase tracking-wider">
+                          {metadata?.name} API Key {metadata?.needsKey ? '(Required)' : '(Optional)'}
+                        </label>
+                        {currentProvider?.hasKey && (
+                          <span className="text-[10px] text-emerald-400 flex items-center gap-1">
+                            <ShieldCheck className="w-3 h-3" /> Configured
+                          </span>
+                        )}
+                      </div>
+                      <div className="relative">
+                        <Input
+                          data-testid="settings-provider-api-key-input"
+                          type={showKey ? 'text' : 'password'}
+                          value={formKey}
+                          onChange={(e) => setFormKey(e.target.value)}
+                          placeholder={
+                            currentProvider?.hasKey
+                              ? '•••••••••••••••••••••••• (Leave blank to keep saved key)'
+                              : `Enter ${metadata?.name || ''} API key...`
+                          }
+                          className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 pr-10 font-mono text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowKey(!showKey)}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300"
+                        >
+                          {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Show Gemini Live WebSocket Endpoint URL ONLY when Gemini Live / Gemini is selected */}
+                  {(liveProvider === 'gemini' || selectedProviderId === 'gemini') && (
+                    <div className="space-y-1.5" data-testid="settings-gemini-ws-url-field">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-bold text-zinc-400 uppercase tracking-wider">
+                          Gemini Live WebSocket Endpoint URL
                         </label>
                         <button
                           type="button"
-                          onClick={() => setFormUrl(metadata.defaultUrl || '')}
-                          className="text-[11px] text-purple-400 hover:underline"
+                          onClick={() => setLiveVoiceWsUrl(DEFAULT_LIVE_WEBSOCKET_URL)}
+                          className="text-[10px] text-purple-400 hover:underline"
                         >
                           Reset to default
                         </button>
                       </div>
                       <Input
-                        value={formUrl}
-                        onChange={(e) => setFormUrl(e.target.value)}
-                        placeholder={metadata.urlPlaceholder}
-                        className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-11 font-mono text-xs"
+                        value={liveVoiceWsUrl}
+                        onChange={(e) => setLiveVoiceWsUrl(e.target.value)}
+                        placeholder={DEFAULT_LIVE_WEBSOCKET_URL}
+                        className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 font-mono text-xs"
                       />
-                      <p className="text-[11px] text-zinc-500">
-                        Custom endpoints allow connecting to local gateways, proxies, or compatible providers.
-                      </p>
                     </div>
                   )}
 
-                  {/* API Key */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
-                        API Key {metadata?.needsKey ? '(Required)' : '(Optional)'}
-                      </label>
-                      {currentProvider?.isEnvKey ? (
-                        <span className="text-[11px] text-green-400 flex items-center gap-1 font-medium bg-green-500/10 px-2.5 py-0.5 rounded-full border border-green-500/20">
-                          <Check className="w-3 h-3" /> System Environment Key Configured
-                        </span>
-                      ) : currentProvider?.hasKey ? (
-                        <span className="text-[11px] text-emerald-400 flex items-center gap-1 font-medium bg-emerald-500/10 px-2.5 py-0.5 rounded-full border border-emerald-500/20">
-                          <ShieldCheck className="w-3 h-3" /> Saved & Configured (Protected)
-                        </span>
-                      ) : metadata?.needsKey ? (
-                        <span className="text-[11px] text-amber-400 flex items-center gap-1 font-medium bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20">
-                          <AlertCircle className="w-3 h-3" /> Key Needed
-                        </span>
-                      ) : (
-                        <span className="text-[11px] text-zinc-500">
-                          Optional / Local
-                        </span>
-                      )}
-                    </div>
-                    <div className="relative">
-                      <Input
-                        type={showKey ? 'text' : 'password'}
-                        value={formKey}
-                        onChange={(e) => setFormKey(e.target.value)}
-                        placeholder={
-                          currentProvider?.isEnvKey
-                            ? 'Using server GEMINI_API_KEY (leave empty or enter custom key)'
-                            : currentProvider?.hasKey
-                            ? '•••••••••••••••••••••••• (Leave blank to keep saved key)'
-                            : 'Enter API key...'
-                        }
-                        className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-11 pr-10 font-mono text-xs"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowKey(!showKey)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300"
-                      >
-                        {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                    {currentProvider?.hasKey && !formKey ? (
-                      <p className="text-[11px] text-emerald-400/90 flex items-center gap-1.5 font-medium">
-                        <Check className="w-3.5 h-3.5" /> A secure key is stored for {metadata?.name}. Leave this field blank to keep it untouched.
-                      </p>
-                    ) : (
-                      <p className="text-[11px] text-zinc-500">
-                        Keys are protected securely and never exposed in plain-text client bundles.
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Test Connection Result Box */}
-                  <AnimatePresence>
-                    {testResult && (
-                      <motion.div
-                        initial={{ opacity: 0, y: -8 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0 }}
-                        className={cn(
-                          "p-4 rounded-xl border text-xs flex items-start gap-3",
-                          testResult.success
-                            ? "bg-green-500/10 border-green-500/30 text-green-300"
-                            : "bg-red-500/10 border-red-500/30 text-red-300"
-                        )}
-                      >
-                        {testResult.success ? (
-                          <Check className="w-4 h-4 text-green-400 shrink-0 mt-0.5" />
-                        ) : (
-                          <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                        )}
-                        <div className="flex-1">
-                          <div className="font-semibold">
-                            {testResult.success ? 'Connection Verified' : 'Connection Failed'}
-                            {testResult.latencyMs !== undefined && ` (${testResult.latencyMs}ms latency)`}
-                          </div>
-                          <div className="mt-1 text-[11px] opacity-90">
-                            {testResult.message || testResult.error}
-                          </div>
+                  {/* Show API Base URL ONLY when custom/Ollama/OpenAI/Anthropic is selected */}
+                  {(selectedProviderId === 'ollama' ||
+                    selectedProviderId === 'custom' ||
+                    selectedProviderId === 'openai' ||
+                    selectedProviderId === 'anthropic') &&
+                    metadata?.defaultUrl && (
+                      <div className="space-y-1.5" data-testid="settings-provider-base-url-field">
+                        <div className="flex items-center justify-between">
+                          <label className="text-[11px] font-bold text-zinc-400 uppercase tracking-wider">
+                            {metadata.name} API Base URL / Endpoint
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setFormUrl(metadata.defaultUrl || '')}
+                            className="text-[10px] text-purple-400 hover:underline"
+                          >
+                            Reset to default
+                          </button>
                         </div>
-                      </motion.div>
+                        <Input
+                          value={formUrl}
+                          onChange={(e) => setFormUrl(e.target.value)}
+                          placeholder={metadata.urlPlaceholder}
+                          className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 font-mono text-xs"
+                        />
+                      </div>
                     )}
-                  </AnimatePresence>
-                </CardContent>
 
-                <CardFooter className="border-t border-zinc-800/80 bg-zinc-900/40 p-6 flex flex-wrap items-center justify-between gap-4">
-                  <Button
-                    variant="outline"
-                    onClick={handleTestConnection}
-                    disabled={isTesting}
-                    className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 h-10 px-4 rounded-xl gap-2 text-xs font-semibold"
-                  >
-                    {isTesting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Radio className="w-3.5 h-3.5 text-purple-400" />}
-                    Test Connection
-                  </Button>
+                  {testResult && (
+                    <div
+                      className={cn(
+                        "p-3 rounded-xl border text-xs flex items-start gap-2",
+                        testResult.success
+                          ? "bg-green-500/10 border-green-500/30 text-green-300"
+                          : "bg-red-500/10 border-red-500/30 text-red-300"
+                      )}
+                    >
+                      <div className="flex-1">
+                        <div className="font-semibold">
+                          {testResult.success ? 'Connection Verified' : 'Connection Failed'}
+                        </div>
+                        <div className="text-[11px] opacity-90">{testResult.message || testResult.error}</div>
+                      </div>
+                    </div>
+                  )}
 
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                     <Button
                       variant="outline"
-                      onClick={() => handleSaveAndActivate(false)}
-                      disabled={isSaving}
-                      className="border-zinc-700 hover:bg-zinc-800 text-zinc-300 h-10 px-4 rounded-xl text-xs"
+                      onClick={handleTestConnection}
+                      disabled={isTesting}
+                      className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 h-9 px-3.5 rounded-xl gap-1.5 text-xs"
                     >
-                      Save Configuration
+                      {isTesting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Radio className="w-3.5 h-3.5 text-purple-400" />}
+                      Test Connection
                     </Button>
                     <Button
-                      onClick={() => handleSaveAndActivate(true)}
+                      onClick={() => handleSaveAndActivate(false)}
                       disabled={isSaving}
-                      className="bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-semibold h-10 px-5 rounded-xl shadow-lg shadow-purple-600/20 text-xs gap-2"
+                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs h-9 px-4 rounded-xl"
                     >
-                      {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                      Set as Active Engine
+                      Save Key &amp; Endpoint
                     </Button>
                   </div>
-                </CardFooter>
+                </div>
               </Card>
-            </div>
-          </div>
-        ) : activeTab === 'sierra' ? (
-          /* Sierra Persona & Content Modes Tab */
-          <div className="space-y-6">
-            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
-              <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                <Flame className="w-5 h-5 text-rose-400" />
-                Sierra Conversational Assistant & Content Handling
-              </CardTitle>
-              <CardDescription className="text-xs text-zinc-400 mt-1">
-                Configure Sierra's conversational style, adult/mature capabilities, multi-provider model selection, and privacy controls.
-              </CardDescription>
+            </section>
 
-              {/* Mode Selection Grid */}
-              <div className="mt-6 grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* SFW Mode Card */}
-                <div 
-                  onClick={() => handleContentModeSelect('sfw')}
-                  className={cn(
-                    "p-5 rounded-2xl border cursor-pointer transition-all space-y-3 relative",
-                    contentMode === 'sfw'
-                      ? "bg-emerald-950/20 border-emerald-500/50 shadow-lg ring-1 ring-emerald-500/20"
-                      : "bg-zinc-900/50 border-zinc-800 hover:border-zinc-700"
-                  )}
-                >
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <div className="w-8 h-8 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-                        <ShieldCheck className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <h4 className="font-bold text-sm text-white">SFW Mode</h4>
-                        <span className="text-[10px] text-emerald-400 font-medium">Standard Conversational</span>
-                      </div>
-                    </div>
-                    {contentMode === 'sfw' && (
-                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                        Active Mode
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-zinc-300 leading-relaxed">
-                    Natural, intelligent, unrestricted everyday conversation. Companionship, humor, technical discussions, coding, science, philosophy, business, and creative writing.
-                  </p>
-                  <div className="pt-2 border-t border-zinc-800/80 flex items-center justify-between text-[11px] text-zinc-400">
-                    <span>Tone: Warm, sharp, empathetic</span>
-                    <Button 
-                      size="sm" 
-                      variant={contentMode === 'sfw' ? "default" : "outline"}
-                      className={cn("h-7 text-xs rounded-lg", contentMode === 'sfw' ? "bg-emerald-600 text-white" : "border-zinc-700 text-zinc-300")}
-                      onClick={(e) => { e.stopPropagation(); handleContentModeSelect('sfw'); }}
-                    >
-                      {contentMode === 'sfw' ? "Selected" : "Select SFW"}
-                    </Button>
-                  </div>
-                </div>
-
-                {/* Mature / Adult Mode Card */}
-                <div 
-                  onClick={() => handleContentModeSelect('mature')}
-                  className={cn(
-                    "p-5 rounded-2xl border cursor-pointer transition-all space-y-3 relative",
-                    contentMode === 'mature'
-                      ? "bg-rose-950/25 border-rose-500/50 shadow-lg ring-1 ring-rose-500/20"
-                      : "bg-zinc-900/50 border-zinc-800 hover:border-zinc-700"
-                  )}
-                >
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <div className="w-8 h-8 rounded-xl bg-rose-500/20 border border-rose-500/30 flex items-center justify-center text-rose-400">
-                        <Flame className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <h4 className="font-bold text-sm text-white">Mature / Adult Mode (18+)</h4>
-                        <span className="text-[10px] text-rose-400 font-medium">Flirtation, Intimacy & Consensual Roleplay</span>
-                      </div>
-                    </div>
-                    {contentMode === 'mature' && (
-                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                        Active Mode
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-zinc-300 leading-relaxed">
-                    Adult-oriented discussions, flirtation, emotional intimacy, sensual banter, and consensual creative roleplay. No unnecessary refusals, moralizing, or artificial lectures.
-                  </p>
-                  <div className="pt-2 border-t border-zinc-800/80 flex items-center justify-between text-[11px] text-zinc-400">
-                    <span>Tone: Passionate, candid, affectionate</span>
-                    <Button 
-                      size="sm" 
-                      variant={contentMode === 'mature' ? "default" : "outline"}
-                      className={cn("h-7 text-xs rounded-lg", contentMode === 'mature' ? "bg-rose-600 text-white" : "border-zinc-700 text-zinc-300")}
-                      onClick={(e) => { e.stopPropagation(); handleContentModeSelect('mature'); }}
-                    >
-                      {contentMode === 'mature' ? "Selected" : "Select Mature 18+"}
-                    </Button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Multi-Provider Compatibility Matrix */}
-              <div className="mt-8 space-y-4">
+            {/* =====================================================================
+                SECTION 5: ADVANCED / BACKUP (manual model overrides, backup, device tools)
+               ===================================================================== */}
+            <section
+              id="settings-section-advanced"
+              data-testid="settings-section-advanced"
+              className="space-y-6 scroll-mt-36"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
                 <div>
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                    <Layers className="w-4 h-4 text-purple-400" />
-                    Multi-Provider & Model Compatibility Matrix
-                  </h3>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Providers and models vary in their alignment and content policies. Select the model best suited for your intended experience.
+                  <h2 className="text-base font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                    <Cpu className="w-4 h-4 text-amber-400" />
+                    5. Advanced / Backup (Manual Model Overrides, Memory Backup &amp; System)
+                  </h2>
+                  <p className="text-xs text-zinc-400">
+                    Manual model overrides / custom slugs, local JSON memory backup export/import, background listening, and device permissions.
                   </p>
                 </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {Object.entries(PROVIDER_CONTENT_CAPABILITIES).map(([pId, cap]) => (
-                    <div key={pId} className="p-4 rounded-xl bg-zinc-950 border border-zinc-800/80 space-y-2 flex flex-col justify-between">
-                      <div>
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold text-xs text-white capitalize">{pId === 'custom' ? 'Custom / OpenRouter' : pId}</span>
-                          <span className={cn(
-                            "text-[9px] font-bold px-2 py-0.5 rounded-full border",
-                            cap.matureSupport === 'full' 
-                              ? "bg-rose-500/20 text-rose-300 border-rose-500/40"
-                              : cap.matureSupport === 'permissive'
-                              ? "bg-purple-500/20 text-purple-300 border-purple-500/40"
-                              : cap.matureSupport === 'moderate'
-                              ? "bg-blue-500/20 text-blue-300 border-blue-500/40"
-                              : "bg-zinc-800 text-zinc-400 border-zinc-700"
-                          )}>
-                            {cap.matureBadge}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-zinc-400 mt-2 leading-relaxed">
-                          {cap.notes}
-                        </p>
-                      </div>
-                      <div className="pt-2 border-t border-zinc-900 text-[10px] text-zinc-500">
-                        <span className="font-medium text-zinc-400">Best models: </span>
-                        <span className="font-mono text-zinc-300">{cap.recommendedModels.slice(0, 2).join(", ")}</span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
               </div>
 
-              {/* Custom Directives / Tone Instructions */}
-              <div className="mt-8 space-y-3">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-zinc-300 uppercase tracking-wider flex items-center gap-1.5">
-                    <MessageCircle className="w-3.5 h-3.5 text-purple-400" />
-                    Custom Directives & Boundaries for Sierra
-                  </label>
-                  <span className="text-[11px] text-zinc-500">Persists across sessions</span>
+              {/* Manual Model Overrides & Custom Slugs Card */}
+              <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-4">
+                <CardTitle className="text-sm font-bold text-white uppercase tracking-wider">
+                  Manual Model Overrides &amp; Custom Slugs
+                </CardTitle>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                      OpenRouter Custom Model Slug
+                    </label>
+                    <Input
+                      data-testid="settings-openrouter-custom-slug-input"
+                      placeholder="e.g. nousresearch/hermes-3-llama-3.1-70b"
+                      value={openRouterSettings.customModelSlug}
+                      onChange={(e) => {
+                        const updated = saveOpenRouterModelSettings({
+                          customModelSlug: e.target.value,
+                        });
+                        setOpenRouterSettingsState(updated);
+                      }}
+                      className="bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-9 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                      Gemini Live Custom Model Override
+                    </label>
+                    <Input
+                      data-testid="settings-live-voice-custom-model-input"
+                      placeholder={DEFAULT_LIVE_MODEL}
+                      value={liveVoiceCustomModel}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setLiveVoiceCustomModelState(val);
+                        setStoredLiveCustomModel(val);
+                      }}
+                      className="bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-9 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                      Chat Provider Custom Model ID
+                    </label>
+                    <Input
+                      data-testid="settings-chat-custom-model-input"
+                      placeholder="Optional custom model ID"
+                      value={customModelInput}
+                      onChange={(e) => setCustomModelInput(e.target.value)}
+                      className="bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-9 text-xs font-mono"
+                    />
+                  </div>
                 </div>
-                <textarea
-                  value={customDirectives}
-                  onChange={(e) => setCustomDirectives(e.target.value)}
-                  placeholder="Add custom preferences, nicknames, intimacy pacing, or specific topics for Sierra to incorporate into her conversation..."
-                  className="w-full bg-zinc-950 border border-zinc-800 text-white rounded-xl p-3 text-xs focus:ring-1 focus:ring-purple-500 focus:outline-none min-h-[90px] resize-y font-sans"
-                />
-                <div className="flex justify-end">
-                  <Button
-                    size="sm"
-                    onClick={handleSaveCustomDirectives}
-                    className="bg-purple-600 hover:bg-purple-500 text-white text-xs h-8 px-4 rounded-lg"
-                  >
-                    Save Custom Directives
-                  </Button>
-                </div>
-              </div>
+              </Card>
 
               {/* Local On-Device Memory & Backup (JSON Export / Import) */}
-              <div className="mt-8 p-5 rounded-2xl bg-zinc-950 border border-zinc-800 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h4 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
                       <Sparkles className="w-3.5 h-3.5 text-purple-400" />
                       Local On-Device Memory &amp; Backup (JSON)
                     </h4>
                     <p className="text-[11px] text-zinc-400 mt-1">
-                      Short per-conversation summaries ({summariesCount}/{MAX_CONVERSATION_SUMMARIES} stored) and chat history are kept strictly on-device. Export a JSON backup before uninstalling or switching devices.
+                      Per-conversation summaries ({summariesCount}/{MAX_CONVERSATION_SUMMARIES} stored) and chat history are kept on-device.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1387,448 +1765,7 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                     </Button>
                   </div>
                 </div>
-              </div>
-
-              {/* Privacy & Confidentiality Guarantee */}
-              <div className="mt-6 p-4 rounded-xl bg-purple-950/20 border border-purple-800/30 flex items-start gap-3">
-                <div className="w-8 h-8 rounded-lg bg-purple-500/20 flex items-center justify-center shrink-0 text-purple-300 mt-0.5">
-                  <Lock className="w-4 h-4" />
-                </div>
-                <div className="space-y-1">
-                  <h4 className="text-xs font-bold text-purple-200">
-                    Privacy, Security & Zero Credential Exposure
-                  </h4>
-                  <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    All chat conversations, mature discussions, and custom directives are protected under your private session. Your API keys and provider credentials are securely managed on the server or on-device persistent storage and never exposed in client bundles, public repositories, or client-side telemetry.
-                  </p>
-                </div>
-              </div>
-            </Card>
-          </div>
-        ) : (
-          /* Live Voice & Audio Tab */
-          <div className="space-y-6" data-tick={voiceSettingsTick}>
-            {/* 1. Persona Card */}
-            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                    <Sparkles className="w-5 h-5 text-purple-400" />
-                    Companion Identity &amp; Persona
-                  </CardTitle>
-                  <CardDescription className="text-xs text-zinc-400 mt-1">
-                    Shared companion identity (Sierra / Tyler), 5-persona lineup, content mode (SFW / 18+ Mature), and custom directives. Voice is configured independently below.
-                  </CardDescription>
-                  <div className="mt-3 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-zinc-300">
-                    <span>{IDENTITIES[getActiveIdentity()]?.avatar}</span>
-                    <span className="font-bold text-indigo-300">{IDENTITIES[getActiveIdentity()]?.name}</span>
-                    <span className="text-zinc-500">•</span>
-                    <span className="font-semibold text-purple-300">{UNIFIED_PERSONAS[getActivePersonaId()]?.name}</span>
-                  </div>
-                </div>
-                <Button
-                  onClick={() => setActiveModalMode('persona')}
-                  className="bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
-                >
-                  Manage Persona
-                </Button>
-              </div>
-            </Card>
-
-            {/* 2. Live Voice Section (Gemini Live only) */}
-            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                    <Radio className="w-5 h-5 text-indigo-400" />
-                    Live Voice
-                  </CardTitle>
-                  <CardDescription className="text-xs text-zinc-400 mt-1">
-                    Gemini Live real-time audio session settings (prebuilt voice, accent, and vocal tone). Independent from Text Chat Voice.
-                  </CardDescription>
-                  {(() => {
-                    const liveCfg = getLiveVoiceConfig();
-                    return (
-                      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-indigo-300 font-semibold">
-                          Voice: {liveCfg.voiceId}
-                        </span>
-                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
-                          Accent: {liveCfg.accent || 'Default (Neutral)'}
-                        </span>
-                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
-                          Tone: {liveCfg.tone || 'Natural'}
-                        </span>
-                      </div>
-                    );
-                  })()}
-                </div>
-                <Button
-                  onClick={() => setActiveModalMode('live-voice')}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
-                >
-                  Live Voice Settings
-                </Button>
-              </div>
-
-              {/* Audio Output Mode Toggle (Speaker vs Headphones) */}
-              <div className="mt-4 pt-4 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
-                    <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
-                    Audio Output Mode
-                  </div>
-                  <p className="text-[11px] text-zinc-400 mt-0.5">
-                    Speaker mode protects against self-voice echo interruptions. Switch to Headphones for ultra-fast barge-in.
-                  </p>
-                </div>
-                <div className="flex items-center gap-1.5 p-1 bg-zinc-950 border border-zinc-800 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={() => handleSaveAudioOutputMode('speaker')}
-                    className={cn(
-                      "px-3 py-1 text-xs font-medium rounded-lg transition-all",
-                      audioOutputMode === 'speaker'
-                        ? "bg-purple-600 text-white shadow-sm"
-                        : "text-zinc-400 hover:text-white"
-                    )}
-                  >
-                    Speaker (Default)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSaveAudioOutputMode('headphones')}
-                    className={cn(
-                      "px-3 py-1 text-xs font-medium rounded-lg transition-all",
-                      audioOutputMode === 'headphones'
-                        ? "bg-purple-600 text-white shadow-sm"
-                        : "text-zinc-400 hover:text-white"
-                    )}
-                  >
-                    Headphones
-                  </button>
-                </div>
-              </div>
-
-              {/* Live Voice Model & Custom Model Override (Bound to shared sierra_live_voice_model & sierra_live_voice_custom_model) */}
-              <div className="mt-4 pt-4 border-t border-zinc-800/80 space-y-3" data-testid="settings-live-voice-model-section">
-                <div>
-                  <div className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-purple-400" />
-                    Live Voice Model &amp; Custom Override
-                  </div>
-                  <p className="text-[11px] text-zinc-400 mt-0.5">
-                    Synced with the Live tab. Custom model override takes priority when filled. Default: <code className="text-zinc-300">{DEFAULT_LIVE_MODEL}</code>.
-                  </p>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
-                      Live Voice Model
-                    </label>
-                    <Select
-                      value={liveVoiceModel}
-                      onValueChange={(val) => {
-                        setLiveVoiceModelState(val);
-                        setStoredLiveModel(val);
-                        toast.success(`Live voice model set to ${val}`);
-                      }}
-                    >
-                      <SelectTrigger
-                        data-testid="settings-live-voice-model-trigger"
-                        className="w-full bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-10 text-xs"
-                      >
-                        <SelectValue placeholder="Select Live model" />
-                      </SelectTrigger>
-                      <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
-                        {LIVE_MODELS.map((m) => {
-                          const supportsTools = doesModelSupportFunctionCalling(m.id);
-                          return (
-                            <SelectItem key={m.id} value={m.id} className="text-xs">
-                              {m.label}{!supportsTools ? ' — no tool support' : ''}
-                            </SelectItem>
-                          );
-                        })}
-                      </SelectContent>
-                    </Select>
-                    {!doesModelSupportFunctionCalling(liveVoiceCustomModel.trim() || liveVoiceModel) && (
-                      <p className="text-[10px] font-semibold text-amber-400 mt-1">
-                        no tool support
-                      </p>
-                    )}
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
-                      Custom Live Model Override
-                    </label>
-                    <Input
-                      data-testid="settings-live-voice-custom-model-input"
-                      placeholder={DEFAULT_LIVE_MODEL}
-                      value={liveVoiceCustomModel}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setLiveVoiceCustomModelState(val);
-                        setStoredLiveCustomModel(val);
-                      }}
-                      className="bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-10 text-xs font-mono"
-                    />
-                    <p className="text-[10px] text-zinc-500 mt-1">
-                      {liveVoiceCustomModel.trim() ? (
-                        <span className="text-purple-400 font-medium">
-                          Active custom override: &quot;{liveVoiceCustomModel.trim()}&quot;
-                        </span>
-                      ) : (
-                        'Optional custom Live model ID. Overrides dropdown when filled.'
-                      )}
-                    </p>
-                  </div>
-                </div>
-                {isGeminiLiveExtendedThinkingModel(liveVoiceCustomModel.trim() || liveVoiceModel) && (
-                  <div className="pt-1">
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
-                      Thinking Level (Extended Thinking)
-                    </label>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {VALID_THINKING_LEVELS.map((lvl) => (
-                        <button
-                          key={lvl}
-                          type="button"
-                          onClick={() => {
-                            const validated = setGeminiThinkingLevel(lvl);
-                            setThinkingLevel(validated);
-                          }}
-                          className={cn(
-                            'py-1.5 rounded-lg text-xs font-semibold uppercase tracking-wider border transition-all',
-                            thinkingLevel === lvl
-                              ? 'bg-purple-600/30 border-purple-500 text-purple-200'
-                              : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                          )}
-                        >
-                          {lvl}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </Card>
-
-            {/* 3. Text Chat Voice Section */}
-            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                    <Volume2 className="w-5 h-5 text-indigo-400" />
-                    Text Chat Voice
-                  </CardTitle>
-                  <CardDescription className="text-xs text-zinc-400 mt-1">
-                    These only affect spoken replies in the Chat tab. Live voice uses its own settings.
-                  </CardDescription>
-                  {(() => {
-                    const chatCfg = getChatVoiceConfig();
-                    const vEntry = OPEN_VOICE_POOL.find((v) => v.id === chatCfg.voiceId);
-                    return (
-                      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-indigo-300 font-semibold">
-                          Provider: {chatCfg.provider === 'openrouter' ? 'OpenRouter Voice (HeyGen)' : 'Native Device TTS'}
-                        </span>
-                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
-                          Voice: {vEntry?.name || chatCfg.voiceId}
-                        </span>
-                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
-                          Accent: {chatCfg.accent || 'Default (Neutral)'}
-                        </span>
-                        <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
-                          Tone: {chatCfg.tone || 'Natural'}
-                        </span>
-                      </div>
-                    );
-                  })()}
-                </div>
-                <Button
-                  onClick={() => setActiveModalMode('chat-voice')}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
-                >
-                  Chat Voice Settings
-                </Button>
-              </div>
-
-              <div className="mt-6 pt-5 border-t border-zinc-800 space-y-5">
-                {/* Spoken-reply On/Off Toggle & Action Buttons */}
-                <div className="flex flex-wrap items-center justify-between gap-3 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
-                  <div>
-                    <h4 className="text-xs font-bold text-zinc-100 uppercase tracking-wider">
-                      Spoken Replies in Chat Tab
-                    </h4>
-                    <p className="text-[11px] text-zinc-400 mt-0.5">
-                      Automatically speak replies aloud in the Text Chat tab.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant={chatSpeechEnabled ? 'default' : 'outline'}
-                      onClick={() => {
-                        const next = !chatSpeechEnabled;
-                        setChatSpeechEnabledState(next);
-                        setChatSpeechEnabled(next);
-                        if (!next) {
-                          stopSpeaking('Disabled in Settings');
-                        }
-                        toast.success(next ? 'Text chat spoken replies enabled' : 'Text chat spoken replies muted');
-                      }}
-                      className={cn(
-                        'text-xs h-8 px-3 rounded-lg',
-                        chatSpeechEnabled ? 'bg-indigo-600 hover:bg-indigo-500 text-white' : 'border-zinc-700 text-zinc-300'
-                      )}
-                    >
-                      {chatSpeechEnabled ? 'Spoken Replies: ON' : 'Spoken Replies: OFF'}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={async () => {
-                        const id = getActiveIdentity();
-                        const pId = getActivePersonaId();
-                        const chatCfg = getChatVoiceConfig(pId, id);
-                        const idName = id === 'tyler' ? 'Tyler' : 'Sierra';
-                        const { testVoicePlayback } = await import('../lib/ttsService');
-                        await testVoicePlayback(
-                          chatCfg.voiceId,
-                          `Hello! This is ${idName} speaking with ${chatCfg.voiceId} at speed ${ttsRate} and pitch ${ttsPitch}.`,
-                          id,
-                          pId,
-                          {
-                            provider: chatCfg.provider,
-                            speed: ttsRate,
-                            pitch: ttsPitch,
-                            accent: chatCfg.accent,
-                            tone: chatCfg.tone,
-                          }
-                        );
-                      }}
-                      className="border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-200 h-8"
-                    >
-                      Test Voice
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        const defaults = resetTtsSlidersToDefault();
-                        setTtsPitchState(defaults.pitch);
-                        setTtsRateState(defaults.rate);
-                        toast.success('Pitch and speed reset to default (1.0x)');
-                      }}
-                      className="border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-300 h-8"
-                    >
-                      Reset to default
-                    </Button>
-                  </div>
-                </div>
-
-                {/* Pitch Slider */}
-                <div className="space-y-2 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
-                  <div className="flex justify-between text-xs">
-                    <span className="font-medium text-zinc-300">Pitch (Text Chat Voice)</span>
-                    <span className="font-mono text-indigo-400">{ttsPitch.toFixed(2)}x</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.5"
-                    max="1.8"
-                    step="0.05"
-                    value={ttsPitch}
-                    onChange={(e) => {
-                      const val = parseFloat(e.target.value);
-                      setTtsPitchState(val);
-                      setTtsPitch(val);
-                    }}
-                    className="w-full accent-indigo-500 cursor-pointer"
-                  />
-                  <div className="flex justify-between text-[10px] text-zinc-500">
-                    <span>Lower (0.5x)</span>
-                    <span>Default (1.0x)</span>
-                    <span>Higher (1.8x)</span>
-                  </div>
-                </div>
-
-                {/* Speed / Rate Slider */}
-                <div className="space-y-2 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
-                  <div className="flex justify-between text-xs">
-                    <span className="font-medium text-zinc-300">Speed / Rate (Text Chat Voice)</span>
-                    <span className="font-mono text-indigo-400">{ttsRate.toFixed(2)}x</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.6"
-                    max="1.8"
-                    step="0.05"
-                    value={ttsRate}
-                    onChange={(e) => {
-                      const val = parseFloat(e.target.value);
-                      setTtsRateState(val);
-                      setTtsRate(val);
-                    }}
-                    className="w-full accent-indigo-500 cursor-pointer"
-                  />
-                  <div className="flex justify-between text-[10px] text-zinc-500">
-                    <span>Slower (0.6x)</span>
-                    <span>Default (1.0x)</span>
-                    <span>Faster (1.8x)</span>
-                  </div>
-                </div>
-
-                {/* OpenRouter Text-to-Speech API Key Field */}
-                <div className="space-y-3 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <span className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
-                        <Key className="w-3.5 h-3.5 text-purple-400" />
-                        OpenRouter API Key (Text-to-Speech Voice)
-                      </span>
-                      <p className="text-[10px] text-zinc-400 mt-0.5">
-                        Used for high-fidelity HeyGen voice synthesis ({OPENROUTER_TTS_MODEL}). Stored locally on this device.
-                      </p>
-                    </div>
-                    {openRouterKey ? (
-                      <span className="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full flex items-center gap-1 font-medium">
-                        <Check className="w-3 h-3" /> Key Saved
-                      </span>
-                    ) : (
-                      <span className="text-[10px] text-zinc-500">
-                        Optional (falls back to native TTS)
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex gap-2">
-                    <div className="relative flex-1">
-                      <Input
-                        type={showOpenRouterKey ? 'text' : 'password'}
-                        value={openRouterKey}
-                        onChange={(e) => setOpenRouterKey(e.target.value)}
-                        placeholder="sk-or-v1-... (leave blank to use build-time secret if available)"
-                        className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 pr-10 font-mono text-xs"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowOpenRouterKey(!showOpenRouterKey)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300"
-                      >
-                        {showOpenRouterKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                    <Button
-                      size="sm"
-                      onClick={handleSaveOpenRouterKey}
-                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs h-10 px-4 rounded-xl"
-                    >
-                      Save Key
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            </Card>
+              </Card>
 
             {/* 4. Background Live Voice Section (Part 1 - Opt-in, Default OFF) */}
             <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5">
@@ -2578,9 +2515,6 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
               </div>
             </Card>
 
-            {/* 6a. Local (on-phone) Offline Live Voice Section */}
-            <LocalVoiceSettingsCard />
-
             {/* 6b. Unified Email Layer (Gmail, Outlook, Yahoo — Android Keystore Encrypted) */}
             <Card
               data-testid="email-accounts-settings-card"
@@ -3017,7 +2951,8 @@ export default function SettingsView({ onNavigateToChat }: SettingsProps) {
                 </div>
               </div>
             </Card>
-          </div>
+            </section>
+          </>
         )}
       </div>
 

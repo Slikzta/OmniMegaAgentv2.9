@@ -4,7 +4,7 @@ import ChatInterface from './components/ChatInterface';
 import MediaGenerator from './components/MediaGenerator';
 import LiveVoice from './components/LiveVoice';
 import Integrations from './components/Integrations';
-import SettingsView from './components/Settings';
+import SettingsView, { type SettingsSectionId } from './components/Settings';
 import { Toaster } from './components/ui/sonner';
 import { TooltipProvider } from './components/ui/tooltip';
 import { SpeedInsights } from '@vercel/speed-insights/react';
@@ -30,8 +30,16 @@ import {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('chat');
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('live');
   const [liveAutoStartTrigger, setLiveAutoStartTrigger] = useState(0);
   const [bgLiveStatus, setBgLiveStatus] = useState(() => getBackgroundLiveSessionStatus());
+
+  const handleOpenSettings = (section?: SettingsSectionId) => {
+    if (section) {
+      setSettingsSection(section);
+    }
+    setActiveTab('settings');
+  };
 
   useEffect(() => {
     void hydratePersistentStateFromNative();
@@ -107,16 +115,16 @@ export default function App() {
   const renderNonLiveContent = () => {
     switch (activeTab) {
       case 'chat':
-        return <ChatInterface onOpenSettings={() => setActiveTab('settings')} />;
+        return <ChatInterface onOpenSettings={(sec) => handleOpenSettings(sec || 'chat')} />;
       case 'image':
       case 'video':
         return <MediaGenerator />;
       case 'integrations':
         return <Integrations />;
       case 'settings':
-        return <SettingsView onNavigateToChat={() => setActiveTab('chat')} />;
+        return <SettingsView initialSection={settingsSection} onNavigateToChat={() => setActiveTab('chat')} />;
       default:
-        return <ChatInterface onOpenSettings={() => setActiveTab('settings')} />;
+        return <ChatInterface onOpenSettings={(sec) => handleOpenSettings(sec || 'chat')} />;
     }
   };
 
@@ -133,7 +141,10 @@ export default function App() {
                     : 'hidden'
                 }
               >
-                <LiveVoice autoStartTrigger={liveAutoStartTrigger} />
+                <LiveVoice
+                  autoStartTrigger={liveAutoStartTrigger}
+                  onOpenSettings={(sec) => handleOpenSettings(sec || 'live')}
+                />
               </div>
             )}
             {activeTab !== 'live' && renderNonLiveContent()}

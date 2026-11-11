@@ -7,6 +7,8 @@ import {
 } from '../lib/emailTools';
 import { STORAGE_KEY_DEVICE_CAPABILITIES } from '../lib/deviceControl';
 
+export { syncNonSecretStateToNative };
+
 export interface ModelCapabilityFlags {
   isLive: boolean;
   supportsSearchGrounding: boolean;
@@ -630,6 +632,11 @@ export async function hydratePersistentStateFromNative(): Promise<void> {
     STORAGE_KEY_DEVICE_CAPABILITIES,
     EMAIL_ACCOUNTS_META_STORAGE_KEY,
     EMAIL_TOOLS_ENABLED_STORAGE_KEY,
+    'omni_active_provider',
+    'omni_providers_config',
+    'sierra_openrouter_model_settings_v1',
+    'sierra_live_voice_provider',
+    'sierra_voice_provider',
   ];
   for (const key of keys) {
     try {

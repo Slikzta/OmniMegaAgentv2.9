@@ -5700,6 +5700,429 @@ test("OpenRouter Live, Local Progress Stall Detector, Compact Prompt Token Budge
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("Consolidated Pass: OpenRouter Mature-Mode Rule, 700-1000 Token Cloud Live Prompt, HeyGen TTS without Speed, Chat Fallback Order, Memory Deduplication & Settings Migration", async () => {
+  const storageMap: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in storageMap ? storageMap[k] : null),
+    setItem: (k: string, v: string) => {
+      storageMap[k] = String(v);
+    },
+    removeItem: (k: string) => {
+      delete storageMap[k];
+    },
+    clear: () => {
+      for (const k of Object.keys(storageMap)) delete storageMap[k];
+    },
+  };
+
+  const {
+    OPENROUTER_DEFAULT_PAID_MODEL,
+    DEFAULT_OPENROUTER_MODEL_SETTINGS,
+    FREE_MODEL_MATURE_WARNING_LABEL,
+    OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES,
+    OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS,
+    OPENROUTER_CLOUD_LIVE_MAX_HISTORY_MESSAGES,
+    formatOpenRouterFreeModelLabel,
+    getOpenRouterModelSettings,
+    saveOpenRouterModelSettings,
+    resolveEffectiveOpenRouterModel,
+    buildOpenRouterSystemPrompt,
+    streamOpenRouterLiveTurn,
+  } = await import("../src/lib/openRouterLive");
+
+  const {
+    estimateLocalTokenCount,
+  } = await import("../src/lib/localVoiceEngine");
+
+  const {
+    GEMINI_QUOTA_EXHAUSTED_MESSAGE,
+    isGeminiQuotaExhaustedError,
+    resolveFallbackDefaultChatProvider,
+    migrateSettingsStorageSingleSourceOfTruth,
+    getProvidersConfig,
+  } = await import("../src/lib/providers");
+
+  const {
+    saveConversationSummary,
+    summarizeAndSaveConversation,
+    getConversationSummaries,
+    clearConversationSummaries,
+    buildSierraSystemInstruction,
+    setOpenRouterApiKey,
+    getOpenRouterApiKey,
+  } = await import("../src/lib/persona");
+
+  const { clearDebugLogs, getDebugLogs } = await import("../src/lib/debugLogStore");
+  const fsMod = await import("node:fs");
+
+  // ---------------------------------------------------------------------------
+  // PART 1: MODEL SELECTION (OpenRouter Live and Chat)
+  // ---------------------------------------------------------------------------
+  localStorage.clear();
+  assert.strictEqual(
+    DEFAULT_OPENROUTER_MODEL_SETTINGS.tryFreeFirst,
+    false,
+    '"Try free first" must default OFF (false)'
+  );
+  assert.strictEqual(
+    DEFAULT_OPENROUTER_MODEL_SETTINGS.selectedModel,
+    "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+    "Default model must be cognitivecomputations/dolphin-mistral-24b-venice-edition"
+  );
+  assert.strictEqual(getOpenRouterModelSettings().tryFreeFirst, false);
+  assert.strictEqual(getOpenRouterModelSettings().selectedModel, OPENROUTER_DEFAULT_PAID_MODEL);
+
+  // Free models labeled "may refuse adult content"
+  assert.strictEqual(FREE_MODEL_MATURE_WARNING_LABEL, "may refuse adult content");
+  const freeLabel = formatOpenRouterFreeModelLabel("Llama 3.3 70B Instruct:free");
+  assert.ok(
+    freeLabel.includes("may refuse adult content"),
+    `Free model label must include "may refuse adult content", got: ${freeLabel}`
+  );
+
+  const sampleFreePool = [
+    {
+      id: "meta-llama/llama-3.3-70b-instruct:free",
+      name: "Llama 3.3 70B (free)",
+      isFree: true,
+      contextLength: 131072,
+      promptPrice: "0",
+      completionPrice: "0",
+    },
+  ];
+
+  // When contentMode is mature/18+, do NOT auto-pick a free model even if tryFreeFirst is true
+  const matureAutoPick = resolveEffectiveOpenRouterModel(
+    {
+      selectedModel: OPENROUTER_DEFAULT_PAID_MODEL,
+      customSlug: "",
+      customModelSlug: "",
+      tryFreeFirst: true,
+      lastErrorText: "",
+      lastErrorModel: "",
+    },
+    sampleFreePool,
+    "mature"
+  );
+  assert.strictEqual(
+    matureAutoPick,
+    OPENROUTER_DEFAULT_PAID_MODEL,
+    "In mature/18+ mode, tryFreeFirst must NOT auto-pick a free model"
+  );
+
+  // Free models CAN still be selected manually (when tryFreeFirst is false) in mature mode
+  const matureManualFree = resolveEffectiveOpenRouterModel(
+    {
+      selectedModel: "meta-llama/llama-3.3-70b-instruct:free",
+      customSlug: "",
+      customModelSlug: "",
+      tryFreeFirst: false,
+      lastErrorText: "",
+      lastErrorModel: "",
+    },
+    sampleFreePool,
+    "mature"
+  );
+  assert.strictEqual(
+    matureManualFree,
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "Manual selection of a free model must be respected"
+  );
+
+  // In SFW mode, tryFreeFirst auto-picks from the free pool
+  const sfwAutoPick = resolveEffectiveOpenRouterModel(
+    {
+      selectedModel: OPENROUTER_DEFAULT_PAID_MODEL,
+      customSlug: "",
+      customModelSlug: "",
+      tryFreeFirst: true,
+      lastErrorText: "",
+      lastErrorModel: "",
+    },
+    sampleFreePool,
+    "sfw"
+  );
+  assert.strictEqual(sfwAutoPick, "meta-llama/llama-3.3-70b-instruct:free");
+
+  // ---------------------------------------------------------------------------
+  // PART 2: PROMPT SIZE (700-1000 tokens for Cloud OpenRouter Live, <=3 summaries / 500 chars, last 8 messages)
+  // ---------------------------------------------------------------------------
+  assert.strictEqual(OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES, 3);
+  assert.strictEqual(OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS, 500);
+  assert.strictEqual(OPENROUTER_CLOUD_LIVE_MAX_HISTORY_MESSAGES, 8);
+
+  clearConversationSummaries();
+  for (let i = 1; i <= 6; i++) {
+    saveConversationSummary({
+      id: `or-mem-${i}`,
+      updatedAt: 5000 + i,
+      source: "live",
+      title: `Session ${i}`,
+      summary: `Summary #${i}: Talked about architecture, espresso, midnight drives, and weekend plans in detail.`,
+    });
+  }
+
+  for (const mode of ["sfw", "mature"] as const) {
+    const cloudSystemPrompt = buildOpenRouterSystemPrompt({
+      identity: "sierra",
+      personaId: "confident",
+      contentMode: mode,
+      languageCode: "en-US",
+      injectMemory: true,
+    });
+    const sysTokens = estimateLocalTokenCount(cloudSystemPrompt);
+    assert.ok(
+      sysTokens >= 700 && sysTokens <= 950,
+      `Cloud OpenRouter Live system prompt must be inside 700-1000 token budget, got ${sysTokens} tokens (${cloudSystemPrompt.length} chars) for mode=${mode}`
+    );
+    assert.ok(
+      cloudSystemPrompt.includes("You only know what is in the injected memory summaries and current conversation"),
+      "Cloud OpenRouter prompt must include honesty line"
+    );
+    assert.ok(
+      cloudSystemPrompt.includes("SPOKEN-REPLY VOICE CONVERSATION RULES"),
+      "Cloud OpenRouter prompt must include spoken-reply rules"
+    );
+  }
+
+  // Verify Gemini keeps the full persona text (> 2,500 tokens / > 10,000 chars)
+  const geminiFullPrompt = buildSierraSystemInstruction("", "sfw", true, "confident", "en-US", true, "sierra");
+  assert.ok(
+    geminiFullPrompt.length > 8000,
+    `Gemini system instruction must retain full persona text, got ${geminiFullPrompt.length} chars`
+  );
+
+  // Verify streamOpenRouterLiveTurn caps history at last 8 messages, logs promptTokens per turn,
+  // falls back to paid default on 429 without resetting persisted user model choice, and returns answeredModel
+  const originalFetch = globalThis.fetch;
+  try {
+    setOpenRouterApiKey("sk-or-v1-test-consolidated");
+    saveOpenRouterModelSettings({
+      selectedModel: "meta-llama/llama-3.3-70b-instruct:free",
+      customSlug: "",
+      tryFreeFirst: false,
+    });
+    clearDebugLogs();
+
+    const tenHistoryMessages = Array.from({ length: 10 }, (_, idx) => ({
+      role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      content: `History message #${idx + 1}`,
+    }));
+
+    const requestedModels: string[] = [];
+    let capturedMessagesSent: any[] = [];
+
+    globalThis.fetch = (async (_url: any, init?: RequestInit) => {
+      const bodyObj = JSON.parse(String(init?.body || "{}"));
+      requestedModels.push(bodyObj.model);
+      capturedMessagesSent = bodyObj.messages || [];
+
+      if (bodyObj.model === "meta-llama/llama-3.3-70b-instruct:free") {
+        // Simulate 429 on free model -> should fall back to paid default for this turn
+        return new Response(
+          JSON.stringify({ error: { message: "Rate limit exceeded on free model", code: 429 } }),
+          { status: 429, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'data: {"model":"cognitivecomputations/dolphin-mistral-24b-venice-edition","choices":[{"delta":{"content":"Answered by the paid default model after 429 fallback."}}]}\n\n'
+            )
+          );
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }) as any;
+
+    const turnRes = await streamOpenRouterLiveTurn({
+      userUtterance: "How are you doing tonight?",
+      history: tenHistoryMessages,
+      identity: "sierra",
+      personaId: "confident",
+      contentMode: "sfw",
+      injectMemory: true,
+    });
+
+    assert.strictEqual(turnRes.ok, true);
+    assert.strictEqual(turnRes.usedFallbackModel, true);
+    assert.strictEqual(
+      turnRes.answeredModel,
+      OPENROUTER_DEFAULT_PAID_MODEL,
+      "answeredModel must report the paid default model that actually answered"
+    );
+    assert.deepStrictEqual(requestedModels, [
+      "meta-llama/llama-3.3-70b-instruct:free",
+      OPENROUTER_DEFAULT_PAID_MODEL,
+    ]);
+    // Persisted model selection must NOT be overwritten by a transient 429 fallback
+    assert.strictEqual(
+      getOpenRouterModelSettings().selectedModel,
+      "meta-llama/llama-3.3-70b-instruct:free",
+      "User's persisted model choice must never be reset on transient 429 fallback"
+    );
+    // 1 system + 8 capped history + 1 current user = 10 messages total
+    assert.strictEqual(
+      capturedMessagesSent.length,
+      10,
+      `Expected 1 system + 8 history + 1 user = 10 messages, got ${capturedMessagesSent.length}`
+    );
+    assert.strictEqual(
+      capturedMessagesSent.some((m: any) => String(m.content).includes("History message #1\n") || m.content === "History message #1"),
+      false,
+      "Oldest history messages #1 and #2 must be excluded by the 8-message cap"
+    );
+    assert.ok(
+      turnRes.promptTokens >= 700 && turnRes.promptTokens <= 1000,
+      `Turn promptTokens (${turnRes.promptTokens}) must be within 700-1000 target`
+    );
+    assert.ok(
+      getDebugLogs().some(
+        (l) => l.stage === "OpenRouterLive:PromptBudget" && l.detail.includes(`promptTokens=${turnRes.promptTokens}`)
+      ),
+      "Must log promptTokens per turn in OpenRouterLive:PromptBudget"
+    );
+
+    // ---------------------------------------------------------------------------
+    // PART 3: TTS — HeyGen request omits "speed" parameter
+    // ---------------------------------------------------------------------------
+    const { playOpenRouterTts } = await import("../src/lib/ttsService");
+    let capturedTtsPayload: Record<string, any> | null = null;
+    globalThis.fetch = (async (url: any, init?: RequestInit) => {
+      if (String(url).includes("/audio/speech")) {
+        capturedTtsPayload = JSON.parse(String(init?.body || "{}"));
+        return new Response(
+          JSON.stringify({ error: { message: "Test stop before WebAudio decode" } }),
+          { status: 500, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await playOpenRouterTts({
+      text: "Hello from HeyGen TTS test.",
+      voice: "Aoede",
+      speed: 1.25,
+      source: "chat",
+    });
+    assert.ok(capturedTtsPayload, "playOpenRouterTts must send POST request to OpenRouter TTS endpoint");
+    assert.strictEqual(
+      "speed" in capturedTtsPayload!,
+      false,
+      'HeyGen TTS request body must omit "speed" parameter so API does not return 400'
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // ---------------------------------------------------------------------------
+  // PART 4: CHAT PROVIDER — Saved provider respected, Ollama fallback order (OpenRouter -> Gemini), Gemini 429
+  // ---------------------------------------------------------------------------
+  localStorage.clear();
+  localStorage.setItem("sierra_openrouter_api_key", "sk-or-v1-saved-key");
+  localStorage.setItem("omni_active_provider", "ollama");
+  localStorage.setItem(
+    "omni_providers_config",
+    JSON.stringify({
+      ollama: { selectedModel: "dolphin-llama3:8b", baseUrl: "http://localhost:11434" },
+    })
+  );
+
+  // Migration must detect stale default localhost ollama when OpenRouter is configured and user did not explicitly pick ollama
+  migrateSettingsStorageSingleSourceOfTruth();
+  assert.strictEqual(
+    localStorage.getItem("omni_active_provider"),
+    "openrouter",
+    "Stale unconfigured localhost ollama must migrate to openrouter when OpenRouter key exists"
+  );
+  const migratedCfg = await getProvidersConfig();
+  assert.strictEqual(migratedCfg.activeProvider, "openrouter");
+  assert.strictEqual(migratedCfg.providers.openrouter.hasKey, true);
+
+  // If user explicitly saves a chat provider, it is respected
+  localStorage.setItem("sierra_explicit_chat_provider_v1", "gemini");
+  localStorage.setItem("omni_active_provider", "gemini");
+  migrateSettingsStorageSingleSourceOfTruth();
+  assert.strictEqual(localStorage.getItem("omni_active_provider"), "gemini");
+
+  // Ollama-unreachable fallback order: OpenRouter (if a key exists) -> Gemini
+  assert.strictEqual(
+    resolveFallbackDefaultChatProvider({ openrouter: "sk-or-v1-key", gemini: "AIza-key" }).provider,
+    "openrouter",
+    "When OpenRouter key exists, Ollama fallback must pick OpenRouter first"
+  );
+  localStorage.removeItem("sierra_openrouter_api_key");
+  localStorage.removeItem("omni_provider_keys");
+  assert.strictEqual(
+    resolveFallbackDefaultChatProvider({ gemini: "AIza-key" }).provider,
+    "gemini",
+    "When no OpenRouter key exists, Ollama fallback must fall back to Gemini"
+  );
+  setOpenRouterApiKey("sk-or-v1-restored");
+  assert.strictEqual(getOpenRouterApiKey(), "sk-or-v1-restored");
+
+  // Gemini 429 quota detection
+  assert.strictEqual(GEMINI_QUOTA_EXHAUSTED_MESSAGE, "Gemini quota exhausted");
+  assert.strictEqual(
+    isGeminiQuotaExhaustedError(new Error("429 Too Many Requests: RESOURCE_EXHAUSTED")),
+    true
+  );
+  assert.strictEqual(isGeminiQuotaExhaustedError(new Error("Network timeout")), false);
+
+  // ---------------------------------------------------------------------------
+  // PART 5: SETTINGS CLEANUP — 5 sections in exact order & Open full settings links
+  // ---------------------------------------------------------------------------
+  const settingsSource = fsMod.readFileSync("src/components/Settings.tsx", "utf8");
+  const idxLive = settingsSource.indexOf('id="settings-section-live"');
+  const idxChat = settingsSource.indexOf('id="settings-section-chat"');
+  const idxPersona = settingsSource.indexOf('id="settings-section-persona"');
+  const idxKeys = settingsSource.indexOf('id="settings-section-keys"');
+  const idxAdvanced = settingsSource.indexOf('id="settings-section-advanced"');
+  assert.ok(
+    idxLive > 0 && idxChat > idxLive && idxPersona > idxChat && idxKeys > idxPersona && idxAdvanced > idxKeys,
+    `Settings sections must appear in exact order: 1. Live (${idxLive}) -> 2. Chat (${idxChat}) -> 3. Persona (${idxPersona}) -> 4. Keys (${idxKeys}) -> 5. Advanced (${idxAdvanced})`
+  );
+
+  const liveSource = fsMod.readFileSync("src/components/LiveVoice.tsx", "utf8");
+  const chatSource = fsMod.readFileSync("src/components/ChatInterface.tsx", "utf8");
+  assert.ok(liveSource.includes('data-testid="live-open-full-settings"'), "LiveVoice must include Open full settings link");
+  assert.ok(chatSource.includes('data-testid="chat-open-full-settings"'), "ChatInterface must include Open full settings link");
+  assert.ok(chatSource.includes('data-testid="chat-gemini-429-switch-openrouter"'), "ChatInterface must include one-tap switch to OpenRouter on Gemini 429");
+
+  // ---------------------------------------------------------------------------
+  // PART 6: MEMORY — Save each summary once and dedupe
+  // ---------------------------------------------------------------------------
+  clearConversationSummaries();
+  clearDebugLogs();
+
+  const sampleTurnMessages = [
+    { role: "user", content: "Let's plan a trip to Kyoto in autumn." },
+    { role: "model", content: "Kyoto in November is gorgeous, especially Arashiyama and Fushimi Inari." },
+  ];
+
+  summarizeAndSaveConversation("dup-session-1", sampleTurnMessages, "Kyoto Trip", "chat", "en-US");
+  summarizeAndSaveConversation("dup-session-1", sampleTurnMessages, "Kyoto Trip", "chat", "en-US");
+  summarizeAndSaveConversation("dup-session-2-same-text", sampleTurnMessages, "Kyoto Trip", "chat", "en-US");
+
+  const savedSummaries = getConversationSummaries();
+  assert.strictEqual(
+    savedSummaries.length,
+    1,
+    `Identical conversation summaries must be deduplicated to 1 entry, got ${savedSummaries.length}`
+  );
+  const savedSummaryLogs = getDebugLogs().filter((l) => l.detail.startsWith("[Memory] Saved summary #"));
+  assert.strictEqual(
+    savedSummaryLogs.length,
+    1,
+    `"[Memory] Saved summary #N" must be logged only once for duplicate saves, got ${savedSummaryLogs.length}`
+  );
 
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {

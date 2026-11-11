@@ -125,6 +125,7 @@ import {
   resolveEffectiveOpenRouterModel,
   fallbackToOpenRouterPaidDefault,
   streamOpenRouterLiveTurn,
+  formatOpenRouterFreeModelLabel,
   type OpenRouterModelDescriptor,
   type OpenRouterModelSettings,
 } from '../lib/openRouterLive';
@@ -334,6 +335,7 @@ interface TranscriptItem {
   sender: 'user' | 'sierra';
   text: string;
   timestamp: number;
+  model?: string;
 }
 
 import { formatDebugLogs, type DebugLogEvent } from '../lib/debugLogs';
@@ -341,9 +343,10 @@ export { formatDebugLogs, type DebugLogEvent };
 
 export interface LiveVoiceProps {
   autoStartTrigger?: number;
+  onOpenSettings?: (section?: 'live' | 'chat' | 'persona' | 'keys' | 'advanced') => void;
 }
 
-export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
+export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoiceProps = {}) {
   const [user] = useSafeAuthState();
   const [isActive, setIsActive] = useState(false);
   const [isBackgroundLiveMode, setIsBackgroundLiveMode] = useState<boolean>(() => isBackgroundLiveEnabled());
@@ -384,6 +387,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const [openRouterFreeModels, setOpenRouterFreeModels] = useState<OpenRouterModelDescriptor[]>([]);
   const [isLoadingFreeModels, setIsLoadingFreeModels] = useState<boolean>(false);
   const [openRouterModelError, setOpenRouterModelError] = useState<string | null>(null);
+  const [lastAnsweredLiveModel, setLastAnsweredLiveModel] = useState<string>('');
   const openRouterAbortControllerRef = useRef<AbortController | null>(null);
   const liveSessionIdRef = useRef<string>(`live-${Date.now()}`);
   const lastLocalVoiceChunkTimeRef = useRef<number>(0);
@@ -437,6 +441,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   }, [selectedLanguage]);
 
   useEffect(() => {
+    if (isThinking || isSpeaking) return;
     const validTranscripts = transcripts.filter(
       (t) => t.text && t.text.trim().length > 0 && !isPlaceholderOrErrorTurn(t.text)
     );
@@ -450,7 +455,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         selectedLanguageRef.current
       );
     }
-  }, [transcripts]);
+  }, [transcripts, isThinking, isSpeaking]);
   const [userSpeechDetected, setUserSpeechDetected] = useState(false);
   const [selectedPersona, setSelectedPersona] = useState<string>(() => {
     return getActivePersonaId();
@@ -3263,8 +3268,9 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
             return;
           }
 
-          if (turnRes.usedFallbackModel) {
-            setOpenRouterSettingsState(getOpenRouterModelSettings());
+          const actualAnsweredModel = turnRes.answeredModel || turnRes.model;
+          if (actualAnsweredModel) {
+            setLastAnsweredLiveModel(actualAnsweredModel);
           }
 
           if (turnRes.replyText && !turnRes.interrupted && !stateMachine.isTurnCancelled(turnId)) {
@@ -3275,6 +3281,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                 sender: 'sierra',
                 text: turnRes.replyText,
                 timestamp: Date.now(),
+                model: actualAnsweredModel,
               },
             ]);
           }
@@ -5664,18 +5671,27 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                 {liveProvider === 'local'
                   ? `Local (${getLocalVoiceSettings().llmPreset.toUpperCase()})`
                   : liveProvider === 'openrouter'
-                    ? `OpenRouter (${resolveEffectiveOpenRouterModel(openRouterSettings, openRouterFreeModels).split('/').pop()})`
+                    ? `OpenRouter (${resolveEffectiveOpenRouterModel(openRouterSettings, openRouterFreeModels, contentMode).split('/').pop()})`
                     : `${customVoiceModel.trim() || voiceModel}${isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) ? ` (${thinkingLevel})` : ''}`}
                 {' • '}
                 {selectedVoice}
               </span>
+              {lastAnsweredLiveModel && (
+                <span
+                  data-testid="live-answered-model-label"
+                  className="text-[8.5px] font-mono px-1.5 py-0.5 rounded bg-purple-950/60 border border-purple-700/40 text-purple-200 truncate max-w-[140px]"
+                  title={`Answered by: ${lastAnsweredLiveModel}`}
+                >
+                  Answered: {lastAnsweredLiveModel.split('/').pop()}
+                </span>
+              )}
               <ChevronDown className={cn("w-3 h-3 text-zinc-500 transition-transform duration-200", isConfigExpanded ? "rotate-180" : "")} />
             </div>
           </button>
 
           {isConfigExpanded && (
             <div className="space-y-2 pt-2 mt-1.5 border-t border-zinc-800/60 animate-in fade-in">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div>
                   <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
                     Live Provider
@@ -5699,104 +5715,69 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                   </select>
                 </div>
                 {liveProvider === 'gemini' ? (
-                  <>
-                    <div>
-                      <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                        Live Model
-                      </label>
-                      <Select value={voiceModel} onValueChange={setVoiceModel} disabled={isActive}>
-                        <SelectTrigger className="w-full bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg">
-                          <SelectValue placeholder="Model" />
-                        </SelectTrigger>
-                        <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-200 text-xs">
-                          {LIVE_VOICE_MODELS.map((m) => {
-                            const supportsTools = doesModelSupportFunctionCalling(m.id);
-                            return (
-                              <SelectItem key={m.id} value={m.id} className="text-xs">
-                                {m.name}{!supportsTools ? ' — no tool support' : ''}
-                              </SelectItem>
-                            );
-                          })}
-                        </SelectContent>
-                      </Select>
-                      {!doesModelSupportFunctionCalling(customVoiceModel.trim() || voiceModel) && (
-                        <span className="mt-1 inline-block text-[9.5px] font-semibold text-amber-400">
-                          no tool support
-                        </span>
-                      )}
-                    </div>
-                    <div>
-                      <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                        Custom Model Override
-                      </label>
-                      <Input
-                        placeholder="gemini-3.8-live"
-                        value={customVoiceModel}
-                        onChange={(e) => setCustomVoiceModel(e.target.value)}
-                        disabled={isActive}
-                        className="bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg"
-                      />
-                    </div>
-                  </>
+                  <div>
+                    <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
+                      Live Model
+                    </label>
+                    <Select value={voiceModel} onValueChange={setVoiceModel} disabled={isActive}>
+                      <SelectTrigger className="w-full bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg">
+                        <SelectValue placeholder="Model" />
+                      </SelectTrigger>
+                      <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-200 text-xs">
+                        {LIVE_VOICE_MODELS.map((m) => {
+                          const supportsTools = doesModelSupportFunctionCalling(m.id);
+                          return (
+                            <SelectItem key={m.id} value={m.id} className="text-xs">
+                              {m.name}{!supportsTools ? ' — no tool support' : ''}
+                            </SelectItem>
+                          );
+                        })}
+                      </SelectContent>
+                    </Select>
+                    {!doesModelSupportFunctionCalling(customVoiceModel.trim() || voiceModel) && (
+                      <span className="mt-1 inline-block text-[9.5px] font-semibold text-amber-400">
+                        no tool support
+                      </span>
+                    )}
+                  </div>
                 ) : liveProvider === 'openrouter' ? (
-                  <>
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider">
-                          OpenRouter Model
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() => void refreshOpenRouterFreeModels()}
-                          className="text-[9px] text-purple-300 hover:text-purple-200 underline"
-                        >
-                          {isLoadingFreeModels ? 'Loading...' : `Refresh Free (${openRouterFreeModels.length})`}
-                        </button>
-                      </div>
-                      <select
-                        data-testid="openrouter-live-model-select"
-                        value={openRouterSettings.selectedModel}
-                        onChange={(e) => {
-                          const updated = saveOpenRouterModelSettings({
-                            selectedModel: e.target.value,
-                            customModelSlug: '',
-                          });
-                          setOpenRouterSettingsState(updated);
-                          setOpenRouterModelError(null);
-                        }}
-                        className="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg px-2"
-                      >
-                        <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
-                          Dolphin Mistral 24B Venice (Paid Default ~$0.20/$0.90/M)
-                        </option>
-                        {openRouterFreeModels.map((fm) => (
-                          <option key={fm.id} value={fm.id}>
-                            {fm.name} ({fm.id}) [FREE]
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                        Custom Model Slug
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider">
+                        OpenRouter Model
                       </label>
-                      <Input
-                        data-testid="openrouter-custom-slug-input"
-                        placeholder="e.g. nousresearch/hermes-3-llama-3.1-70b"
-                        value={openRouterSettings.customModelSlug}
-                        onChange={(e) => {
-                          const updated = saveOpenRouterModelSettings({
-                            customModelSlug: e.target.value,
-                          });
-                          setOpenRouterSettingsState(updated);
-                          setOpenRouterModelError(null);
-                        }}
-                        className="bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg"
-                      />
+                      <button
+                        type="button"
+                        onClick={() => void refreshOpenRouterFreeModels()}
+                        className="text-[9px] text-purple-300 hover:text-purple-200 underline"
+                      >
+                        {isLoadingFreeModels ? 'Loading...' : `Refresh Free (${openRouterFreeModels.length})`}
+                      </button>
                     </div>
-                  </>
+                    <select
+                      data-testid="openrouter-live-model-select"
+                      value={openRouterSettings.selectedModel}
+                      onChange={(e) => {
+                        const updated = saveOpenRouterModelSettings({
+                          selectedModel: e.target.value,
+                        });
+                        setOpenRouterSettingsState(updated);
+                        setOpenRouterModelError(null);
+                      }}
+                      className="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg px-2"
+                    >
+                      <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
+                        Dolphin Mistral 24B Venice (Paid Default ~$0.20/$0.90/M)
+                      </option>
+                      {openRouterFreeModels.map((fm) => (
+                        <option key={fm.id} value={fm.id}>
+                          {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 ) : (
-                  <div className="sm:col-span-2 flex items-end">
+                  <div className="flex items-end">
                     <Button
                       size="sm"
                       variant="outline"
@@ -5816,16 +5797,21 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                     <input
                       type="checkbox"
                       data-testid="openrouter-try-free-first-toggle"
-                      checked={openRouterSettings.tryFreeFirst}
+                      checked={contentMode === 'mature' ? false : openRouterSettings.tryFreeFirst}
+                      disabled={contentMode === 'mature'}
                       onChange={(e) => {
                         const updated = saveOpenRouterModelSettings({
                           tryFreeFirst: e.target.checked,
                         });
                         setOpenRouterSettingsState(updated);
                       }}
-                      className="rounded border-zinc-700 bg-zinc-900 text-purple-500"
+                      className="rounded border-zinc-700 bg-zinc-900 text-purple-500 disabled:opacity-50"
                     />
-                    <span>Try free first (auto-falls back to paid default on error)</span>
+                    <span>
+                      {contentMode === 'mature'
+                        ? 'Try free first (disabled in 18+ Mature mode)'
+                        : 'Try free first (auto-falls back to paid default on error)'}
+                    </span>
                   </label>
                   <button
                     type="button"
@@ -5894,6 +5880,19 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                   ))}
                 </div>
               </div>
+
+              {onOpenSettings && (
+                <div className="flex items-center justify-end pt-1 border-t border-zinc-800/50">
+                  <button
+                    type="button"
+                    data-testid="live-open-full-settings"
+                    onClick={() => onOpenSettings('live')}
+                    className="text-[10px] font-medium text-purple-300 hover:text-purple-200 underline flex items-center gap-1"
+                  >
+                    Open full settings
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -6071,8 +6070,16 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                     t.sender === 'user' ? "ml-auto items-end" : "mr-auto items-start"
                   )}
                 >
-                  <div className="flex items-center gap-1 px-1 mb-0.5 text-[9px] font-bold uppercase tracking-wider text-zinc-500">
+                  <div className="flex items-center gap-1.5 px-1 mb-0.5 text-[9px] font-bold uppercase tracking-wider text-zinc-500">
                     <span>{t.sender === 'user' ? 'You' : `${currentPersonaObj.avatar} Sierra`}</span>
+                    {t.sender !== 'user' && t.model && (
+                      <span
+                        data-testid="live-bubble-answered-model"
+                        className="text-[8.5px] font-mono normal-case font-normal px-1.5 py-0.5 rounded bg-zinc-900/80 border border-zinc-800 text-zinc-400"
+                      >
+                        {t.model.split('/').pop()}
+                      </span>
+                    )}
                   </div>
                   <div className={cn(
                     "p-3 rounded-2xl text-xs leading-relaxed shadow-sm",
