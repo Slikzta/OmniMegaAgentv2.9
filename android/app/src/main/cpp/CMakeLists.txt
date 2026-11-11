@@ -27,9 +27,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" OR ANDROID_ABI STREQUAL "arm64
         set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod" CACHE STRING "ARM arch for ggml" FORCE)
     else()
         set(SIERRA_ARM_ARCH_FLAG "-march=armv8-a")
+        set(GGML_CPU_ARM_ARCH "armv8-a" CACHE STRING "ARM arch for ggml" FORCE)
     endif()
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 -DNDEBUG ${SIERRA_ARM_ARCH_FLAG} -ffast-math -funroll-loops")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -DNDEBUG ${SIERRA_ARM_ARCH_FLAG} -ffast-math -funroll-loops")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 -DNDEBUG ${SIERRA_ARM_ARCH_FLAG} -fno-finite-math-only -funroll-loops")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -DNDEBUG ${SIERRA_ARM_ARCH_FLAG} -fno-finite-math-only -funroll-loops")
 endif()
 
 include(FetchContent)
@@ -87,9 +88,9 @@ add_library(
 )
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" OR ANDROID_ABI STREQUAL "arm64-v8a")
-    target_compile_options(sierra_local_voice_jni PRIVATE -O3 -ffast-math -funroll-loops ${SIERRA_ARM_ARCH_FLAG})
+    target_compile_options(sierra_local_voice_jni PRIVATE -O3 -fno-finite-math-only -funroll-loops ${SIERRA_ARM_ARCH_FLAG})
 else()
-    target_compile_options(sierra_local_voice_jni PRIVATE -O3 -ffast-math)
+    target_compile_options(sierra_local_voice_jni PRIVATE -O3 -fno-finite-math-only)
 endif()
 
 target_include_directories(

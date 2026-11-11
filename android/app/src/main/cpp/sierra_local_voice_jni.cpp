@@ -11,6 +11,10 @@
 #include <fstream>
 #include <iomanip>
 #include <android/log.h>
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
 
 #include "llama.h"
 #include "whisper.h"
@@ -64,10 +68,12 @@ namespace {
     std::string detectCpuFeaturesSummary() {
         std::ostringstream oss;
         oss << "compiled=[";
+#if defined(__aarch64__)
+        oss << "ARCH=aarch64";
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-        oss << "NEON=1";
+        oss << ", NEON=1";
 #else
-        oss << "NEON=0";
+        oss << ", NEON=0";
 #endif
 #if defined(__ARM_FEATURE_DOTPROD)
         oss << ", DOTPROD=1";
@@ -86,12 +92,16 @@ namespace {
 #endif
         oss << "]";
 
+        unsigned long hwcaps = getauxval(AT_HWCAP);
+        unsigned long hwcaps2 = getauxval(AT_HWCAP2);
+        oss << ", auxv=[hwcap=0x" << std::hex << hwcaps << ", hwcap2=0x" << hwcaps2 << std::dec << "]";
+
         std::string cpuInfoFeatures;
         std::ifstream cpuinfo("/proc/cpuinfo");
         if (cpuinfo.is_open()) {
             std::string line;
             while (std::getline(cpuinfo, line)) {
-                if (line.rfind("Features", 0) == 0 || line.rfind("flags", 0) == 0) {
+                if (line.rfind("Features", 0) == 0) {
                     size_t colonPos = line.find(':');
                     if (colonPos != std::string::npos && colonPos + 1 < line.size()) {
                         cpuInfoFeatures = line.substr(colonPos + 1);
@@ -108,6 +118,9 @@ namespace {
             }
             oss << ", runtime=[" << cpuInfoFeatures << "]";
         }
+#else
+        oss << "ARCH=non-aarch64, NEON=0, DOTPROD=0, I8MM=0, FP16=0]";
+#endif
         return oss.str();
     }
 
@@ -299,7 +312,7 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeWarmSystemPrefix(
         }
         std::ostringstream oss;
         oss << "OK|" << prefixTokens.size() << "|0";
-        return env->NewStringUTF(oss.str());
+        return env->NewStringUTF(oss.str().c_str());
     }
 
     auto startTp = std::chrono::steady_clock::now();
@@ -330,7 +343,7 @@ Java_com_sierra_omniagent_LocalVoiceEngine_nativeWarmSystemPrefix(
             std::chrono::duration_cast<std::chrono::milliseconds>(endTp - startTp).count()));
     std::ostringstream oss;
     oss << "OK|" << g_kvCachedTokens.size() << "|" << elapsedMs;
-    return env->NewStringUTF(oss.str());
+    return env->NewStringUTF(oss.str().c_str());
 }
 
 JNIEXPORT jboolean JNICALL
