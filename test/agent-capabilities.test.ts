@@ -5878,17 +5878,17 @@ test("Consolidated Pass: OpenRouter Mature-Mode Rule, 700-1000 Token Cloud Live 
       `Cloud OpenRouter Live system prompt must be inside 700-1000 token budget, got ${sysTokens} tokens (${cloudSystemPrompt.length} chars) for mode=${mode}`
     );
     assert.ok(
-      cloudSystemPrompt.includes("You only know what is in the injected memory summaries and current conversation"),
+      cloudSystemPrompt.includes("You only know what is in the injected summaries and current chat"),
       "Cloud OpenRouter prompt must include honesty line"
     );
     assert.ok(
-      cloudSystemPrompt.includes("SPOKEN-REPLY VOICE CONVERSATION RULES"),
+      cloudSystemPrompt.includes("[SPOKEN LIVE VOICE RULES]:"),
       "Cloud OpenRouter prompt must include spoken-reply rules"
     );
   }
 
   // Verify Gemini keeps the full persona text (> 2,500 tokens / > 10,000 chars)
-  const geminiFullPrompt = buildSierraSystemInstruction("", "sfw", true, "confident", "en-US", true, "sierra");
+  const geminiFullPrompt = buildSierraSystemInstruction("confident", "sfw", "", "en-US", "sierra");
   assert.ok(
     geminiFullPrompt.length > 8000,
     `Gemini system instruction must retain full persona text, got ${geminiFullPrompt.length} chars`

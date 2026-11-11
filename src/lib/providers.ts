@@ -51,7 +51,7 @@ export function isGeminiQuotaExhaustedError(errOrMessage: unknown, statusCode?: 
       : (errOrMessage as any)?.message || String(errOrMessage || '');
   return (
     msg.toLowerCase().includes('gemini quota exhausted') ||
-    (msg.toLowerCase().includes('gemini') && isQuotaOrRateLimitError(msg, statusCode))
+    isQuotaOrRateLimitError(msg, statusCode)
   );
 }
 
@@ -1913,7 +1913,17 @@ export async function streamChat(
                     provider: fallback.provider,
                     model: fallback.model,
                   },
-                  callbacks,
+                  {
+                    ...callbacks,
+                    onMetadata: callbacks.onMetadata
+                      ? (meta) =>
+                          callbacks.onMetadata!({
+                            ollamaFallbackNotice: OLLAMA_UNREACHABLE_MESSAGE,
+                            fallbackProvider: fallback.provider,
+                            ...meta,
+                          })
+                      : undefined,
+                  },
                 );
                 return;
               }
@@ -2066,7 +2076,17 @@ export async function streamChat(
               provider: fallback.provider,
               model: fallback.model,
             },
-            callbacks,
+            {
+              ...callbacks,
+              onMetadata: callbacks.onMetadata
+                ? (meta) =>
+                    callbacks.onMetadata!({
+                      ollamaFallbackNotice: OLLAMA_UNREACHABLE_MESSAGE,
+                      fallbackProvider: fallback.provider,
+                      ...meta,
+                    })
+                : undefined,
+            },
           );
           return () => controller.abort();
         }
