@@ -76,7 +76,11 @@ import {
   isGeminiLiveExtendedThinkingModel,
   STORAGE_KEY_GEMINI_THINKING_LEVEL,
   LIVE_VAD_SILENCE_DURATION_MS,
-  isPlaceholderOrErrorTurn
+  isPlaceholderOrErrorTurn,
+  getOpenRouterApiKey,
+  getSelectedVoiceProvider,
+  getTtsRate,
+  getTtsPitch,
 } from '../lib/persona';
 import {
   detectTranscriptLanguageMismatch,
@@ -105,12 +109,29 @@ import {
   LocalTtsQueueCoordinator,
   PiperLocalTtsEngine,
   AndroidSystemLocalTtsEngine,
+  buildCompactLocalSystemPrompt,
+  formatLocalSystemPrefix,
   buildLocalConversationPrompt,
   getSierraLocalVoicePlugin,
   type LiveVoiceProviderId,
   type LocalVoiceStatus,
   type LocalTtsEngineId,
 } from '../lib/localVoiceEngine';
+import {
+  OPENROUTER_DEFAULT_PAID_MODEL,
+  fetchOpenRouterFreeModels,
+  getOpenRouterModelSettings,
+  saveOpenRouterModelSettings,
+  resolveEffectiveOpenRouterModel,
+  fallbackToOpenRouterPaidDefault,
+  streamOpenRouterLiveTurn,
+  type OpenRouterModelDescriptor,
+  type OpenRouterModelSettings,
+} from '../lib/openRouterLive';
+import {
+  speakLiveSentenceWithConfiguredProvider,
+  stopSpeaking as stopTtsServiceSpeaking,
+} from '../lib/ttsService';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
@@ -359,6 +380,11 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
   const localStateMachineRef = useRef<LocalVoiceTurnStateMachine | null>(null);
   const localTtsQueueRef = useRef<LocalTtsQueueCoordinator | null>(null);
   const localListenersRef = useRef<Array<{ remove: () => Promise<void> }>>([]);
+  const [openRouterSettings, setOpenRouterSettingsState] = useState<OpenRouterModelSettings>(() => getOpenRouterModelSettings());
+  const [openRouterFreeModels, setOpenRouterFreeModels] = useState<OpenRouterModelDescriptor[]>([]);
+  const [isLoadingFreeModels, setIsLoadingFreeModels] = useState<boolean>(false);
+  const [openRouterModelError, setOpenRouterModelError] = useState<string | null>(null);
+  const openRouterAbortControllerRef = useRef<AbortController | null>(null);
   const liveSessionIdRef = useRef<string>(`live-${Date.now()}`);
   const lastLocalVoiceChunkTimeRef = useRef<number>(0);
   const emptyServerMsgCountRef = useRef<number>(0);
@@ -571,7 +597,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     }
   };
 
-  // Watch content mode changes and invalidate cached Live WebSocket session to prevent stale system instructions
+  // Watch content mode, persona, or identity changes and invalidate cached Live WebSocket / Local KV cache
   useEffect(() => {
     if (liveWsRef.current) {
       addDebugLog('LiveWS:ContentMode', `ContentMode changed to "${contentMode}". Invalidate cached Live WebSocket session.`);
@@ -581,14 +607,39 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         liveWsRef.current.close(1000, `ContentMode changed to ${contentMode}`);
       } catch (_) {}
       liveWsRef.current = null;
-      if (isActiveRef.current && voiceInputEngineRef.current === 'raw_streaming') {
+      if (isActiveRef.current && voiceInputEngineRef.current === 'raw_streaming' && liveProvider === 'gemini') {
         const effectiveModel = customVoiceModel.trim() || voiceModel || 'gemini-3.8-live';
         ensureLiveWebSocket(effectiveModel).catch((err) => {
           console.warn('[LiveWS] Reconnect after contentMode change failed:', err);
         });
       }
     }
-  }, [contentMode]);
+    if (liveProvider === 'local') {
+      getSierraLocalVoicePlugin().invalidateKvCache().catch(() => {});
+      addDebugLog(
+        'LocalLLM:KvCacheInvalidated',
+        `Invalidated local KV cache due to persona/identity/contentMode change (${companionIdentity}/${selectedPersona}/${contentMode})`,
+      );
+    }
+  }, [contentMode, companionIdentity, selectedPersona]);
+
+  const refreshOpenRouterFreeModels = async () => {
+    setIsLoadingFreeModels(true);
+    try {
+      const res = await fetchOpenRouterFreeModels();
+      if (res.ok) {
+        setOpenRouterFreeModels(res.models);
+      }
+    } finally {
+      setIsLoadingFreeModels(false);
+    }
+  };
+
+  useEffect(() => {
+    if (liveProvider === 'openrouter' && openRouterFreeModels.length === 0 && !isLoadingFreeModels) {
+      void refreshOpenRouterFreeModels();
+    }
+  }, [liveProvider]);
   const [isDebugLogOpen, setIsDebugLogOpen] = useState(false);
   const [isConfigExpanded, setIsConfigExpanded] = useState(false);
   const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -2949,6 +3000,325 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     setConnectionError(null);
 
     try {
+      if (liveProvider === 'openrouter') {
+        const apiKey = getOpenRouterApiKey();
+        if (!apiKey) {
+          const msg = 'OpenRouter API key is missing. Paste your OpenRouter key in Settings -> Voice & TTS or Providers.';
+          addDebugLog('OpenRouterLive:Error', msg);
+          setConnectionError(msg);
+          setIsConnecting(false);
+          toast.error(msg);
+          return;
+        }
+
+        const localCfg = getLocalVoiceSettings();
+        const whisperSpec = LOCAL_WHISPER_MODELS[localCfg.whisperSize] || LOCAL_WHISPER_MODELS['base.en'];
+        const sttRequiredSpecs = [whisperSpec, LOCAL_SILERO_VAD_MODEL];
+        const plugin = getSierraLocalVoicePlugin();
+
+        if (Capacitor.isNativePlatform()) {
+          try {
+            await withNativeTimeout(CapSpeechRecognition.stop(), 1000, undefined, 'CapSpeechRecognition.stop()');
+          } catch (_) {}
+        }
+        await teardownNativeListeners();
+
+        const modStatus = await plugin.getModelsStatus({
+          models: sttRequiredSpecs.map((s) => ({
+            id: s.id,
+            filename: s.filename,
+            sizeBytes: s.sizeBytes,
+            sha256: s.sha256,
+          })),
+        });
+
+        const missingSttSpecs = sttRequiredSpecs.filter((s) => !modStatus?.models?.[s.id]?.downloaded);
+        if (Capacitor.isNativePlatform() && missingSttSpecs.length > 0) {
+          setLocalVoiceStatus('downloading');
+          setShowLocalDownloadModal(true);
+          setIsConnecting(false);
+          addDebugLog(
+            'OpenRouterLive:SttModelsMissing',
+            `Missing on-device STT model(s) (${missingSttSpecs.map((m) => m.filename).join(', ')}) — prompting download`,
+          );
+          toast.info('Please download Whisper and Silero VAD for on-device speech-to-text.');
+          return;
+        }
+
+        for (const l of localListenersRef.current) {
+          await l.remove().catch(() => {});
+        }
+        localListenersRef.current = [];
+
+        const diagListener = await plugin.addListener('localDiagnostic', (evt) => {
+          const cat = String(evt?.category || 'LocalSTT:Diag');
+          const det = String(evt?.detail || '');
+          if (det) {
+            addDebugLog(cat, det);
+          }
+        });
+        localListenersRef.current.push(diagListener);
+
+        setLocalVoiceStatus('loading_model');
+        const loadRes = await plugin.loadModels({
+          sttOnly: true,
+          llmFilename: '',
+          whisperFilename: whisperSpec.filename,
+          vadFilename: LOCAL_SILERO_VAD_MODEL.filename,
+          piperFilename: LOCAL_PIPER_VOICE_MODEL.filename,
+          piperConfigFilename: LOCAL_PIPER_VOICE_CONFIG.filename,
+          ttsEngine: 'android_tts',
+          chatTemplate: 'llama3',
+        });
+
+        if (!loadRes.ok && Capacitor.isNativePlatform()) {
+          setLocalVoiceStatus('error');
+          const errReason = loadRes.reason || loadRes.lastNativeError || 'Failed to load Whisper STT model.';
+          addDebugLog('OpenRouterLive:LoadError', errReason);
+          setConnectionError(errReason);
+          setIsConnecting(false);
+          toast.error(errReason);
+          return;
+        }
+
+        const stateMachine = new LocalVoiceTurnStateMachine(localCfg, {
+          onStatusChange: (st, reason) => {
+            setLocalVoiceStatus(st);
+            setIsThinking(st === 'thinking');
+            isThinkingRef.current = st === 'thinking';
+            setIsSpeaking(st === 'speaking');
+            isSpeakingRef.current = st === 'speaking';
+            addDebugLog('OpenRouterLive:Status', `Status -> ${st}${reason ? ` (${reason})` : ''}`);
+          },
+          stopAndFlushAudioPlayback: () => {
+            if (openRouterAbortControllerRef.current) {
+              openRouterAbortControllerRef.current.abort();
+              openRouterAbortControllerRef.current = null;
+            }
+            void stopTtsServiceSpeaking('barge_in');
+            stopPlayback();
+            void plugin.setSpeakingState({ speaking: false, turnId: 0 }).catch(() => {});
+            void plugin.interruptTurn().catch(() => {});
+          },
+          cancelLlmGeneration: () => {
+            if (openRouterAbortControllerRef.current) {
+              openRouterAbortControllerRef.current.abort();
+              openRouterAbortControllerRef.current = null;
+            }
+            void plugin.interruptTurn().catch(() => {});
+          },
+          cancelTtsAndEmptyQueue: () => {
+            void stopTtsServiceSpeaking('barge_in');
+            void localTtsQueueRef.current?.cancelAndClear();
+          },
+          onBargeInTriggered: ({ spokenText, interruptedTurnId, sustainedSpeechMs, effectiveThreshold }) => {
+            addDebugLog(
+              'OpenRouterLive:BargeIn',
+              `Barge-in interrupted turn #${interruptedTurnId} after ${sustainedSpeechMs}ms speech (threshold=${effectiveThreshold.toFixed(2)}). Partial spoken reply preserved: "${spokenText}"`,
+            );
+          },
+        });
+        localStateMachineRef.current = stateMachine;
+
+        const fallbackTts = new AndroidSystemLocalTtsEngine();
+        const ttsQueue = new LocalTtsQueueCoordinator({
+          primaryEngine: fallbackTts,
+          fallbackEngine: fallbackTts,
+          playChunkFn: async (chunk, turnId) => {
+            if (stateMachine.isTurnCancelled(turnId) || localTtsQueueRef.current?.isTurnCancelled(turnId)) {
+              return;
+            }
+            const sentenceText = (chunk.sentence || '').replace(/[*#_`~>]/g, '').trim();
+            if (!sentenceText) return;
+            await plugin.setSpeakingState({ speaking: true, turnId }).catch(() => {});
+            const liveVoiceCfg = getLiveVoiceConfig(selectedPersona as PersonaId, companionIdentity);
+            await speakLiveSentenceWithConfiguredProvider({
+              sentence: sentenceText,
+              identity: companionIdentity,
+              personaId: selectedPersona as PersonaId,
+              voiceId: selectedVoice || liveVoiceCfg.voiceId,
+              accent: liveAccent || liveVoiceCfg.accent,
+              tone: liveTone || liveVoiceCfg.tone,
+              speed: getTtsRate(),
+              pitch: getTtsPitch(),
+            });
+          },
+          onSentenceStarted: (sentence, idx, turnId) => {
+            if (stateMachine.isTurnCancelled(turnId)) return;
+            stateMachine.markSentencePlaybackStarted(sentence, turnId);
+            addDebugLog(
+              'OpenRouterLive:SentenceStart',
+              `[Turn #${turnId} Sentence #${idx} voiceProvider=${getSelectedVoiceProvider()}] "${sentence}"`,
+            );
+          },
+          onSentenceFinished: (sentence, idx, turnId) => {
+            if (stateMachine.isTurnCancelled(turnId)) return;
+            stateMachine.markSentencePlaybackCompleted(sentence, turnId);
+            addDebugLog('OpenRouterLive:SentenceDone', `[Turn #${turnId} Sentence #${idx}] finished`);
+          },
+          onQueueDrained: (turnId) => {
+            void plugin.setSpeakingState({ speaking: false, turnId }).catch(() => {});
+            stateMachine.completeAssistantTurn(turnId);
+          },
+        });
+        localTtsQueueRef.current = ttsQueue;
+
+        const statusListener = await plugin.addListener('localVoiceStatus', (evt) => {
+          if (evt?.status) {
+            const st = evt.status as LocalVoiceStatus;
+            if (st === 'interrupted') {
+              stateMachine.handleNativeBargeIn(evt.interruptedTurnId, evt.sustainedMs, evt.threshold);
+              return;
+            }
+            if (st === 'error') {
+              const errMsg = evt.detail || evt.lastNativeError || 'Audio capture error';
+              setConnectionError(errMsg);
+            }
+            setLocalVoiceStatus(st);
+            setIsThinking(st === 'thinking');
+            isThinkingRef.current = st === 'thinking';
+            setIsSpeaking(st === 'speaking');
+            isSpeakingRef.current = st === 'speaking';
+          }
+        });
+
+        const transcriptListener = await plugin.addListener('localTranscriptCommitted', async (evt) => {
+          const text = String(evt?.transcript || '').trim();
+          if (!text || isPlaceholderOrErrorTurn(text)) return;
+          if (evt?.fromBargeIn) {
+            stateMachine.handleNativeBargeIn(stateMachine.getActiveTurnId());
+          }
+          const sttMs = Number(evt?.utteranceDurationMs || 0);
+          addDebugLog(
+            'OpenRouterLive:Transcript',
+            `Committed utterance (sttMs=${sttMs}ms, bargeIn=${Boolean(evt?.fromBargeIn)}): "${text}"`,
+          );
+          setTranscripts((prev) => [
+            ...prev,
+            {
+              id: `user-or-${Date.now()}`,
+              sender: 'user',
+              text,
+              timestamp: Date.now(),
+            },
+          ]);
+
+          const priorHistory = stateMachine.getChatHistory();
+          stateMachine.recordUserUtteranceInHistory(text);
+          const turnId = stateMachine.beginAssistantThinking();
+          void plugin.setSpeakingState({ speaking: false, turnId }).catch(() => {});
+          ttsQueue.beginTurn(turnId);
+
+          if (openRouterAbortControllerRef.current) {
+            openRouterAbortControllerRef.current.abort();
+          }
+          const abortCtrl = new AbortController();
+          openRouterAbortControllerRef.current = abortCtrl;
+          setOpenRouterModelError(null);
+          setConnectionError(null);
+
+          const customDirectives =
+            (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
+          let firstAudioTimeMs = 0;
+          const turnStartTime = Date.now();
+
+          const turnRes = await streamOpenRouterLiveTurn({
+            turnId,
+            userUtterance: text,
+            history: priorHistory,
+            identity: companionIdentity,
+            personaId: selectedPersona as PersonaId,
+            contentMode,
+            languageCode: selectedLanguageRef.current || 'en-US',
+            accent: liveAccent,
+            tone: liveTone,
+            customDirectives,
+            injectMemory: true,
+            sttMs,
+            freeModelsPool: openRouterFreeModels,
+            signal: abortCtrl.signal,
+            onSentenceReady: (sentence, idx) => {
+              if (stateMachine.isTurnCancelled(turnId) || ttsQueue.isTurnCancelled(turnId)) {
+                return;
+              }
+              if (idx === 0 && firstAudioTimeMs === 0) {
+                firstAudioTimeMs = Date.now() - turnStartTime;
+              }
+              ttsQueue.enqueueSentence(sentence, turnId);
+            },
+          });
+
+          if (openRouterAbortControllerRef.current === abortCtrl) {
+            openRouterAbortControllerRef.current = null;
+          }
+
+          if (!turnRes.ok) {
+            const realErr = turnRes.errorText || 'OpenRouter request failed';
+            setOpenRouterModelError(realErr);
+            setConnectionError(realErr);
+            setLocalVoiceStatus('error');
+            setIsThinking(false);
+            isThinkingRef.current = false;
+            toast.error(realErr);
+            return;
+          }
+
+          if (turnRes.usedFallbackModel) {
+            setOpenRouterSettingsState(getOpenRouterModelSettings());
+          }
+
+          if (turnRes.replyText && !turnRes.interrupted && !stateMachine.isTurnCancelled(turnId)) {
+            setTranscripts((prev) => [
+              ...prev,
+              {
+                id: `sierra-or-${Date.now()}`,
+                sender: 'sierra',
+                text: turnRes.replyText,
+                timestamp: Date.now(),
+              },
+            ]);
+          }
+        });
+
+        localListenersRef.current.push(statusListener, transcriptListener);
+
+        const startRes = await plugin.startLocalSession({
+          silenceTimeoutMs: localCfg.silenceTimeoutMs,
+          minUtteranceMs: localCfg.minUtteranceMs,
+          preRollMs: localCfg.preRollMs,
+          bargeInSustainedMs: localCfg.bargeInSustainedMs,
+          bargeInThreshold: localCfg.bargeInThreshold,
+          bargeInSpeakerBoost: localCfg.bargeInSpeakerBoost,
+          ttsEngine: 'android_tts',
+          chatTemplate: 'llama3',
+          systemPrompt: '',
+        });
+
+        if (!startRes.ok && Capacitor.isNativePlatform()) {
+          setLocalVoiceStatus('error');
+          const msg = startRes.reason || 'Failed to start microphone capture for OpenRouter Live.';
+          addDebugLog('OpenRouterLive:StartError', msg);
+          setConnectionError(msg);
+          setIsConnecting(false);
+          toast.error(msg);
+          return;
+        }
+
+        stateMachine.startListening();
+        setLocalVoiceStatus('listening');
+        setIsActive(true);
+        isActiveRef.current = true;
+        setIsConnecting(false);
+        setConnectionError(null);
+        const activeOrModel = resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), openRouterFreeModels);
+        addDebugLog(
+          'OpenRouterLive:SessionActive',
+          `OpenRouter Live session active: model=${activeOrModel}, STT=Whisper(${whisperSpec.filename})+SileroVAD, TTS=${getSelectedVoiceProvider()}`,
+        );
+        toast.success(`OpenRouter Live active (${activeOrModel.split('/').pop()})!`);
+        return;
+      }
+
       if (liveProvider === 'local') {
         const localCfg = getLocalVoiceSettings();
         const requiredSpecs = getRequiredModelsForSettings(localCfg);
@@ -3036,7 +3406,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         if (loadRes.selfTestText !== undefined) {
           addDebugLog(
             'LocalVoice:SelfTest',
-            `Startup 3-token llama.cpp self-test OK: generated="${loadRes.selfTestText}" speed=${loadRes.selfTestTokensPerSec ?? 0} tok/s elapsed=${loadRes.selfTestElapsedMs ?? 0}ms (threads=${loadRes.inferenceThreads ?? 4})`,
+            `Startup 3-token llama.cpp self-test OK: generated="${loadRes.selfTestText}" speed=${loadRes.selfTestTokensPerSec ?? 0} tok/s elapsed=${loadRes.selfTestElapsedMs ?? 0}ms (threads=${loadRes.inferenceThreads ?? 6})`,
           );
         }
         if (localCfg.ttsEngine === 'piper' && actualTtsEngine === 'android_tts') {
@@ -3103,7 +3473,8 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               await TextToSpeech.speak({
                 text: cleanText,
                 lang: 'en-US',
-                rate: 1.0,
+                rate: getTtsRate(),
+                pitch: getTtsPitch(),
               });
             } catch (err: any) {
               if (!stateMachine.isTurnCancelled(turnId)) {
@@ -3168,6 +3539,10 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               return;
             }
             if (st === 'error') {
+              // Do not overwrite status with error while an auto-retry is in progress
+              if (isThinkingRef.current) {
+                return;
+              }
               const errMsg = evt.detail || evt.lastNativeError || 'Local voice engine error';
               setConnectionError(errMsg);
             }
@@ -3204,12 +3579,13 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
             },
           ]);
 
+          const priorHistory = stateMachine.getChatHistory();
           stateMachine.recordUserUtteranceInHistory(text);
           const turnId = stateMachine.beginAssistantThinking();
-          // Ensure speaking state is false while thinking so speaker boost is NOT active before TTS starts
+          setConnectionError(null);
           void plugin.setSpeakingState({ speaking: false, turnId }).catch(() => {});
           ttsQueue.beginTurn(turnId);
-          const splitter = new LocalSentenceSplitter();
+          const splitter = new LocalSentenceSplitter(25);
           let firstAudioLogged = false;
 
           const tokListener = await plugin.addListener('localTokenStream', (tokEvt) => {
@@ -3239,7 +3615,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
             const customDirectives =
               (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
             const fullPrompt = buildLocalConversationPrompt({
-              history: stateMachine.getChatHistory(),
+              history: priorHistory,
               userUtterance: text,
               chatTemplate: llmSpec.chatTemplate || 'llama3',
               personaId: selectedPersona as PersonaId,
@@ -3247,9 +3623,10 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               contentMode,
               customDirectives,
               injectMemory: latestCfg.injectMemory ?? true,
+              omitHistory: false,
             });
 
-            const genRes = await plugin.generateLocalReply({
+            let genRes = await plugin.generateLocalReply({
               turnId,
               prompt: fullPrompt,
               userUtterance: text,
@@ -3257,15 +3634,52 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               ttsEngine: actualTtsEngine,
             });
 
+            // Part B(6): Auto-retry once with compact prompt and NO history if the turn stalls
+            const failureText = genRes?.reason || genRes?.lastNativeError || '';
+            const isStallFailure =
+              (!genRes || !genRes.ok) &&
+              !stateMachine.isTurnCancelled(turnId) &&
+              /stall|timeout/i.test(failureText);
+
+            if (isStallFailure) {
+              setLocalVoiceStatus('thinking');
+              setIsThinking(true);
+              isThinkingRef.current = true;
+              setConnectionError(null);
+              addDebugLog(
+                'LocalLLM:StallRetry',
+                `[Turn #${turnId}] Turn stalled (${failureText}). Auto-retrying once with compact prompt and no history...`,
+              );
+              const compactRetryPrompt = buildLocalConversationPrompt({
+                history: [],
+                userUtterance: text,
+                chatTemplate: llmSpec.chatTemplate || 'llama3',
+                personaId: selectedPersona as PersonaId,
+                identity: companionIdentity,
+                contentMode,
+                customDirectives,
+                injectMemory: false,
+                omitHistory: true,
+              });
+              genRes = await plugin.generateLocalReply({
+                turnId,
+                prompt: compactRetryPrompt,
+                userUtterance: text,
+                chatTemplate: llmSpec.chatTemplate || 'llama3',
+                ttsEngine: actualTtsEngine,
+              });
+            }
+
             if (!genRes || !genRes.ok) {
-              const errReason =
+              const rawReason =
                 genRes?.reason || genRes?.lastNativeError || 'Local LLM generation returned an error';
+              const cleanErrReason = rawReason.replace(/^\[LocalLLM:Stall\]\s*/i, '');
               setLocalVoiceStatus('error');
               setIsThinking(false);
               isThinkingRef.current = false;
-              addDebugLog('LocalLLM:Error', `[Turn #${turnId}] ${errReason}`);
-              setConnectionError(errReason);
-              toast.error(errReason);
+              addDebugLog('LocalLLM:Error', `[Turn #${turnId}] ${cleanErrReason}`);
+              setConnectionError(cleanErrReason);
+              toast.error(cleanErrReason);
               return;
             }
 
@@ -3289,7 +3703,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
             if (genRes.replyText) {
               addDebugLog(
                 'LocalLLM:ReplyComplete',
-                `[Turn #${turnId}] stopReason=${genRes.stopReason || 'done'}, tokens=${genRes.generatedTokens ?? 0}, speed=${genRes.tokensPerSec} tok/s, ttfa=${genRes.timeToFirstAudioMs}ms, totalLatency=${genRes.totalLatencyMs}ms, interrupted=${turnCancelled} | reply="${genRes.replyText}"`,
+                `[Turn #${turnId}] stopReason=${genRes.stopReason || 'done'}, promptTokens=${genRes.promptTokens ?? 0}, cachedTokensReused=${genRes.cachedTokensReused ?? 0}, promptEvalMs=${genRes.promptEvalMs ?? 0}, promptTokPerSec=${genRes.promptTokPerSec ?? 0}, firstTokenMs=${genRes.timeToFirstAudioMs ?? 0}, genTokPerSec=${genRes.tokensPerSec ?? 0}, tokens=${genRes.generatedTokens ?? 0}, totalLatency=${genRes.totalLatencyMs}ms, interrupted=${turnCancelled} | reply="${genRes.replyText}"`,
               );
               if (!turnCancelled && !isPlaceholderOrErrorTurn(genRes.replyText)) {
                 setTranscripts((prev) => [
@@ -3317,19 +3731,34 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               toast.error(emptyErr);
             }
           } catch (genErr: any) {
-            const errMsg = genErr?.message || String(genErr) || 'Exception in generateLocalReply';
+            const rawErrMsg = genErr?.message || String(genErr) || 'Exception in generateLocalReply';
+            const cleanErrMsg = rawErrMsg.replace(/^\[LocalLLM:Stall\]\s*/i, '');
             setLocalVoiceStatus('error');
             setIsThinking(false);
             isThinkingRef.current = false;
-            addDebugLog('LocalLLM:Error', `[Turn #${turnId}] Exception: ${errMsg}`);
-            setConnectionError(errMsg);
-            toast.error(errMsg);
+            addDebugLog('LocalLLM:Error', `[Turn #${turnId}] Exception: ${cleanErrMsg}`);
+            setConnectionError(cleanErrMsg);
+            toast.error(cleanErrMsg);
           } finally {
             await tokListener.remove().catch(() => {});
           }
         });
 
         localListenersRef.current.push(statusListener, transcriptListener);
+
+        const customDirectives =
+          (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
+        const compactSys = buildCompactLocalSystemPrompt({
+          identity: companionIdentity,
+          personaId: selectedPersona as PersonaId,
+          contentMode,
+          customDirectives,
+          injectMemory: localCfg.injectMemory ?? true,
+        });
+        const formattedPrefix = formatLocalSystemPrefix(
+          compactSys.systemPrompt,
+          llmSpec.chatTemplate || 'llama3',
+        );
 
         const startRes = await plugin.startLocalSession({
           silenceTimeoutMs: localCfg.silenceTimeoutMs,
@@ -3340,7 +3769,9 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           bargeInSpeakerBoost: localCfg.bargeInSpeakerBoost,
           ttsEngine: actualTtsEngine,
           chatTemplate: llmSpec.chatTemplate || 'llama3',
-          systemPrompt: '',
+          systemPrompt: compactSys.systemPrompt,
+          systemPrefix: formattedPrefix,
+          cacheKey: compactSys.cacheKey,
         });
 
         if (!startRes.ok) {
@@ -3362,7 +3793,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
         setConnectionError(null);
         addDebugLog(
           'LocalVoice:SessionActive',
-          `Local (on-phone) session active: LLM=${llmSpec.filename}, Whisper=${whisperSpec.filename}, TTS=${sessionTtsEngine}, threads=${startRes.inferenceThreads ?? loadRes.inferenceThreads ?? 4}`,
+          `Local (on-phone) session active: LLM=${llmSpec.filename}, Whisper=${whisperSpec.filename}, TTS=${sessionTtsEngine}, threads=${startRes.inferenceThreads ?? loadRes.inferenceThreads ?? 6}`,
         );
         toast.success('Local (on-phone) Voice active — 100% offline!');
         return;
@@ -3633,6 +4064,11 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
     teardownNativeListeners();
     stopPlayback();
 
+    if (openRouterAbortControllerRef.current) {
+      openRouterAbortControllerRef.current.abort();
+      openRouterAbortControllerRef.current = null;
+    }
+    void stopTtsServiceSpeaking('session_stopped');
     if (localTtsQueueRef.current) {
       localTtsQueueRef.current.cancelAndClear().catch(() => {});
       localTtsQueueRef.current = null;
@@ -3643,10 +4079,12 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
       }
       localListenersRef.current = [];
     }
-    if (liveProvider === 'local') {
+    if (liveProvider === 'local' || liveProvider === 'openrouter') {
       const plugin = getSierraLocalVoicePlugin();
       plugin.stopLocalSession().catch(() => {});
-      plugin.unloadModels().catch(() => {});
+      if (liveProvider === 'local') {
+        plugin.unloadModels().catch(() => {});
+      }
       setLocalVoiceStatus('idle');
     }
 
@@ -5187,7 +5625,7 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
               <span>Voice Model & Engine</span>
             </div>
             <div className="flex items-center gap-1.5">
-              {liveProvider === 'local' && (
+              {(liveProvider === 'local' || liveProvider === 'openrouter') && (
                 <span
                   data-testid="local-voice-status-badge"
                   className={cn(
@@ -5210,20 +5648,24 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                       : localVoiceStatus === 'listening'
                         ? 'Listening'
                         : localVoiceStatus === 'thinking'
-                          ? 'Thinking'
+                          ? 'Thinking...'
                           : localVoiceStatus === 'speaking'
                             ? 'Speaking'
                             : localVoiceStatus === 'interrupted'
                               ? 'Interrupted'
                               : localVoiceStatus === 'error'
                                 ? 'Error'
-                                : 'Offline Ready'}
+                                : liveProvider === 'openrouter'
+                                  ? 'OpenRouter Ready'
+                                  : 'Offline Ready'}
                 </span>
               )}
               <span className="text-[9px] font-mono text-zinc-400">
                 {liveProvider === 'local'
                   ? `Local (${getLocalVoiceSettings().llmPreset.toUpperCase()})`
-                  : `${customVoiceModel.trim() || voiceModel}${isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) ? ` (${thinkingLevel})` : ''}`}
+                  : liveProvider === 'openrouter'
+                    ? `OpenRouter (${resolveEffectiveOpenRouterModel(openRouterSettings, openRouterFreeModels).split('/').pop()})`
+                    : `${customVoiceModel.trim() || voiceModel}${isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) ? ` (${thinkingLevel})` : ''}`}
                 {' • '}
                 {selectedVoice}
               </span>
@@ -5245,11 +5687,14 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                     onChange={(e) => {
                       const next = setLiveVoiceProvider(e.target.value as LiveVoiceProviderId);
                       setLiveProviderState(next);
+                      setConnectionError(null);
+                      setOpenRouterModelError(null);
                       addDebugLog('LiveVoice:ProviderSwitch', `Switched Live provider to "${next}"`);
                     }}
                     className="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg px-2"
                   >
                     <option value="gemini">Gemini Live (Cloud)</option>
+                    <option value="openrouter">OpenRouter (Cloud Uncensored)</option>
                     <option value="local">Local (on-phone)</option>
                   </select>
                 </div>
@@ -5293,6 +5738,63 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                       />
                     </div>
                   </>
+                ) : liveProvider === 'openrouter' ? (
+                  <>
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider">
+                          OpenRouter Model
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => void refreshOpenRouterFreeModels()}
+                          className="text-[9px] text-purple-300 hover:text-purple-200 underline"
+                        >
+                          {isLoadingFreeModels ? 'Loading...' : `Refresh Free (${openRouterFreeModels.length})`}
+                        </button>
+                      </div>
+                      <select
+                        data-testid="openrouter-live-model-select"
+                        value={openRouterSettings.selectedModel}
+                        onChange={(e) => {
+                          const updated = saveOpenRouterModelSettings({
+                            selectedModel: e.target.value,
+                            customModelSlug: '',
+                          });
+                          setOpenRouterSettingsState(updated);
+                          setOpenRouterModelError(null);
+                        }}
+                        className="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg px-2"
+                      >
+                        <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
+                          Dolphin Mistral 24B Venice (Paid Default ~$0.20/$0.90/M)
+                        </option>
+                        {openRouterFreeModels.map((fm) => (
+                          <option key={fm.id} value={fm.id}>
+                            {fm.name} ({fm.id}) [FREE]
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
+                        Custom Model Slug
+                      </label>
+                      <Input
+                        data-testid="openrouter-custom-slug-input"
+                        placeholder="e.g. nousresearch/hermes-3-llama-3.1-70b"
+                        value={openRouterSettings.customModelSlug}
+                        onChange={(e) => {
+                          const updated = saveOpenRouterModelSettings({
+                            customModelSlug: e.target.value,
+                          });
+                          setOpenRouterSettingsState(updated);
+                          setOpenRouterModelError(null);
+                        }}
+                        className="bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg"
+                      />
+                    </div>
+                  </>
                 ) : (
                   <div className="sm:col-span-2 flex items-end">
                     <Button
@@ -5307,6 +5809,34 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
                   </div>
                 )}
               </div>
+
+              {liveProvider === 'openrouter' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <label className="inline-flex items-center gap-1.5 text-[10px] text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="openrouter-try-free-first-toggle"
+                      checked={openRouterSettings.tryFreeFirst}
+                      onChange={(e) => {
+                        const updated = saveOpenRouterModelSettings({
+                          tryFreeFirst: e.target.checked,
+                        });
+                        setOpenRouterSettingsState(updated);
+                      }}
+                      className="rounded border-zinc-700 bg-zinc-900 text-purple-500"
+                    />
+                    <span>Try free first (auto-falls back to paid default on error)</span>
+                  </label>
+                  <button
+                    type="button"
+                    data-testid="openrouter-manage-stt-btn"
+                    onClick={() => setShowLocalDownloadModal(true)}
+                    className="text-[10px] text-purple-300 hover:text-purple-200 underline"
+                  >
+                    Whisper STT Models
+                  </button>
+                </div>
+              )}
 
               {isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) && (
                 <div>
@@ -5368,11 +5898,30 @@ export default function LiveVoice({ autoStartTrigger }: LiveVoiceProps = {}) {
           )}
         </div>
 
-        {/* Connection Error Banner */}
-        {connectionError && (
-          <div className="p-2 bg-red-950/70 border border-red-800 rounded-xl text-red-300 text-xs flex items-center gap-2">
+        {/* Connection / Model Error Banner */}
+        {(connectionError || openRouterModelError) && (
+          <div className="p-2 bg-red-950/70 border border-red-800 rounded-xl text-red-300 text-xs flex flex-wrap items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
-            <p className="flex-1 text-[10.5px] leading-tight text-left">{connectionError}</p>
+            <p className="flex-1 text-[10.5px] leading-tight text-left">
+              {openRouterModelError || connectionError}
+            </p>
+            {liveProvider === 'openrouter' && (
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid="openrouter-fallback-paid-default-btn"
+                onClick={() => {
+                  fallbackToOpenRouterPaidDefault();
+                  setOpenRouterSettingsState(getOpenRouterModelSettings());
+                  setOpenRouterModelError(null);
+                  setConnectionError(null);
+                  toast.success(`Switched to paid default: ${OPENROUTER_DEFAULT_PAID_MODEL}`);
+                }}
+                className="h-6 px-2 text-[10px] border-amber-500/50 text-amber-200 hover:bg-amber-950/50"
+              >
+                Use Paid Default (Dolphin 24B)
+              </Button>
+            )}
             <Button size="sm" variant="ghost" onClick={startSession} className="h-6 px-2 text-[10.5px] text-red-200 hover:bg-red-900/50">
               <RefreshCw className="w-3 h-3 mr-1" /> Retry
             </Button>

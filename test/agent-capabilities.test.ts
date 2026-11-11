@@ -5291,13 +5291,415 @@ test("Test 62: Local (On-Phone) Voice Engine — Sentence Splitter, Turn/Barge-I
     "g_cancelLlm must be reset to false inside the g_llmMutex lock at the start of nativeGenerateStream"
   );
   assert.ok(
-    engineJava.includes("FIRST_TOKEN_WATCHDOG_TIMEOUT_MS = 20000L") &&
+    engineJava.includes("PROMPT_EVAL_STALL_TIMEOUT_MS = 45000L") &&
+      engineJava.includes("TOKEN_GEN_STALL_TIMEOUT_MS = 20000L") &&
       engineJava.includes('"LocalLLM:Stall"') &&
       engineJava.includes('"LocalLLM:TokenSample"') &&
-      engineJava.includes("this.inferenceThreads = 4;") &&
+      engineJava.includes("cpuCores >= 8 ? 6 : 4") &&
       engineJava.includes("getLastNativeError"),
-    "LocalVoiceEngine.java must implement the 20s LocalLLM:Stall watchdog, LocalLLM:TokenSample logging, 4 threads, and getLastNativeError"
+    "LocalVoiceEngine.java must implement the progress-based stall detector (45s prompt eval / 20s token gen), LocalLLM:TokenSample logging, 6 threads on 8-core devices, and getLastNativeError"
   );
+});
+
+test("OpenRouter Live, Local Progress Stall Detector, Compact Prompt Token Budget & Ollama Fallback", async () => {
+  const storageMap: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in storageMap ? storageMap[k] : null),
+    setItem: (k: string, v: string) => {
+      storageMap[k] = String(v);
+    },
+    removeItem: (k: string) => {
+      delete storageMap[k];
+    },
+    clear: () => {
+      for (const k of Object.keys(storageMap)) delete storageMap[k];
+    },
+  };
+
+  const {
+    LocalSentenceSplitter,
+    ProgressStallDetector,
+    LOCAL_PROMPT_EVAL_STALL_TIMEOUT_MS,
+    LOCAL_TOKEN_GEN_STALL_TIMEOUT_MS,
+    LOCAL_COMPACT_MAX_SUMMARIES,
+    LOCAL_COMPACT_MAX_MEMORY_CHARS,
+    LOCAL_COMPACT_MAX_HISTORY_MESSAGES,
+    buildCompactLocalSystemPrompt,
+    buildLocalConversationPrompt,
+    estimateLocalTokenCount,
+  } = await import("../src/lib/localVoiceEngine");
+
+  const {
+    OPENROUTER_DEFAULT_PAID_MODEL,
+    filterOpenRouterFreeModels,
+    parseOpenRouterErrorResponse,
+    fallbackToOpenRouterPaidDefault,
+    getOpenRouterModelSettings,
+    saveOpenRouterModelSettings,
+    streamOpenRouterLiveTurn,
+  } = await import("../src/lib/openRouterLive");
+
+  const {
+    OLLAMA_UNREACHABLE_MESSAGE,
+    isOllamaUnreachableFetchError,
+    formatOllamaConnectionError,
+    streamChat,
+    saveProviderConfig,
+  } = await import("../src/lib/providers");
+
+  const {
+    saveConversationSummary,
+    clearConversationSummaries,
+    setOpenRouterApiKey,
+  } = await import("../src/lib/persona");
+
+  const { clearDebugLogs, getDebugLogs } = await import("../src/lib/debugLogStore");
+
+  // 1. UNIT TEST: Sentence-chunk splitter (splits at . ! ? \n with min ~25 chars)
+  const splitter = new LocalSentenceSplitter(25);
+  const tokens = [
+    "Hey! ", // < 25 chars, held until combined with next sentence
+    "I am right here with you tonight. ",
+    "What is on your mind right now? ",
+    "Tell me everything that happened today\n",
+    "Final short tail.",
+  ];
+  const emittedSentences: string[] = [];
+  for (const tok of tokens) {
+    emittedSentences.push(...splitter.pushToken(tok));
+  }
+  const remainder = splitter.flushRemainder();
+  if (remainder) emittedSentences.push(remainder);
+
+  assert.strictEqual(emittedSentences.length, 4, `Expected 4 emitted sentences, got ${emittedSentences.length}`);
+  assert.ok(
+    emittedSentences[0].startsWith("Hey! I am right here with you tonight.") && emittedSentences[0].length >= 25,
+    `First sentence should merge short greeting to meet >=25 char threshold: "${emittedSentences[0]}"`
+  );
+  assert.strictEqual(emittedSentences[1], "What is on your mind right now?");
+  assert.strictEqual(emittedSentences[2], "Tell me everything that happened today");
+  assert.strictEqual(emittedSentences[3], "Final short tail.");
+
+  // 2. UNIT TEST: Progress-based stall detector (resets on completed prompt batch & generated token)
+  assert.strictEqual(LOCAL_PROMPT_EVAL_STALL_TIMEOUT_MS, 45000);
+  assert.strictEqual(LOCAL_TOKEN_GEN_STALL_TIMEOUT_MS, 20000);
+
+  const detector = new ProgressStallDetector(1000, 45000, 20000);
+  assert.strictEqual(detector.getPhase(), "prompt_eval");
+
+  // At t=35s (34s elapsed) with no batch yet -> NOT stalled (limit is 45s)
+  assert.strictEqual(detector.evaluate(35000).stalled, false);
+
+  // Batch 0 completes at t=36s -> resets timer!
+  detector.onPromptBatchCompleted(0, 36000);
+  // At t=75s (39s since batch 0, 74s since start) -> still NOT stalled because batch 0 reset timer!
+  assert.strictEqual(detector.evaluate(75000).stalled, false);
+
+  // At t=82s (46s since batch 0) -> STALLED during prompt_eval (>45s without batch progress)
+  const promptStall = detector.evaluate(82000);
+  assert.strictEqual(promptStall.stalled, true);
+  assert.strictEqual(promptStall.phase, "prompt_eval");
+  assert.ok(promptStall.reason.includes("prompt evaluation"));
+
+  // Transition to token generation at t=85s
+  detector.onPromptEvalFinished(85000);
+  assert.strictEqual(detector.getPhase(), "generation");
+  assert.strictEqual(detector.evaluate(100000).stalled, false, "15s into generation should not stall");
+
+  // Token generated at t=102s -> resets generation timer!
+  detector.onTokenGenerated(102000);
+  assert.strictEqual(detector.evaluate(118000).stalled, false, "16s since last token should not stall");
+
+  // At t=123s (21s since last token) -> STALLED during token generation (>20s without token progress)
+  const genStall = detector.evaluate(123000);
+  assert.strictEqual(genStall.stalled, true);
+  assert.strictEqual(genStall.phase, "generation");
+  assert.ok(genStall.reason.includes("token generation"));
+
+  // 3. UNIT TEST: Compact prompt builder (strictly 250–400 token budget, max 2 summaries / 300 chars, last 4 history messages)
+  assert.strictEqual(LOCAL_COMPACT_MAX_SUMMARIES, 2);
+  assert.strictEqual(LOCAL_COMPACT_MAX_MEMORY_CHARS, 300);
+  assert.strictEqual(LOCAL_COMPACT_MAX_HISTORY_MESSAGES, 4);
+
+  clearConversationSummaries();
+  for (let i = 1; i <= 5; i++) {
+    saveConversationSummary({
+      id: `local-sum-${i}`,
+      updatedAt: 2000 + i,
+      source: "live",
+      title: `Session ${i}`,
+      summary: `Summary ${i}: Discussed mountain trail running, espresso roasting, and late-night sci-fi movies in detail.`,
+    });
+  }
+
+  for (const identity of ["sierra", "tyler"] as const) {
+    for (const mode of ["sfw", "mature"] as const) {
+      const compactRes = buildCompactLocalSystemPrompt({
+        personaId: "confident",
+        contentMode: mode,
+        identity,
+        injectMemory: true,
+      });
+      assert.ok(
+        compactRes.estimatedTokens >= 250 && compactRes.estimatedTokens <= 400,
+        `Compact system prompt tokens (${compactRes.estimatedTokens}) must be between 250 and 400 for ${identity}/${mode}`
+      );
+      assert.ok(compactRes.summaryCount <= 2, `Summary count (${compactRes.summaryCount}) must be <= 2`);
+      assert.ok(compactRes.summaryChars <= 300, `Summary chars (${compactRes.summaryChars}) must be <= 300`);
+      assert.ok(
+        compactRes.systemPrompt.includes(identity === "sierra" ? "You are Sierra" : "You are Tyler"),
+        "Compact system prompt must include companion identity"
+      );
+      assert.ok(compactRes.systemPrompt.includes("English (en-US)"), "Must include English-only rule");
+      assert.ok(
+        compactRes.systemPrompt.includes("only know what is in the injected memory summaries and current chat"),
+        "Must include honesty line"
+      );
+    }
+  }
+
+  // Verify history is capped at last 4 messages, and omitHistory=true omits all prior turns
+  const sixMessages = [
+    { role: "user" as const, content: "Msg 1 oldest", timestamp: 1 },
+    { role: "assistant" as const, content: "Msg 2 oldest", timestamp: 2 },
+    { role: "user" as const, content: "Msg 3 kept", timestamp: 3 },
+    { role: "assistant" as const, content: "Msg 4 kept", timestamp: 4 },
+    { role: "user" as const, content: "Msg 5 kept", timestamp: 5 },
+    { role: "assistant" as const, content: "Msg 6 kept", timestamp: 6 },
+  ];
+  const promptWith4 = buildLocalConversationPrompt({
+    personaId: "classy",
+    contentMode: "sfw",
+    identity: "sierra",
+    chatTemplate: "chatml",
+    history: sixMessages,
+    userUtterance: "Latest question?",
+  });
+  assert.strictEqual(promptWith4.includes("Msg 1 oldest"), false, "Message 1 must be dropped by 4-message cap");
+  assert.strictEqual(promptWith4.includes("Msg 2 oldest"), false, "Message 2 must be dropped by 4-message cap");
+  assert.strictEqual(promptWith4.includes("Msg 3 kept"), true, "Message 3 must be retained in last 4 messages");
+  assert.strictEqual(promptWith4.includes("Msg 6 kept"), true, "Message 6 must be retained in last 4 messages");
+
+  const promptOmitHistory = buildLocalConversationPrompt({
+    personaId: "classy",
+    contentMode: "sfw",
+    identity: "sierra",
+    chatTemplate: "chatml",
+    history: sixMessages,
+    userUtterance: "Retry question after stall",
+    omitHistory: true,
+  });
+  assert.strictEqual(promptOmitHistory.includes("Msg 6 kept"), false, "omitHistory=true must omit all history turns");
+  assert.strictEqual(promptOmitHistory.includes("Retry question after stall"), true);
+  assert.ok(estimateLocalTokenCount(promptOmitHistory) > 250);
+
+  // 4. UNIT TEST: Free-model filter (keeps only :free IDs with zero prompt and completion price)
+  const sampleModelsPayload = {
+    data: [
+      {
+        id: "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+        name: "Dolphin Mistral 24B Venice Edition",
+        pricing: { prompt: "0.0000002", completion: "0.0000009" },
+      },
+      {
+        id: "meta-llama/llama-3.3-70b-instruct:free",
+        name: "Llama 3.3 70B Instruct (free)",
+        pricing: { prompt: "0", completion: "0" },
+        context_length: 131072,
+      },
+      {
+        id: "qwen/qwen-2.5-72b-instruct:free",
+        name: "Qwen 2.5 72B Instruct (free)",
+        pricing: { prompt: "0.0", completion: "0.0" },
+      },
+      {
+        id: "fake/misleading-model:free",
+        name: "Misleading Paid Free Model",
+        pricing: { prompt: "0.0001", completion: "0" },
+      },
+      {
+        id: "zero-price/without-free-suffix",
+        name: "Zero Price Without Free Suffix",
+        pricing: { prompt: "0", completion: "0" },
+      },
+    ],
+  };
+  const filteredFree = filterOpenRouterFreeModels(sampleModelsPayload);
+  assert.strictEqual(filteredFree.length, 2, "Must keep only :free models with zero prompt and completion pricing");
+  assert.deepStrictEqual(
+    filteredFree.map((m) => m.id),
+    ["meta-llama/llama-3.3-70b-instruct:free", "qwen/qwen-2.5-72b-instruct:free"]
+  );
+
+  // 5. UNIT TEST: Model-error fallback & real OpenRouter error extraction
+  const err404Json = JSON.stringify({
+    error: {
+      message: "No endpoints found for cognitivecomputations/retired-free-model:free",
+      code: 404,
+      metadata: { provider_name: "Venice" },
+    },
+  });
+  const parsedErr = parseOpenRouterErrorResponse(404, err404Json, "cognitivecomputations/retired-free-model:free");
+  assert.ok(
+    parsedErr.includes("OpenRouter (404) [cognitivecomputations/retired-free-model:free]: No endpoints found"),
+    `Real error message must be preserved, got: ${parsedErr}`
+  );
+  assert.ok(parsedErr.includes("[Provider: Venice]"), "Provider metadata must be included in error string");
+
+  saveOpenRouterModelSettings({
+    selectedModel: "nousresearch/hermes-3-llama-3.1-405b:free",
+    customSlug: "invalid/custom-slug",
+    tryFreeFirst: true,
+  });
+  const fallbackSlug = fallbackToOpenRouterPaidDefault(parsedErr);
+  assert.strictEqual(fallbackSlug, OPENROUTER_DEFAULT_PAID_MODEL);
+  assert.strictEqual(OPENROUTER_DEFAULT_PAID_MODEL, "cognitivecomputations/dolphin-mistral-24b-venice-edition");
+  const updatedOrSettings = getOpenRouterModelSettings();
+  assert.strictEqual(updatedOrSettings.selectedModel, OPENROUTER_DEFAULT_PAID_MODEL);
+  assert.strictEqual(updatedOrSettings.customSlug, "");
+  assert.strictEqual(updatedOrSettings.tryFreeFirst, false);
+
+  // 6. UNIT TEST: Stream abort on barge-in (SSE streaming + sentence emission + AbortController abort)
+  const originalFetch = globalThis.fetch;
+  try {
+    setOpenRouterApiKey("sk-or-v1-live-test-key");
+    clearDebugLogs();
+
+    const abortController = new AbortController();
+    const spokenSentencesOnTurn: string[] = [];
+
+    globalThis.fetch = (async (_url: any, init?: RequestInit) => {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const chunk1 =
+            'data: {"choices":[{"delta":{"content":"First complete sentence spoken right away for the user! "}}]}\n\n';
+          controller.enqueue(encoder.encode(chunk1));
+
+          await new Promise((r) => setTimeout(r, 15));
+          const chunk2 =
+            'data: {"choices":[{"delta":{"content":"Second sentence starts streaming before user barges in..."}}]}\n\n';
+          controller.enqueue(encoder.encode(chunk2));
+
+          // Abort right after chunk2 arrives
+          abortController.abort();
+
+          await new Promise((r) => setTimeout(r, 15));
+          const chunk3 =
+            'data: {"choices":[{"delta":{"content":"Third sentence that should never be emitted after abort."}}]}\n\n';
+          controller.enqueue(encoder.encode(chunk3));
+          controller.close();
+        },
+      });
+
+      init?.signal?.addEventListener("abort", () => {
+        // Signal observed
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }) as any;
+
+    const liveResult = await streamOpenRouterLiveTurn({
+      userTranscript: "Tell me a story",
+      history: [{ role: "user", content: "Hello Sierra" }],
+      personaId: "confident",
+      contentMode: "mature",
+      identity: "sierra",
+      sttMs: 210,
+      abortSignal: abortController.signal,
+      onSentence: (s) => {
+        spokenSentencesOnTurn.push(s);
+      },
+    });
+
+    assert.strictEqual(liveResult.aborted, true, "Stream must report aborted=true when AbortController triggers");
+    assert.ok(
+      spokenSentencesOnTurn.length >= 1 &&
+        spokenSentencesOnTurn[0].includes("First complete sentence spoken right away for the user!"),
+      "First sentence must be emitted before barge-in abort"
+    );
+    assert.strictEqual(
+      liveResult.fullText.includes("Third sentence that should never be emitted"),
+      false,
+      "Tokens after abort must not be appended"
+    );
+    const turnMetricLog = getDebugLogs().find((l) => l.stage === "OpenRouterLive:TurnMetrics");
+    assert.ok(turnMetricLog, "Must log OpenRouterLive:TurnMetrics per turn");
+    assert.ok(turnMetricLog!.detail.includes("sttMs=210"), "Turn metrics must include sttMs");
+
+    // 7. UNIT TEST: Ollama "Failed to fetch" clear error message & automatic fallback to default provider
+    assert.strictEqual(
+      OLLAMA_UNREACHABLE_MESSAGE,
+      "Ollama server not reachable from this phone. Switch provider or set an endpoint URL"
+    );
+    assert.strictEqual(isOllamaUnreachableFetchError(new TypeError("Failed to fetch")), true);
+    assert.strictEqual(
+      formatOllamaConnectionError(new TypeError("Failed to fetch")),
+      OLLAMA_UNREACHABLE_MESSAGE
+    );
+
+    // Configure OpenRouter as the fallback provider with a working stream response, and call streamChat with provider='ollama'
+    await saveProviderConfig({
+      activeProvider: "ollama",
+      providerId: "openrouter",
+      apiKey: "sk-or-v1-fallback-key",
+      model: OPENROUTER_DEFAULT_PAID_MODEL,
+    });
+
+    globalThis.fetch = (async (url: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes("localhost:11434") || urlStr.includes("/api/chat")) {
+        throw new TypeError("Failed to fetch");
+      }
+      // OpenRouter fallback succeeds
+      const encoder = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"Fallback response from OpenRouter."}}]}\n\n')
+          );
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }) as any;
+
+    let fallbackMetadata: any = null;
+    let fallbackReply = "";
+    await new Promise<void>((resolve, reject) => {
+      streamChat(
+        {
+          messages: [{ role: "user", content: "Test Ollama fallback" }],
+          systemInstruction: "You are Sierra.",
+          provider: "ollama",
+          model: "llama3.2",
+          contentMode: "mature",
+        },
+        {
+          onChunk: (c) => {
+            fallbackReply += c;
+          },
+          onMetadata: (meta) => {
+            fallbackMetadata = meta;
+          },
+          onDone: () => resolve(),
+          onError: (err) => reject(err),
+        }
+      );
+    });
+
+    assert.ok(
+      fallbackMetadata?.ollamaFallbackNotice?.includes(OLLAMA_UNREACHABLE_MESSAGE),
+      `Expected ollamaFallbackNotice to contain "${OLLAMA_UNREACHABLE_MESSAGE}", got: ${JSON.stringify(fallbackMetadata)}`
+    );
+    assert.strictEqual(fallbackReply, "Fallback response from OpenRouter.");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {

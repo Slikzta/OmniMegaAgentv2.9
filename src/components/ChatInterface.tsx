@@ -18,8 +18,21 @@ import {
   getResponseSpeed,
   setResponseSpeed,
   doesModelSupportResponseSpeed,
+  PROVIDER_METADATA,
+  OLLAMA_UNREACHABLE_MESSAGE,
+  isOllamaUnreachableFetchError,
+  formatOllamaConnectionError,
+  type ProviderId,
   type ResponseSpeedLevel,
 } from '../lib/providers';
+import {
+  OPENROUTER_DEFAULT_PAID_MODEL,
+  fetchOpenRouterFreeModels,
+  getOpenRouterModelSettings,
+  saveOpenRouterModelSettings,
+  fallbackToOpenRouterPaidDefault,
+  type OpenRouterModelDescriptor,
+} from '../lib/openRouterLive';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
@@ -528,8 +541,21 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     selectedModel: activeProviderModel,
     providerMeta: activeProviderMeta,
     models: providerModels,
+    setProvider: setActiveChatProvider,
     setModel: setActiveProviderModel,
   } = useActiveProviderConfig();
+
+  const [openRouterSettings, setOpenRouterSettings] = useState(() => getOpenRouterModelSettings());
+  const [openRouterFreeModels, setOpenRouterFreeModels] = useState<OpenRouterModelDescriptor[]>([]);
+  const [openRouterLastError, setOpenRouterLastError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeProvider === 'openrouter') {
+      fetchOpenRouterFreeModels()
+        .then((freeList) => setOpenRouterFreeModels(freeList))
+        .catch(() => {});
+    }
+  }, [activeProvider]);
 
   const resolveSafeChatModel = (candidateModel?: string): string => {
     if (!candidateModel || isGeminiLiveModel(candidateModel)) {
@@ -571,11 +597,33 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
     }
     setSelectedModelId(modelId);
     setActiveProviderModel(modelId);
+    if (activeProvider === 'openrouter') {
+      const next = saveOpenRouterModelSettings({ selectedModel: modelId, customSlug: '' });
+      setOpenRouterSettings(next);
+      setOpenRouterLastError(null);
+    }
   };
 
-  const availableChatModels = (providerModels.length > 0 ? providerModels : TEXT_MODELS).filter(
+  const baseProviderModels = (providerModels.length > 0 ? providerModels : TEXT_MODELS).filter(
     (m) => !isGeminiLiveModel(m.id)
   );
+  const availableChatModels = React.useMemo(() => {
+    if (activeProvider !== 'openrouter') return baseProviderModels;
+    const merged = [...baseProviderModels];
+    const seen = new Set(merged.map((m) => m.id));
+    for (const fm of openRouterFreeModels) {
+      if (!seen.has(fm.id)) {
+        seen.add(fm.id);
+        merged.push({ id: fm.id, name: `${fm.name} (Free)` });
+      }
+    }
+    const customSlug = openRouterSettings.customSlug.trim();
+    if (customSlug && !seen.has(customSlug)) {
+      seen.add(customSlug);
+      merged.unshift({ id: customSlug, name: `${customSlug} (Custom Slug)` });
+    }
+    return merged;
+  }, [activeProvider, baseProviderModels, openRouterFreeModels, openRouterSettings.customSlug]);
   const [sessions, setSessions] = useState<{ id: string; title: string; timestamp: any }[]>([]);
 
   // Sierra Content Mode State (Shared Store: SFW vs. Mature / Adult 18+, persisted under 'sierra_content_mode')
@@ -1280,8 +1328,20 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
             onMetadata: (metadata) => {
               lastMetadata = metadata;
               setStreamingMetadata(metadata);
+              if (metadata?.ollamaFallbackNotice) {
+                toast.warning(metadata.ollamaFallbackNotice, { duration: 6000 });
+              }
+              if (metadata?.openRouterFallbackNotice) {
+                toast.info(metadata.openRouterFallbackNotice, { duration: 5000 });
+                setSelectedModelId(OPENROUTER_DEFAULT_PAID_MODEL);
+              }
             },
-            onDone: () => resolve(),
+            onDone: () => {
+              if (activeProvider === 'openrouter') {
+                setOpenRouterLastError(null);
+              }
+              resolve();
+            },
             onError: (err) => reject(err),
           }
         );
@@ -1334,10 +1394,17 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
       }
     } catch (error: any) {
       console.error("Chat error:", error);
-      const errMsg = error?.message || String(error || "Failed to get AI response");
+      const rawErrMsg = error?.message || String(error || "Failed to get AI response");
+      const errMsg =
+        activeProvider === 'ollama' && isOllamaUnreachableFetchError(error)
+          ? formatOllamaConnectionError(error)
+          : rawErrMsg;
       const errModel = getEffectiveTextModel(selectedModelId);
       logQuotaOrRateLimitError('Chat', errModel, errMsg);
-      addDebugLog('Chat:Error', `[Chat] Model=${errModel} Error: ${errMsg}`);
+      addDebugLog('Chat:Error', `[Chat] Provider=${activeProvider} Model=${errModel} Error: ${errMsg}`);
+      if (activeProvider === 'openrouter') {
+        setOpenRouterLastError(errMsg);
+      }
       toast.error(errMsg);
     } finally {
       setIsLoading(false);
@@ -1596,8 +1663,27 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
             </div>
           </div>
 
-          {/* Row 2: Model Picker + Wrapped Action Chips (All reachable and tappable at 360px) */}
+          {/* Row 2: Provider + Model Picker + Wrapped Action Chips (All reachable and tappable at 360px) */}
           <div className="flex flex-wrap items-center gap-1.5 pb-1 pt-0.5 w-full text-xs relative z-30 pointer-events-auto">
+            {/* Compact Chat Provider Selector */}
+            <select
+              data-testid="chat-provider-select"
+              value={activeProvider}
+              onChange={(e) => {
+                const nextProv = e.target.value as ProviderId;
+                setActiveChatProvider(nextProv);
+                setOpenRouterLastError(null);
+              }}
+              aria-label="Chat AI Provider"
+              className="h-7 bg-zinc-900 border border-zinc-700/80 text-[10px] font-bold text-zinc-200 px-1.5 rounded-lg shrink-0 hover:border-zinc-500 transition-colors cursor-pointer"
+            >
+              {(Object.keys(PROVIDER_METADATA) as ProviderId[]).map((pid) => (
+                <option key={pid} value={pid}>
+                  {PROVIDER_METADATA[pid].name.split(' ')[0]}
+                </option>
+              ))}
+            </select>
+
             {/* Model Picker */}
             <Select value={selectedModelId} onValueChange={handleModelChange}>
               <SelectTrigger className="h-7 bg-zinc-900 border-zinc-700/80 text-[10px] font-bold text-zinc-200 tracking-wider w-fit max-w-[165px] px-2 rounded-lg shrink-0 shadow-sm hover:border-zinc-500 transition-colors">
@@ -1605,6 +1691,7 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                   <span className={cn(
                     "w-1.5 h-1.5 rounded-full shrink-0",
                     activeProvider === 'gemini' ? "bg-purple-400 animate-pulse" :
+                    activeProvider === 'openrouter' ? "bg-rose-400" :
                     activeProvider === 'openai' ? "bg-emerald-400" :
                     activeProvider === 'anthropic' ? "bg-amber-400" :
                     activeProvider === 'custom' ? "bg-blue-400" : "bg-cyan-400"
@@ -1628,6 +1715,58 @@ export default function ChatInterface({ onOpenSettings }: { onOpenSettings?: () 
                 ))}
               </SelectContent>
             </Select>
+
+            {/* OpenRouter Custom Slug + Free Toggle + One-Tap Paid Default Fallback */}
+            {activeProvider === 'openrouter' && (
+              <div className="flex flex-wrap items-center gap-1 shrink-0">
+                <input
+                  data-testid="chat-openrouter-custom-slug"
+                  type="text"
+                  value={openRouterSettings.customSlug}
+                  onChange={(e) => {
+                    const slug = e.target.value;
+                    const next = saveOpenRouterModelSettings({ customSlug: slug });
+                    setOpenRouterSettings(next);
+                    if (slug.trim()) {
+                      setSelectedModelId(slug.trim());
+                      setActiveProviderModel(slug.trim());
+                    }
+                  }}
+                  placeholder="Custom slug (e.g. nousresearch/...)"
+                  className="h-7 w-36 bg-zinc-900 border border-zinc-800 rounded-lg px-2 text-[10px] text-zinc-200 placeholder:text-zinc-500"
+                />
+                <label className="flex items-center gap-1 px-1.5 h-7 rounded-lg bg-zinc-900 border border-zinc-800 text-[10px] text-zinc-300 cursor-pointer">
+                  <input
+                    data-testid="chat-openrouter-try-free"
+                    type="checkbox"
+                    checked={openRouterSettings.tryFreeFirst}
+                    onChange={(e) => {
+                      const next = saveOpenRouterModelSettings({ tryFreeFirst: e.target.checked });
+                      setOpenRouterSettings(next);
+                    }}
+                    className="rounded border-zinc-700"
+                  />
+                  <span>Try free</span>
+                </label>
+                {openRouterLastError && (
+                  <button
+                    type="button"
+                    data-testid="chat-openrouter-fallback-paid"
+                    onClick={() => {
+                      const fallbackModel = fallbackToOpenRouterPaidDefault(openRouterLastError);
+                      setOpenRouterSettings(getOpenRouterModelSettings());
+                      setSelectedModelId(fallbackModel);
+                      setActiveProviderModel(fallbackModel);
+                      setOpenRouterLastError(null);
+                      toast.success(`Switched to default paid model: ${fallbackModel}`);
+                    }}
+                    className="h-7 px-2 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-200 text-[10px] font-semibold hover:bg-amber-500/30 transition-colors"
+                  >
+                    Use Paid Default (Dolphin 24B)
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Content-Mode Chip */}
             <div className="flex items-center p-0.5 rounded-lg bg-zinc-900 border border-zinc-800 shrink-0">

@@ -1,8 +1,25 @@
 import { useSyncExternalStore } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { isGeminiLiveModel, isGeminiLiveExtendedThinkingModel, testGeminiLiveWebSocket, streamGeminiLiveWebSocket } from './gemini';
-import { ContentMode, SIERRA_SAFETY_SETTINGS, ThinkingLevel, getStoredGeminiThinkingLevel, validateThinkingLevel } from './persona';
+import {
+  ContentMode,
+  SIERRA_SAFETY_SETTINGS,
+  ThinkingLevel,
+  getStoredGeminiThinkingLevel,
+  validateThinkingLevel,
+  getOpenRouterApiKey,
+  setOpenRouterApiKey,
+} from './persona';
 import { addDebugLog } from './debugLogStore';
+import {
+  OPENROUTER_DEFAULT_PAID_MODEL,
+  OPENROUTER_CHAT_COMPLETIONS_ENDPOINT,
+  getOpenRouterModelSettings,
+  saveOpenRouterModelSettings,
+  resolveEffectiveOpenRouterModel,
+  fallbackToOpenRouterPaidDefault,
+  parseOpenRouterErrorResponse,
+} from './openRouterLive';
 import {
   ALL_GEMINI_MODELS,
   DEFAULT_TEXT_MODEL,
@@ -14,6 +31,38 @@ import {
   doesModelSupportMapsGrounding,
 } from '../config/models';
 import { getAllSierraFunctionDeclarations, executeSierraToolCall } from './toolRouter';
+
+export type ProviderId = 'gemini' | 'openrouter' | 'openai' | 'anthropic' | 'custom' | 'ollama';
+
+export const OLLAMA_UNREACHABLE_MESSAGE =
+  'Ollama server not reachable from this phone. Switch provider or set an endpoint URL';
+
+export function isOllamaUnreachableFetchError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /failed to fetch|networkerror|load failed|econnrefused|err_connection_refused/i.test(msg);
+}
+
+export function formatOllamaConnectionError(err: unknown): string {
+  if (isOllamaUnreachableFetchError(err)) {
+    return OLLAMA_UNREACHABLE_MESSAGE;
+  }
+  return err instanceof Error ? err.message : String(err || OLLAMA_UNREACHABLE_MESSAGE);
+}
+
+export function resolveFallbackDefaultChatProvider(): { provider: string; model: string } {
+  const orKey = getOpenRouterApiKey();
+  const keys = getNativeStoredKeys();
+  if (keys.gemini) {
+    return { provider: 'gemini', model: DEFAULT_TEXT_MODEL };
+  }
+  if (orKey) {
+    return {
+      provider: 'openrouter',
+      model: resolveEffectiveOpenRouterModel(getOpenRouterModelSettings()),
+    };
+  }
+  return { provider: 'gemini', model: DEFAULT_TEXT_MODEL };
+}
 
 export type ResponseSpeedLevel = 'low' | 'medium' | 'high';
 export const STORAGE_KEY_RESPONSE_SPEED = 'sierra_response_speed';
@@ -101,6 +150,13 @@ export interface ProviderContentCapability {
 }
 
 export const PROVIDER_CONTENT_CAPABILITIES: Record<string, ProviderContentCapability> = {
+  openrouter: {
+    matureSupport: 'full',
+    matureBadge: 'Uncensored / Full Adult 18+ Support',
+    notes: 'Reuses your OpenRouter key for uncensored cloud models (Dolphin Mistral 24B Venice Edition default, custom slugs, and runtime free models).',
+    recommendedForMature: true,
+    recommendedModels: [OPENROUTER_DEFAULT_PAID_MODEL, 'nousresearch/hermes-3-llama-3.1-70b'],
+  },
   custom: {
     matureSupport: 'full',
     matureBadge: 'Unrestricted / Full Adult Support',
@@ -162,6 +218,20 @@ export const PROVIDER_METADATA: Record<string, ProviderMeta> = {
       id: m.id,
       name: m.badge ? `${m.label} (${m.badge})` : m.label,
     })),
+    needsKey: true,
+  },
+  openrouter: {
+    name: 'OpenRouter',
+    badge: 'Uncensored • Dolphin 24B • Free & Paid',
+    description: 'Fast cloud uncensored models using your existing OpenRouter key, with runtime free model discovery and custom model slugs.',
+    models: [
+      {
+        id: OPENROUTER_DEFAULT_PAID_MODEL,
+        name: 'Dolphin Mistral 24B Venice Edition (Paid Default ~$0.20/$0.90/M)',
+      },
+    ],
+    defaultUrl: 'https://openrouter.ai/api/v1',
+    urlPlaceholder: 'https://openrouter.ai/api/v1',
     needsKey: true,
   },
   openai: {
@@ -300,6 +370,7 @@ function saveNativeStoredKey(providerId: string, apiKey: string) {
 
 function getDefaultProvidersMap(): Record<string, ProviderInfo> {
   const keys = getNativeStoredKeys();
+  const orSettings = getOpenRouterModelSettings();
   return {
     gemini: {
       id: "gemini",
@@ -314,6 +385,24 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
         grounding: true,
         imageGen: true,
         videoGen: true,
+        liveVoice: true,
+      },
+    },
+    openrouter: {
+      id: "openrouter",
+      name: "OpenRouter",
+      selectedModel: resolveEffectiveOpenRouterModel(orSettings),
+      customModel: orSettings.customModelSlug || undefined,
+      baseUrl: "https://openrouter.ai/api/v1",
+      hasKey: Boolean(getOpenRouterApiKey() || keys.openrouter),
+      contentCapability: PROVIDER_CONTENT_CAPABILITIES.openrouter,
+      capabilities: {
+        text: true,
+        streaming: true,
+        multimodal: false,
+        grounding: false,
+        imageGen: false,
+        videoGen: false,
         liveVoice: true,
       },
     },
@@ -407,6 +496,9 @@ export function getActiveProviderId(): string {
 }
 
 export function getSelectedModelForProvider(providerId: string): string {
+  if (providerId === 'openrouter') {
+    return resolveEffectiveOpenRouterModel(getOpenRouterModelSettings());
+  }
   if (typeof localStorage !== 'undefined') {
     try {
       if (providerId === 'gemini') {
@@ -431,6 +523,16 @@ export function getSelectedModelForProvider(providerId: string): string {
 export function getModelsForProvider(providerId: string): ModelOption[] {
   const meta = PROVIDER_METADATA[providerId];
   const list = meta?.models ? [...meta.models] : [];
+
+  if (providerId === 'openrouter') {
+    const orSettings = getOpenRouterModelSettings();
+    if (orSettings.customModelSlug && !list.some((m) => m.id === orSettings.customModelSlug)) {
+      list.push({ id: orSettings.customModelSlug, name: `${orSettings.customModelSlug} (Custom Slug)` });
+    }
+    if (orSettings.selectedModel && !list.some((m) => m.id === orSettings.selectedModel)) {
+      list.push({ id: orSettings.selectedModel, name: orSettings.selectedModel });
+    }
+  }
 
   if (typeof localStorage !== 'undefined') {
     try {
@@ -651,11 +753,17 @@ export async function saveProviderConfig(data: {
           if (data.providerId === 'gemini' && !isGeminiLiveModel(data.model)) {
             setStoredTextModel(data.model);
           }
+          if (data.providerId === 'openrouter') {
+            saveOpenRouterModelSettings({ selectedModel: data.model });
+          }
         }
         if (data.customModel !== undefined) {
           configMap[data.providerId].customModel = data.customModel;
           if (data.providerId === 'gemini') {
             setStoredTextCustomModel(data.customModel);
+          }
+          if (data.providerId === 'openrouter') {
+            saveOpenRouterModelSettings({ customModelSlug: data.customModel });
           }
         }
         if (data.baseUrl !== undefined) configMap[data.providerId].baseUrl = data.baseUrl;
@@ -670,6 +778,9 @@ export async function saveProviderConfig(data: {
         if (data.apiKey !== undefined && data.apiKey.trim() !== '') {
           configMap[data.providerId].apiKey = data.apiKey.trim();
           saveNativeStoredKey(data.providerId, data.apiKey.trim());
+          if (data.providerId === 'openrouter') {
+            setOpenRouterApiKey(data.apiKey.trim());
+          }
         }
         localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(configMap));
       }
@@ -952,6 +1063,132 @@ export async function streamChat(
     model: effectiveModel,
     responseSpeed: effectiveResponseSpeed,
   };
+
+  // Direct client-side OpenRouter text chat (works on both native Android and web, reusing the existing OpenRouter key)
+  if (effectiveProvider === 'openrouter') {
+    const keys = getNativeStoredKeys();
+    const orKey = getOpenRouterApiKey() || keys.openrouter || '';
+    if (!orKey) {
+      const keyErr = new Error('OpenRouter API key is missing. Paste your OpenRouter key in Settings.');
+      addDebugLog('Chat:APIError', `[OpenRouter] ${keyErr.message}`);
+      callbacks.onError(keyErr);
+      return () => controller.abort();
+    }
+
+    const orSettings = getOpenRouterModelSettings();
+    let targetModel =
+      params.model && !isGeminiLiveModel(params.model)
+        ? params.model
+        : resolveEffectiveOpenRouterModel(orSettings);
+
+    const formattedMsgs: Array<{ role: string; content: string }> = [];
+    if (params.systemInstruction) {
+      let sysContent = params.systemInstruction;
+      if (params.contentMode === 'mature') {
+        sysContent +=
+          '\n\n[Adult 18+ Content Scope: Adult content, explicit romance, and consensual roleplay apply strictly to consenting adult characters (18+) only.]';
+      }
+      formattedMsgs.push({ role: 'system', content: sysContent });
+    }
+    for (const m of params.messages) {
+      const role = m.role === 'model' ? 'assistant' : m.role;
+      formattedMsgs.push({ role, content: m.content || '' });
+    }
+
+    (async () => {
+      const executeOpenRouterFetch = async (modelSlug: string) => {
+        return await fetch(OPENROUTER_CHAT_COMPLETIONS_ENDPOINT, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${orKey}`,
+            'Content-Type': 'application/json',
+            'X-Title': 'Sierra OmniAgent',
+          },
+          body: JSON.stringify({
+            model: modelSlug,
+            messages: formattedMsgs,
+            temperature: params.temperature ?? 0.85,
+            top_p: params.topP ?? 0.9,
+            stream: true,
+          }),
+          signal: controller.signal,
+        });
+      };
+
+      try {
+        let res = await executeOpenRouterFetch(targetModel);
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => '');
+          const parsedErr = parseOpenRouterErrorResponse(res.status, errBody, targetModel);
+          addDebugLog('Chat:OpenRouterError', parsedErr);
+
+          // Automatic fallback to paid default if tryFreeFirst or custom/free model failed
+          if (targetModel !== OPENROUTER_DEFAULT_PAID_MODEL) {
+            addDebugLog(
+              'Chat:OpenRouterFallback',
+              `Model "${targetModel}" failed (${parsedErr}); falling back to paid default "${OPENROUTER_DEFAULT_PAID_MODEL}"`,
+            );
+            fallbackToOpenRouterPaidDefault();
+            targetModel = OPENROUTER_DEFAULT_PAID_MODEL;
+            res = await executeOpenRouterFetch(targetModel);
+          }
+
+          if (!res.ok) {
+            const finalBody = await res.text().catch(() => errBody);
+            const finalErr = parseOpenRouterErrorResponse(res.status, finalBody, targetModel);
+            addDebugLog('Chat:APIError', finalErr);
+            callbacks.onError(new Error(finalErr));
+            return;
+          }
+        }
+
+        const reader = res.body?.getReader();
+        if (!reader) {
+          callbacks.onError(new Error('OpenRouter response stream unavailable.'));
+          return;
+        }
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const rawLine of lines) {
+            const trimmed = rawLine.trim();
+            if (!trimmed || !trimmed.startsWith('data:')) continue;
+            const dataStr = trimmed.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(dataStr);
+              if (parsed?.error) {
+                const errText = parseOpenRouterErrorResponse(res.status, JSON.stringify(parsed), targetModel);
+                throw new Error(errText);
+              }
+              const delta = parsed?.choices?.[0]?.delta?.content;
+              if (typeof delta === 'string' && delta.length > 0) {
+                callbacks.onChunk(delta);
+              }
+            } catch (innerErr: any) {
+              if (innerErr?.message?.startsWith('OpenRouter Error')) {
+                throw innerErr;
+              }
+            }
+          }
+        }
+        callbacks.onDone();
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          addDebugLog('Chat:APIError', `[OpenRouter: ${targetModel}] ${err?.message || String(err)}`);
+          callbacks.onError(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    })();
+
+    return () => controller.abort();
+  }
 
   // On native Capacitor, call provider APIs directly from client with saved keys and endpoints
   if (Capacitor.isNativePlatform()) {
@@ -1478,6 +1715,38 @@ export async function streamChat(
           callbacks.onDone();
         } catch (err: any) {
           if (err.name !== 'AbortError') {
+            if (isOllamaUnreachableFetchError(err)) {
+              const fallback = resolveFallbackDefaultChatProvider();
+              addDebugLog(
+                'Chat:OllamaFallback',
+                `${OLLAMA_UNREACHABLE_MESSAGE} — falling back to default provider "${fallback.provider}" (${fallback.model})`,
+              );
+              void saveProviderConfig({ activeProvider: fallback.provider });
+              if (callbacks.onMetadata) {
+                callbacks.onMetadata({
+                  ollamaFallbackNotice: OLLAMA_UNREACHABLE_MESSAGE,
+                  fallbackProvider: fallback.provider,
+                });
+              }
+              // Check if fallback provider has a key configured; if so, transparently execute the turn on fallback provider
+              const hasFallbackKey =
+                fallback.provider === 'openrouter'
+                  ? Boolean(getOpenRouterApiKey() || keys.openrouter)
+                  : Boolean(keys[fallback.provider]);
+              if (hasFallbackKey) {
+                await streamChat(
+                  {
+                    ...params,
+                    provider: fallback.provider,
+                    model: fallback.model,
+                  },
+                  callbacks,
+                );
+                return;
+              }
+              callbacks.onError(new Error(OLLAMA_UNREACHABLE_MESSAGE));
+              return;
+            }
             addDebugLog('Chat:APIError', `[Model: ${model}] ${err?.message || String(err)}`);
             callbacks.onError(err);
           }
@@ -1579,6 +1848,33 @@ export async function streamChat(
     })();
   } catch (err: any) {
     if (err.name !== 'AbortError') {
+      if (effectiveProvider === 'ollama' && isOllamaUnreachableFetchError(err)) {
+        const fallback = resolveFallbackDefaultChatProvider();
+        addDebugLog(
+          'Chat:OllamaFallback',
+          `${OLLAMA_UNREACHABLE_MESSAGE} — falling back to default provider "${fallback.provider}" (${fallback.model})`,
+        );
+        void saveProviderConfig({ activeProvider: fallback.provider });
+        if (callbacks.onMetadata) {
+          callbacks.onMetadata({
+            ollamaFallbackNotice: OLLAMA_UNREACHABLE_MESSAGE,
+            fallbackProvider: fallback.provider,
+          });
+        }
+        if (fallback.provider && fallback.provider !== 'ollama') {
+          streamChat(
+            {
+              ...params,
+              provider: fallback.provider,
+              model: fallback.model,
+            },
+            callbacks,
+          );
+          return () => controller.abort();
+        }
+        callbacks.onError(new Error(OLLAMA_UNREACHABLE_MESSAGE));
+        return () => controller.abort();
+      }
       logQuotaOrRateLimitError('Chat', effectiveModel, err);
       addDebugLog('Chat:APIError', `[Model: ${effectiveModel}] Fetch error: ${err?.message || String(err)}`);
       callbacks.onError(err);

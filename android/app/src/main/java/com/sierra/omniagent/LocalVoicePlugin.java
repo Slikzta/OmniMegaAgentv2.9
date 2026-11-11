@@ -461,6 +461,7 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         final String piperFilename = call.getString("piperFilename", "en_US-lessac-medium.onnx").trim();
         final String ttsEngine = call.getString("ttsEngine", "piper").trim();
         final String chatTemplate = call.getString("chatTemplate", "llama3").trim();
+        final boolean sttOnly = Boolean.TRUE.equals(call.getBoolean("sttOnly", false));
 
         downloadExecutor.submit(() -> {
             try {
@@ -471,12 +472,12 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                     throw new IllegalArgumentException("Refusing to load quarantined .bad model file.");
                 }
                 File dir = getModelsDir();
-                File llmFile = new File(dir, llmFilename);
+                File llmFile = llmFilename.isEmpty() ? null : new File(dir, llmFilename);
                 File whisperFile = new File(dir, whisperFilename);
                 File vadFile = new File(dir, vadFilename);
                 File piperFile = new File(dir, piperFilename);
 
-                engine.loadModels(llmFile, whisperFile, vadFile, piperFile, ttsEngine, chatTemplate);
+                engine.loadModels(llmFile, whisperFile, vadFile, piperFile, ttsEngine, chatTemplate, sttOnly);
 
                 ActivityManager am = (ActivityManager) getContext().getSystemService(Context.ACTIVITY_SERVICE);
                 ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
@@ -528,6 +529,22 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
     }
 
     @PluginMethod
+    public void invalidateKvCache(PluginCall call) {
+        String reason = call.getString("reason", "manual");
+        String systemPrefix = call.getString("systemPrefix", "");
+        String cacheKey = call.getString("cacheKey", "");
+        if (engine != null) {
+            engine.invalidateKvCache(reason);
+            if (systemPrefix != null && !systemPrefix.isEmpty()) {
+                engine.warmSystemPrefixIfNeeded(systemPrefix, cacheKey);
+            }
+        }
+        JSObject res = new JSObject();
+        res.put("ok", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
     public void startLocalSession(PluginCall call) {
         int silenceTimeoutMs = call.getInt("silenceTimeoutMs", 600);
         int minUtteranceMs = call.getInt("minUtteranceMs", 300);
@@ -537,6 +554,8 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         float bargeInSpeakerBoost = call.getFloat("bargeInSpeakerBoost", 0.20f);
         String ttsEngine = call.getString("ttsEngine", "android_tts");
         String chatTemplate = call.getString("chatTemplate", "llama3");
+        String systemPrefix = call.getString("systemPrefix", "");
+        String cacheKey = call.getString("cacheKey", "");
 
         try {
             // Start Foreground Service so local inference & mic capture survive screen-off
@@ -559,6 +578,9 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                     ttsEngine,
                     chatTemplate
             );
+            if (systemPrefix != null && !systemPrefix.isEmpty()) {
+                engine.warmSystemPrefixIfNeeded(systemPrefix, cacheKey);
+            }
             engine.startSession();
             localSessionRunning = true;
 
@@ -620,6 +642,10 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                 res.put("generatedTokens", result.generatedTokens);
                 res.put("interrupted", result.interrupted);
                 res.put("stopReason", result.stopReason != null ? result.stopReason : "");
+                res.put("promptTokens", result.promptTokens);
+                res.put("cachedTokensReused", result.cachedTokensReused);
+                res.put("promptEvalMs", result.promptEvalMs);
+                res.put("promptTokPerSec", result.promptTokPerSec);
                 res.put("lastNativeError", engine.getLastNativeError());
                 call.resolve(res);
             } catch (OutOfMemoryError oom) {

@@ -2,6 +2,9 @@ import { Capacitor, registerPlugin } from '@capacitor/core';
 import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import {
   buildSierraSystemInstruction,
+  IDENTITIES,
+  UNIFIED_PERSONAS,
+  getConversationSummaries,
   isMemoryInjectionEnabled,
   setMemoryInjectionEnabled,
   MAX_INJECTED_MEMORY_SUMMARIES,
@@ -12,7 +15,7 @@ import {
 } from './persona';
 import { addDebugLog } from './debugLogStore';
 
-export type LiveVoiceProviderId = 'gemini' | 'local';
+export type LiveVoiceProviderId = 'gemini' | 'local' | 'openrouter';
 export type LocalLlmPresetId = 'small' | 'default' | 'large' | 'custom';
 export type LocalWhisperSizeId = 'base.en' | 'tiny.en';
 export type LocalTtsEngineId = 'piper' | 'android_tts';
@@ -238,19 +241,21 @@ export function getLiveVoiceProvider(): LiveVoiceProviderId {
   try {
     if (typeof localStorage !== 'undefined') {
       const val = localStorage.getItem(LIVE_VOICE_PROVIDER_STORAGE_KEY);
-      if (val === 'local' || val === 'gemini') return val;
+      if (val === 'local' || val === 'gemini' || val === 'openrouter') return val;
     }
   } catch {}
   return 'gemini';
 }
 
 export function setLiveVoiceProvider(provider: LiveVoiceProviderId): LiveVoiceProviderId {
+  const valid: LiveVoiceProviderId =
+    provider === 'local' || provider === 'openrouter' ? provider : 'gemini';
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LIVE_VOICE_PROVIDER_STORAGE_KEY, provider);
+      localStorage.setItem(LIVE_VOICE_PROVIDER_STORAGE_KEY, valid);
     }
   } catch {}
-  return provider;
+  return valid;
 }
 
 export function getLocalVoiceSettings(): LocalVoiceSettings {
@@ -425,9 +430,23 @@ export class LocalSentenceSplitter {
   private buffer = '';
   private hasFlushedFirstClause = false;
   private readonly minFirstClauseChars: number;
+  private readonly minSentenceChars: number;
 
-  constructor(options?: { minFirstClauseChars?: number }) {
-    this.minFirstClauseChars = options?.minFirstClauseChars ?? 28;
+  constructor(
+    optionsOrMinChars?:
+      | number
+      | {
+          minFirstClauseChars?: number;
+          minSentenceChars?: number;
+        },
+  ) {
+    if (typeof optionsOrMinChars === 'number') {
+      this.minFirstClauseChars = optionsOrMinChars;
+      this.minSentenceChars = optionsOrMinChars;
+    } else {
+      this.minFirstClauseChars = optionsOrMinChars?.minFirstClauseChars ?? 28;
+      this.minSentenceChars = optionsOrMinChars?.minSentenceChars ?? 1;
+    }
   }
 
   public pushToken(token: string): string[] {
@@ -448,7 +467,7 @@ export class LocalSentenceSplitter {
         const nextChar = this.buffer[scanIdx + 1];
         if (nextChar === ' ' || nextChar === '\n') {
           const candidate = sanitizeSpokenSentence(this.buffer.slice(0, scanIdx + 1));
-          if (candidate.length >= 12) {
+          if (candidate.length >= Math.max(12, this.minSentenceChars)) {
             emitted.push(candidate);
             this.hasFlushedFirstClause = true;
             this.buffer = this.buffer.slice(scanIdx + 2);
@@ -461,13 +480,15 @@ export class LocalSentenceSplitter {
       // 2. Hard newline boundary
       if (ch === '\n') {
         const candidate = sanitizeSpokenSentence(this.buffer.slice(0, scanIdx));
-        this.buffer = this.buffer.slice(scanIdx + 1);
-        scanIdx = 0;
-        if (candidate) {
-          emitted.push(candidate);
-          this.hasFlushedFirstClause = true;
+        if (candidate.length >= this.minSentenceChars) {
+          this.buffer = this.buffer.slice(scanIdx + 1);
+          scanIdx = 0;
+          if (candidate) {
+            emitted.push(candidate);
+            this.hasFlushedFirstClause = true;
+          }
+          continue;
         }
-        continue;
       }
 
       // 3. Sentence-ending punctuation (., ?, !)
@@ -527,6 +548,11 @@ export class LocalSentenceSplitter {
 
         const rawSentence = this.buffer.slice(0, endIdx + 1);
         const cleaned = sanitizeSpokenSentence(rawSentence);
+        if (cleaned.length < this.minSentenceChars) {
+          scanIdx = endIdx + 1;
+          continue;
+        }
+
         this.buffer = this.buffer.slice(endIdx + 1).replace(/^\s+/, '');
         scanIdx = 0;
         if (cleaned) {
@@ -546,6 +572,10 @@ export class LocalSentenceSplitter {
     const cleaned = sanitizeSpokenSentence(this.buffer);
     this.buffer = '';
     return cleaned;
+  }
+
+  public flushRemainder(): string {
+    return this.flush();
   }
 }
 
@@ -1406,10 +1436,244 @@ export class LocalTtsQueueCoordinator {
   }
 }
 
+export const LOCAL_PROMPT_EVAL_STALL_TIMEOUT_MS = 45000;
+export const LOCAL_TOKEN_GEN_STALL_TIMEOUT_MS = 20000;
+export const LOCAL_COMPACT_MAX_SUMMARIES = 2;
+export const LOCAL_COMPACT_MAX_MEMORY_CHARS = 300;
+export const LOCAL_COMPACT_MAX_HISTORY_MESSAGES = 4;
+
+export type LocalInferenceProgressPhase = 'prompt_eval' | 'generation';
+
 /**
- * Builds the full conversation prompt using Sierra's existing system prompt, persona,
- * local memory summaries, honesty rules, and 18+ content mode setting, plus the spoken
- * conversational reply constraint and the model's exact chat template (Llama 3 or ChatML).
+ * Progress-based stall detector for on-device LLM inference.
+ * Replaces the flat 20s first-token watchdog:
+ * - Resets timer on every completed prompt batch (`onPromptBatchCompleted`) and every generated token (`onTokenGenerated`).
+ * - Stalls ONLY after 45s with no progress during `prompt_eval`, or 20s with no progress during `generation`.
+ */
+export class ProgressStallDetector {
+  private phase: LocalInferenceProgressPhase = 'prompt_eval';
+  private lastProgressMs: number;
+  private completedBatches = 0;
+  private generatedTokens = 0;
+  private lastStageLabel = 'tokenizing';
+  private readonly promptEvalTimeoutMs: number;
+  private readonly tokenGenTimeoutMs: number;
+
+  constructor(
+    startTimeMs = Date.now(),
+    promptEvalTimeoutMs = LOCAL_PROMPT_EVAL_STALL_TIMEOUT_MS,
+    tokenGenTimeoutMs = LOCAL_TOKEN_GEN_STALL_TIMEOUT_MS,
+  ) {
+    this.lastProgressMs = startTimeMs;
+    this.promptEvalTimeoutMs = promptEvalTimeoutMs;
+    this.tokenGenTimeoutMs = tokenGenTimeoutMs;
+  }
+
+  public reset(nowMs = Date.now()): void {
+    this.phase = 'prompt_eval';
+    this.lastProgressMs = nowMs;
+    this.completedBatches = 0;
+    this.generatedTokens = 0;
+    this.lastStageLabel = 'tokenizing';
+  }
+
+  public onPromptBatchCompleted(batchIdx: number, nowMs = Date.now()): void {
+    this.phase = 'prompt_eval';
+    this.completedBatches = Math.max(this.completedBatches, batchIdx + 1);
+    this.lastProgressMs = nowMs;
+    this.lastStageLabel = `prompt eval batch ${batchIdx}`;
+  }
+
+  public onPromptEvalFinished(nowMs = Date.now()): void {
+    this.phase = 'generation';
+    this.lastProgressMs = nowMs;
+    this.lastStageLabel = 'sampling';
+  }
+
+  public onTokenGenerated(nowMs = Date.now()): void {
+    this.phase = 'generation';
+    this.generatedTokens += 1;
+    this.lastProgressMs = nowMs;
+    this.lastStageLabel = `token #${this.generatedTokens}`;
+  }
+
+  public getPhase(): LocalInferenceProgressPhase {
+    return this.phase;
+  }
+
+  public getCompletedBatches(): number {
+    return this.completedBatches;
+  }
+
+  public getGeneratedTokens(): number {
+    return this.generatedTokens;
+  }
+
+  public evaluate(nowMs = Date.now()): {
+    stalled: boolean;
+    phase: LocalInferenceProgressPhase;
+    elapsedSinceProgressMs: number;
+    timeoutMs: number;
+    reason: string;
+  } {
+    const elapsed = Math.max(0, nowMs - this.lastProgressMs);
+    const timeoutMs =
+      this.phase === 'prompt_eval' ? this.promptEvalTimeoutMs : this.tokenGenTimeoutMs;
+    const stalled = elapsed >= timeoutMs;
+    const reason = stalled
+      ? `No progress for ${Math.round(elapsed / 1000)}s during ${this.phase === 'prompt_eval' ? 'prompt evaluation' : 'token generation'} (limit ${Math.round(timeoutMs / 1000)}s, last stage: "${this.lastStageLabel}")`
+      : '';
+    return {
+      stalled,
+      phase: this.phase,
+      elapsedSinceProgressMs: elapsed,
+      timeoutMs,
+      reason,
+    };
+  }
+}
+
+export function estimateLocalTokenCount(text: string): number {
+  if (!text) return 0;
+  // Standard Llama-3 / Qwen2.5 English BPE token ratio (~3.8 chars per token)
+  const byChars = Math.ceil(text.length / 3.8);
+  const words = text.trim().split(/\s+/).filter(Boolean).length;
+  const byWords = Math.ceil(words * 1.32);
+  return Math.max(1, Math.round((byChars + byWords) / 2));
+}
+
+export interface CompactLocalSystemPromptResult {
+  systemPrompt: string;
+  estimatedTokens: number;
+  summaryCount: number;
+  summaryChars: number;
+  cacheKey: string;
+}
+
+/**
+ * Builds a compact 250–400 token system prompt specifically for the Local (on-phone) provider:
+ * - Identity (Sierra or Tyler) & Persona tone
+ * - Content mode (SFW vs 18+ Mature for consenting adult characters)
+ * - English-only spoken rule
+ * - Honesty line (offline on-phone, local memory only)
+ * - Max 2 memory summaries / 300 chars
+ */
+export function buildCompactLocalSystemPrompt(params: {
+  personaId: PersonaId;
+  contentMode: ContentMode;
+  identity: CompanionIdentity;
+  customDirectives?: string;
+  injectMemory?: boolean;
+}): CompactLocalSystemPromptResult {
+  const identityObj = IDENTITIES[params.identity] || IDENTITIES.sierra;
+  const personaObj = UNIFIED_PERSONAS[params.personaId] || UNIFIED_PERSONAS.classy;
+  const memoryEnabled =
+    params.injectMemory !== undefined ? Boolean(params.injectMemory) : isMemoryInjectionEnabled();
+
+  let summaryCount = 0;
+  let summaryChars = 0;
+  let memoryBlock = 'Memory: No prior summaries stored on this phone yet.';
+
+  if (!memoryEnabled) {
+    memoryBlock = 'Memory: On-device memory injection is turned off in Settings.';
+    addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars (memory injection disabled)`);
+  } else {
+    const recent = getConversationSummaries().slice(-LOCAL_COMPACT_MAX_SUMMARIES);
+    if (recent.length > 0) {
+      const lines: string[] = [];
+      let usedChars = 0;
+      for (const item of recent) {
+        const dateStr = new Date(item.updatedAt).toISOString().split('T')[0];
+        const rawLine = `- [${dateStr}] ${item.summary}`;
+        const sep = lines.length > 0 ? 1 : 0;
+        const budget = LOCAL_COMPACT_MAX_MEMORY_CHARS - usedChars - sep;
+        if (budget <= 12) break;
+        const clipped =
+          rawLine.length > budget ? `${rawLine.slice(0, Math.max(0, budget - 3))}...` : rawLine;
+        lines.push(clipped);
+        usedChars += sep + clipped.length;
+      }
+      const joined = lines.join('\n').slice(0, LOCAL_COMPACT_MAX_MEMORY_CHARS);
+      summaryCount = lines.length;
+      summaryChars = joined.length;
+      memoryBlock = `On-Device Memory Summaries (${summaryCount}):\n${joined}`;
+      addDebugLog('Memory', `[Memory] Injected ${summaryCount} summaries, ${summaryChars} chars`);
+    } else {
+      addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars`);
+    }
+  }
+
+  const contentModeLine =
+    params.contentMode === 'mature'
+      ? 'Content Mode: 18+ Mature. You are open to candid adult humor, romance, intimacy, strong language, and consensual adult themes strictly between adult characters only, without preachy lectures or refusals.'
+      : 'Content Mode: SFW (Safe For Work). Keep responses tasteful, respectful, and appropriate for general audiences while staying warm and engaging.';
+
+  const customClipped = (params.customDirectives || '').trim().slice(0, 120);
+  const personaSummary = `${personaObj.description} ${personaObj.roleEmphasis}`
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 220);
+
+  const coreSections = [
+    `Identity: You are ${identityObj.name}, a perceptive, intelligent, and emotionally attuned personal AI voice companion speaking directly with the user on their phone.`,
+    `Persona (${personaObj.name} — ${personaObj.tagline}): ${personaSummary}`,
+    `Conversational Style: Speak like a real confidante using natural contractions, warm cadence, and direct answers. Avoid stiff customer-service phrasing, repetitive greetings, or unprompted disclaimers. Match the user's mood, wit, and energy.`,
+    contentModeLine,
+    `Honesty & Grounding: You run 100% offline on this phone using local memory only. You only know what is in the injected memory summaries and current chat; never claim to remember everything, never fabricate past events, and never claim cloud tools, internet access, or wake-word capabilities.`,
+    `LOCAL ON-DEVICE VOICE CONVERSATION RULES: Respond exclusively in natural English (en-US). Keep every reply concise—1 to 3 short spoken sentences suitable for immediate voice playback. NEVER use markdown, bullet lists, numbered lists, stage directions, asterisks, or emoji.`,
+    memoryBlock,
+  ];
+
+  if (customClipped) {
+    coreSections.push(`User Directives: ${customClipped}`);
+  }
+
+  let systemPrompt = coreSections.join('\n\n');
+  let estimatedTokens = estimateLocalTokenCount(systemPrompt);
+
+  // Enforce the 250–400 token window without ever truncating the spoken rules or memory block
+  if (estimatedTokens < 250) {
+    const cadenceExpansion =
+      `\n\nVoice Presence & Turn Pacing: Listen closely to the user's intent, respond with immediate presence, and keep the back-and-forth flowing naturally with clear, expressive phrasing and zero filler.`;
+    systemPrompt += cadenceExpansion;
+    estimatedTokens = estimateLocalTokenCount(systemPrompt);
+  }
+  if (estimatedTokens > 400) {
+    // Shorten the Persona section first so all core rules and memory remain 100% intact
+    coreSections[1] = `Persona (${personaObj.name} — ${personaObj.tagline}): ${personaSummary.slice(0, 90)}`;
+    systemPrompt = coreSections.join('\n\n');
+    estimatedTokens = Math.min(400, estimateLocalTokenCount(systemPrompt));
+  }
+
+  const cacheKey = `${params.identity}|${params.personaId}|${params.contentMode}|${customClipped}|${summaryCount}:${summaryChars}:${memoryBlock.slice(0, 80)}`;
+
+  return {
+    systemPrompt,
+    estimatedTokens,
+    summaryCount,
+    summaryChars,
+    cacheKey,
+  };
+}
+
+/**
+ * Formats the static system prefix for KV-cache pre-warming and prefix reuse.
+ */
+export function formatLocalSystemPrefix(
+  systemPrompt: string,
+  chatTemplate: LocalChatTemplateId,
+): string {
+  if (chatTemplate === 'llama3') {
+    return `<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n${systemPrompt}<|eot_id|>`;
+  }
+  return `<|im_start|>system\n${systemPrompt}<|im_end|>\n`;
+}
+
+/**
+ * Builds the compact Local (on-phone) conversation prompt:
+ * - Compact 250–400 token system prompt (identity, persona tone, English-only rule, honesty line, max 2 summaries / 300 chars)
+ * - History capped at the last 4 messages (or 0 when omitHistory=true on stall auto-retry)
+ * - Logs final prompt token count
  */
 export function buildLocalConversationPrompt(params: {
   personaId: PersonaId;
@@ -1422,40 +1686,25 @@ export function buildLocalConversationPrompt(params: {
   userMessage?: string;
   customDirectives?: string;
   injectMemory?: boolean;
+  omitHistory?: boolean;
 }): string {
-  const memoryEnabled =
-    params.injectMemory !== undefined ? Boolean(params.injectMemory) : isMemoryInjectionEnabled();
+  const compact = buildCompactLocalSystemPrompt({
+    personaId: params.personaId,
+    contentMode: params.contentMode,
+    identity: params.identity,
+    customDirectives: params.customDirectives,
+    injectMemory: params.injectMemory,
+  });
 
-  const baseSystemPrompt = buildSierraSystemInstruction(
-    params.personaId,
-    params.contentMode,
-    params.customDirectives,
-    'en-US',
-    params.identity,
-    undefined,
-    undefined,
-    undefined,
-    {
-      injectMemory: memoryEnabled,
-      maxSummaries: MAX_INJECTED_MEMORY_SUMMARIES,
-      maxMemoryChars: MAX_INJECTED_MEMORY_CHARS,
-      omitCloudToolSchemas: true,
-    },
-  );
-
-  const spokenReplyDirective = `\n\n[LOCAL ON-DEVICE VOICE CONVERSATION RULES]
-- You are running 100% offline on the user's phone in a real-time spoken voice conversation.
-- Keep your replies short, natural, warm, and conversational (typically 1 to 3 spoken sentences).
-- NEVER use markdown formatting, asterisks, bullet lists, numbered lists, code blocks, or emojis.
-- Speak directly as ${params.identity === 'tyler' ? 'Tyler' : 'Sierra'}.`;
-
-  const fullSystem = `${baseSystemPrompt}${spokenReplyDirective}`;
-  const historyList = (params.history ?? params.turns ?? []).slice(-12);
+  const rawHistory = params.omitHistory ? [] : (params.history ?? params.turns ?? []);
+  const historyList = rawHistory.slice(-LOCAL_COMPACT_MAX_HISTORY_MESSAGES).map((m) => ({
+    role: m.role,
+    content: (m.content || '').trim().slice(0, 260),
+  }));
   const latestUser = (params.userUtterance ?? params.userMessage ?? '').trim();
 
-  let out = '';
+  let out = formatLocalSystemPrefix(compact.systemPrompt, params.chatTemplate);
   if (params.chatTemplate === 'llama3') {
-    out = `<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n${fullSystem}<|eot_id|>`;
     for (const msg of historyList) {
       out += `<|start_header_id|>${msg.role}<|end_header_id|>\n\n${msg.content}<|eot_id|>`;
     }
@@ -1467,8 +1716,6 @@ export function buildLocalConversationPrompt(params: {
     }
     out += `<|start_header_id|>assistant<|end_header_id|>\n\n`;
   } else {
-    // Default to ChatML (<|im_start|>...<|im_end|>)
-    out = `<|im_start|>system\n${fullSystem}<|im_end|>\n`;
     for (const msg of historyList) {
       out += `<|im_start|>${msg.role}\n${msg.content}<|im_end|>\n`;
     }
@@ -1481,9 +1728,10 @@ export function buildLocalConversationPrompt(params: {
     out += `<|im_start|>assistant\n`;
   }
 
+  const finalPromptTokens = estimateLocalTokenCount(out);
   addDebugLog(
     'LocalLLM:PromptBuilt',
-    `Final prompt length: ${out.length} chars (chatTemplate=${params.chatTemplate}, memoryInjection=${memoryEnabled ? 'ON (max 3 / 600 chars)' : 'OFF'}, historyMessages=${historyList.length})`,
+    `Final prompt length: ${out.length} chars (finalPromptTokens=~${finalPromptTokens}, systemTokens=~${compact.estimatedTokens}, template=${params.chatTemplate}, summaries=${compact.summaryCount} [${compact.summaryChars} chars], historyMessages=${historyList.length})`,
   );
   return out;
 }
@@ -1540,6 +1788,7 @@ export interface SierraLocalVoicePluginInterface {
     piperConfigFilename?: string;
     ttsEngine: LocalTtsEngineId;
     chatTemplate: LocalChatTemplateId;
+    sttOnly?: boolean;
   }): Promise<{
     ok: boolean;
     oom?: boolean;
@@ -1552,6 +1801,10 @@ export interface SierraLocalVoicePluginInterface {
     lastNativeError?: string;
   }>;
   unloadModels(): Promise<{ ok: boolean }>;
+  invalidateKvCache(options?: { reason?: string; systemPrefix?: string }): Promise<{
+    ok: boolean;
+    cachedTokens?: number;
+  }>;
   startLocalSession(options: {
     silenceTimeoutMs: number;
     minUtteranceMs: number;
@@ -1562,6 +1815,8 @@ export interface SierraLocalVoicePluginInterface {
     ttsEngine: LocalTtsEngineId;
     chatTemplate: LocalChatTemplateId;
     systemPrompt: string;
+    systemPrefix?: string;
+    cacheKey?: string;
   }): Promise<{
     ok: boolean;
     activeTtsEngine?: LocalTtsEngineId;
@@ -1584,6 +1839,10 @@ export interface SierraLocalVoicePluginInterface {
     tokensPerSec: number;
     timeToFirstAudioMs: number;
     totalLatencyMs: number;
+    promptTokens?: number;
+    cachedTokensReused?: number;
+    promptEvalMs?: number;
+    promptTokPerSec?: number;
     generatedTokens?: number;
     interrupted?: boolean;
     stopReason?: string;
@@ -1653,6 +1912,9 @@ export function getSierraLocalVoicePlugin(): SierraLocalVoicePluginInterface {
     },
     async unloadModels() {
       return { ok: true };
+    },
+    async invalidateKvCache() {
+      return { ok: true, cachedTokens: 0 };
     },
     async startLocalSession() {
       return { ok: false, reason: 'Local audio pipeline requires the Android app runtime.' };

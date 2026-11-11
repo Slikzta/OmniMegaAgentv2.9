@@ -1082,6 +1082,74 @@ export async function speakTextChatReply(text: string): Promise<void> {
   });
 }
 
+/**
+ * Speaks a single streamed sentence in Live mode (used by OpenRouter Live and Local Live)
+ * using the currently selected voice provider (OpenRouter HeyGen if selected and keyed,
+ * otherwise Android/Web TTS) while preserving the Live voice config (voice, accent, tone, speed, pitch).
+ */
+export async function speakLiveSentenceWithConfiguredProvider(options: {
+  sentence: string;
+  identity?: CompanionIdentity;
+  personaId?: PersonaId;
+  voiceId?: string;
+  accent?: string;
+  tone?: string;
+  speed?: number;
+  pitch?: number;
+  forceNativeTts?: boolean;
+}): Promise<{ ok: boolean; providerUsed: 'openrouter' | 'native'; error?: string }> {
+  const identity = options.identity || getActiveIdentity();
+  const personaId = options.personaId || getActivePersonaId();
+  const chatCfg = getChatVoiceConfig(personaId, identity);
+  const voiceId = options.voiceId || chatCfg.voiceId || getVoiceForPersona(personaId, identity);
+  const speed = options.speed ?? chatCfg.speed ?? getTtsRate();
+  const pitch = options.pitch ?? chatCfg.pitch ?? getTtsPitch();
+  const accent = options.accent || chatCfg.accent || 'Default';
+  const tone = options.tone || chatCfg.tone || 'Default';
+
+  const selectedProvider = getSelectedVoiceProvider();
+  const apiKey = getOpenRouterApiKey();
+  const useOpenRouterHeyGen =
+    !options.forceNativeTts && selectedProvider === 'openrouter' && Boolean(apiKey);
+
+  if (useOpenRouterHeyGen) {
+    const res = await playOpenRouterTts({
+      text: options.sentence,
+      voice: voiceId || OPENROUTER_TTS_DEFAULT_VOICE,
+      speed,
+      source: 'chat',
+      replyReceivedTime: Date.now(),
+    });
+    if (res.ok) {
+      return { ok: true, providerUsed: 'openrouter' };
+    }
+    addDebugLog(
+      'TTS:OpenRouter',
+      `Live sentence OpenRouter HeyGen TTS failed (${res.error}); falling back to Android TTS`,
+    );
+  }
+
+  setSpeakingActiveState(true);
+  const nativeRes = await executeSpeechCore({
+    text: options.sentence,
+    voiceId,
+    identity,
+    personaId,
+    pitch,
+    rate: speed,
+    accent,
+    tone,
+    source: 'chat',
+    preserveQueue: true,
+  });
+  setSpeakingActiveState(false);
+  return {
+    ok: nativeRes.ok,
+    providerUsed: 'native',
+    error: nativeRes.error,
+  };
+}
+
 export interface TestVoicePlaybackOptions {
   provider?: SierraVoiceProvider;
   speed?: number;

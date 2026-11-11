@@ -1445,8 +1445,30 @@ export function getOpenRouterApiKey(): string {
   if (typeof localStorage !== 'undefined') {
     const saved = localStorage.getItem('sierra_openrouter_api_key');
     if (saved && saved.trim()) return saved.trim();
+    try {
+      const providersRaw = localStorage.getItem('omni_providers_config');
+      if (providersRaw) {
+        const parsed = JSON.parse(providersRaw);
+        const customKey = parsed?.custom?.apiKey;
+        const customUrl = String(parsed?.custom?.baseUrl || '').toLowerCase();
+        if (
+          typeof customKey === 'string' &&
+          customKey.trim() &&
+          (customKey.trim().startsWith('sk-or-') || customUrl.includes('openrouter.ai'))
+        ) {
+          return customKey.trim();
+        }
+      }
+    } catch {}
   }
   // Fall back to build-time environment variable from GitHub secret if present
+  try {
+    const procEnv = typeof process !== 'undefined' ? (process as any).env : undefined;
+    const procKey = procEnv?.OPENROUTER_API_KEY || procEnv?.VITE_OPENROUTER_API_KEY;
+    if (procKey && typeof procKey === 'string' && procKey.trim()) {
+      return procKey.trim();
+    }
+  } catch {}
   try {
     const envKey = (import.meta as any).env?.OPENROUTER_API_KEY || (import.meta as any).env?.VITE_OPENROUTER_API_KEY;
     if (envKey && typeof envKey === 'string' && envKey.trim()) {
@@ -1457,8 +1479,9 @@ export function getOpenRouterApiKey(): string {
 }
 
 export function setOpenRouterApiKey(key: string) {
+  const trimmed = key.trim();
   if (typeof localStorage !== 'undefined') {
-    localStorage.setItem('sierra_openrouter_api_key', key.trim());
+    localStorage.setItem('sierra_openrouter_api_key', trimmed);
   }
   addDebugLog('TTS:OpenRouter', `OpenRouter API key updated in local storage`);
 }
