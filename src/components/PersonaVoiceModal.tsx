@@ -37,6 +37,8 @@ import {
   testVoicePlayback,
   stopSpeaking,
 } from '../lib/ttsService';
+import { triggerHaptic } from '../lib/haptics';
+import { notifyIdentityChanged } from '../lib/themeStore';
 
 export type ModalSurfaceMode = 'persona' | 'live-voice' | 'chat-voice';
 
@@ -161,8 +163,13 @@ export const PersonaVoiceModal: React.FC<PersonaVoiceModalProps> = ({
   }, [isOpen, mode]);
 
   const handleIdentityChange = (newIdentity: CompanionIdentity) => {
+    const prevIdentity = selectedIdentity;
     setSelectedIdentity(newIdentity);
     setActiveIdentity(newIdentity);
+    if (prevIdentity !== newIdentity) {
+      triggerHaptic('switch');
+    }
+    notifyIdentityChanged(newIdentity);
 
     const lCfg = getLiveVoiceConfig(selectedPersonaId, newIdentity);
     setLiveVoiceId(lCfg.voiceId);

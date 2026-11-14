@@ -40,7 +40,7 @@ import {
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
-import { Send, User, Bot, Paperclip, Search, MapPin, Loader2, Image as ImageIcon, Sparkles, Mic, MicOff, Wand2, Download, Trash2, Edit2, Check, X, FileIcon, XCircle, MessageSquare, MessagesSquare, ChevronDown, ChevronUp, ExternalLink, Globe, Video, Plus, Sidebar, History, Copy, CheckCheck, Settings, Volume2, VolumeX, Heart, Flame, ShieldCheck } from 'lucide-react';
+import { Send, User, Bot, Paperclip, Search, MapPin, Loader2, Image as ImageIcon, Sparkles, Mic, MicOff, Wand2, Download, Trash2, Edit2, Check, X, FileIcon, XCircle, MessageSquare, MessagesSquare, ChevronDown, ChevronUp, ExternalLink, Globe, Video, Plus, Sidebar, History, Copy, CheckCheck, Settings, Volume2, VolumeX, Heart, Flame, ShieldCheck, MoreVertical } from 'lucide-react';
 import { ChatMessage } from '../types';
 import ReactMarkdown from 'react-markdown';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
@@ -105,6 +105,8 @@ import {
 import { speakTextChatReply, stopSpeaking, subscribeSpeakingStatus } from '../lib/ttsService';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { addDebugLog } from '../lib/debugLogStore';
+import { triggerHaptic } from '../lib/haptics';
+import { useActiveIdentityAccent, notifyIdentityChanged } from '../lib/themeStore';
 import {
   getStoredChatSessions,
   saveStoredChatSessions,
@@ -435,13 +437,14 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
 
 import { useUI } from '../contexts/UIContext';
 
-export type SettingsSectionId = 'live' | 'chat' | 'persona' | 'keys' | 'advanced';
+export type SettingsSectionId = 'live' | 'chat' | 'persona' | 'keys' | 'appearance' | 'integrations' | 'advanced';
 
 export default function ChatInterface({
   onOpenSettings,
 }: {
   onOpenSettings?: (section?: SettingsSectionId) => void;
 } = {}) {
+  const { accentHex, accentRgb } = useActiveIdentityAccent();
   const [user] = useSafeAuthState();
   const { 
     isSidebarOpen, setIsSidebarOpen, toggleSidebar,
@@ -1238,6 +1241,7 @@ export default function ChatInterface({
     const messageText = input.trim();
     if ((!messageText && attachments.length === 0) || isLoading || messageText.length > MAX_MESSAGE_LENGTH) return;
 
+    triggerHaptic('light');
     // Stop any ongoing spoken audio immediately on send
     stopSpeaking('User sent new message');
 
@@ -1468,8 +1472,8 @@ export default function ChatInterface({
 
   return (
     <>
-      <div 
-        className="flex h-full min-h-0 w-full overflow-hidden relative"
+      <div
+        className="flex h-full min-h-0 w-full overflow-hidden relative bg-[#0A0E14] text-slate-100"
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
@@ -1480,18 +1484,25 @@ export default function ChatInterface({
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="absolute inset-0 z-50 bg-purple-600/10 backdrop-blur-sm border-2 border-dashed border-purple-500 flex items-center justify-center pointer-events-none"
+              className="absolute inset-0 z-50 backdrop-blur-sm border-2 border-dashed flex items-center justify-center pointer-events-none"
+              style={{
+                backgroundColor: `rgba(${accentRgb}, 0.08)`,
+                borderColor: accentHex,
+              }}
             >
-              <div className="bg-zinc-900 p-8 rounded-3xl border border-purple-500/30 shadow-2xl flex flex-col items-center gap-4">
-                <div className="w-16 h-16 rounded-2xl bg-purple-600/20 flex items-center justify-center">
-                  <Paperclip className="w-8 h-8 text-purple-400" />
+              <div className="sci-card p-8 rounded-3xl shadow-2xl flex flex-col items-center gap-4">
+                <div
+                  className="w-16 h-16 rounded-2xl flex items-center justify-center"
+                  style={{ backgroundColor: `rgba(${accentRgb}, 0.16)` }}
+                >
+                  <Paperclip className="w-8 h-8" style={{ color: accentHex }} />
                 </div>
                 <div className="text-center">
-                  <h3 className="text-xl font-bold text-white">Drop files here</h3>
-                  <p className="text-zinc-400 text-sm mt-1">
+                  <h3 className="text-xl font-display font-bold text-white">Drop files here</h3>
+                  <p className="text-[#C8CDD3] text-sm mt-1">
                     {Object.values(SUPPORTED_TYPES).join(' • ')}
                   </p>
-                  <p className="text-zinc-500 text-[10px] mt-2 uppercase tracking-widest font-bold">
+                  <p className="text-[#C8CDD3]/60 text-[10px] mt-2 uppercase tracking-widest font-bold">
                     Max 20MB per file
                   </p>
                 </div>
@@ -1499,103 +1510,163 @@ export default function ChatInterface({
             </motion.div>
           )}
         </AnimatePresence>
-        {/* Mobile Drawer Backdrop */}
-        {isSidebarOpen && (
-          <div 
-            className="md:hidden fixed inset-0 z-40 bg-black/60 backdrop-blur-sm"
-            onClick={() => setIsSidebarOpen(false)}
-          />
-        )}
 
-        {/* Sessions Sidebar / Drawer */}
+        {/* Mobile Chat Sessions Picker (Fixed Full-Viewport Safe-Area Drawer — never overlaps or clips off-screen) */}
+        <AnimatePresence>
+          {isSidebarOpen && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Chat sessions drawer"
+              className="md:hidden fixed inset-0 z-50 flex"
+            >
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="absolute inset-0 bg-black/75 backdrop-blur-sm"
+                onClick={() => setIsSidebarOpen(false)}
+              />
+              <motion.aside
+                initial={{ x: '-100%' }}
+                animate={{ x: 0 }}
+                exit={{ x: '-100%' }}
+                transition={{ type: 'spring', bounce: 0.08, duration: 0.24 }}
+                className="relative z-10 w-80 max-w-[85vw] h-full bg-[#0A0E14] border-r border-[#C8CDD3]/20 flex flex-col shadow-2xl overflow-hidden"
+                style={{
+                  paddingTop: 'max(16px, env(safe-area-inset-top))',
+                  paddingBottom: 'max(16px, env(safe-area-inset-bottom))',
+                }}
+              >
+                <div className="px-4 pb-3 border-b border-[#C8CDD3]/15 flex items-center justify-between gap-2 shrink-0">
+                  <Button
+                    onClick={() => {
+                      handleCreateSession();
+                      setIsSidebarOpen(false);
+                    }}
+                    className="flex-1 min-h-[48px] bg-[#101620] hover:bg-white/10 text-white border border-[#C8CDD3]/20 rounded-xl gap-2 shadow-sm"
+                  >
+                    <Plus className="w-4 h-4" style={{ color: accentHex }} />
+                    <span className="text-xs font-bold uppercase tracking-widest">New Chat</span>
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="min-h-[48px] min-w-[48px] text-[#C8CDD3] hover:text-white rounded-xl"
+                    onClick={() => setIsSidebarOpen(false)}
+                    aria-label="Close chat picker"
+                  >
+                    <X className="w-5 h-5" />
+                  </Button>
+                </div>
+                <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-1.5">
+                  <h3 className="px-3 mb-2 text-[10px] font-bold text-[#C8CDD3]/65 uppercase tracking-[0.2em] flex items-center gap-2">
+                    <History className="w-3.5 h-3.5" />
+                    Recent Sessions
+                  </h3>
+                  {sessions.map((s) => (
+                    <div
+                      key={s.id}
+                      onClick={() => {
+                        setSessionId(s.id);
+                        setIsSidebarOpen(false);
+                      }}
+                      className={cn(
+                        'group relative min-h-[48px] flex items-center justify-between px-3 py-2.5 rounded-xl cursor-pointer transition-all border',
+                        sessionId === s.id
+                          ? 'bg-[#101620] text-white'
+                          : 'border-transparent text-[#C8CDD3] hover:bg-[#101620]/60 hover:text-white'
+                      )}
+                      style={
+                        sessionId === s.id
+                          ? {
+                              borderColor: `rgba(${accentRgb}, 0.45)`,
+                              boxShadow: `0 0 12px rgba(${accentRgb}, 0.14)`,
+                            }
+                          : undefined
+                      }
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <MessageSquare
+                          className="w-4 h-4 shrink-0"
+                          style={{ color: sessionId === s.id ? accentHex : '#94A3B8' }}
+                        />
+                        <span className="text-sm truncate font-medium">{s.title}</span>
+                      </div>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="min-h-[40px] min-w-[40px] text-[#C8CDD3]/60 hover:text-red-400 hover:bg-red-500/10 rounded-lg shrink-0"
+                        onClick={(e) => handleDeleteSession(s.id, e)}
+                        aria-label={`Delete ${s.title}`}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              </motion.aside>
+            </div>
+          )}
+        </AnimatePresence>
+
+        {/* Desktop Collapsible Sessions Sidebar */}
         <AnimatePresence mode="wait">
           {isSidebarOpen && (
             <motion.aside
-              initial={{ x: -280, opacity: 0 }}
-              animate={{ x: 0, opacity: 1 }}
-              exit={{ x: -280, opacity: 0 }}
-              transition={{ type: "spring", bounce: 0.1, duration: 0.25 }}
-              className={cn(
-                "bg-zinc-950 border-r border-zinc-800 flex flex-col h-full overflow-hidden z-50",
-                "fixed md:relative inset-y-0 left-0 w-72 max-w-[85vw] md:w-[260px] md:translate-x-0 shadow-2xl md:shadow-none shrink-0"
-              )}
+              initial={{ width: 0, opacity: 0 }}
+              animate={{ width: 270, opacity: 1 }}
+              exit={{ width: 0, opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              className="hidden md:flex bg-[#0A0E14] border-r border-[#C8CDD3]/15 flex-col h-full overflow-hidden shrink-0"
             >
-              <div
-                className="px-4 pb-4 border-b border-zinc-800 flex items-center justify-between"
-                style={{ paddingTop: 'max(24px, env(safe-area-inset-top))' }}
-              >
-                <Button 
-                  onClick={handleCreateSession}
-                  className="flex-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-zinc-700 rounded-xl gap-2 h-10 shadow-sm mr-2"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span className="text-xs font-bold uppercase tracking-widest">New Chat</span>
-                </Button>
+              <div className="p-4 border-b border-[#C8CDD3]/15 flex items-center justify-between gap-2 shrink-0">
                 <Button
-                  size="icon"
-                  variant="ghost"
-                  className="md:hidden h-8 w-8 text-zinc-400 hover:text-white"
-                  onClick={() => setIsSidebarOpen(false)}
-                  aria-label="Close chat picker"
+                  onClick={handleCreateSession}
+                  className="flex-1 min-h-[48px] bg-[#101620] hover:bg-white/10 text-white border border-[#C8CDD3]/20 rounded-xl gap-2 shadow-sm"
                 >
-                  <X className="w-4 h-4" />
+                  <Plus className="w-4 h-4" style={{ color: accentHex }} />
+                  <span className="text-xs font-bold uppercase tracking-widest">New Chat</span>
                 </Button>
               </div>
               <ScrollArea className="flex-1">
                 <div className="p-3 space-y-1">
-                  <h3 className="px-3 mb-2 text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] flex items-center gap-2">
+                  <h3 className="px-3 mb-2 text-[10px] font-bold text-[#C8CDD3]/60 uppercase tracking-[0.2em] flex items-center gap-2">
                     <History className="w-3 h-3" />
                     Recent Sessions
                   </h3>
                   {sessions.map((s) => (
-                    <motion.div
+                    <div
                       key={s.id}
-                      layout
-                      onClick={() => {
-                        setSessionId(s.id);
-                        if (typeof window !== 'undefined' && window.innerWidth < 768) {
-                          setIsSidebarOpen(false);
-                        }
-                      }}
+                      onClick={() => setSessionId(s.id)}
                       className={cn(
-                        "group relative flex items-center justify-between p-3 rounded-xl cursor-pointer transition-all duration-200",
-                        sessionId === s.id ? "text-white" : "text-zinc-400 hover:bg-zinc-900/50 hover:text-zinc-200"
+                        'group relative min-h-[48px] flex items-center justify-between px-3 py-2.5 rounded-xl cursor-pointer transition-all border',
+                        sessionId === s.id
+                          ? 'bg-[#101620] text-white'
+                          : 'border-transparent text-[#C8CDD3]/80 hover:bg-[#101620]/60 hover:text-white'
                       )}
+                      style={
+                        sessionId === s.id
+                          ? { borderColor: `rgba(${accentRgb}, 0.45)` }
+                          : undefined
+                      }
                     >
-                      {sessionId === s.id && (
-                        <motion.div
-                          layoutId="active-session-bg"
-                          className="absolute inset-0 bg-zinc-800 rounded-xl -z-10 border border-zinc-700/50 shadow-inner"
-                          transition={{ type: "spring", bounce: 0.2, duration: 0.6 }}
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <MessageSquare
+                          className="w-4 h-4 shrink-0"
+                          style={{ color: sessionId === s.id ? accentHex : '#94A3B8' }}
                         />
-                      )}
-                      {sessionId === s.id && (
-                        <motion.div
-                          layoutId="active-session-indicator"
-                          className="absolute left-0 top-3 bottom-3 w-1 bg-purple-500 rounded-full"
-                          transition={{ type: "spring", bounce: 0.2, duration: 0.6 }}
-                        />
-                      )}
-                      
-                      <div className="flex items-center gap-3 min-w-0 relative z-10 flex-1">
-                        <MessageSquare className={cn(
-                          "w-4 h-4 shrink-0 transition-colors",
-                          sessionId === s.id ? "text-purple-400" : "text-zinc-500 group-hover:text-zinc-400"
-                        )} />
                         <span className="text-sm truncate font-medium">{s.title}</span>
                       </div>
-                      
-                      <div className="relative z-10 shrink-0">
-                        <Button 
-                          size="icon" 
-                          variant="ghost" 
-                          className="h-6 w-6 opacity-0 group-hover:opacity-100 text-zinc-500 hover:text-red-400 transition-all hover:bg-red-500/10"
-                          onClick={(e) => handleDeleteSession(s.id, e)}
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </Button>
-                      </div>
-                    </motion.div>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="min-h-[36px] min-w-[36px] opacity-0 group-hover:opacity-100 text-[#C8CDD3]/60 hover:text-red-400 transition-all hover:bg-red-500/10"
+                        onClick={(e) => handleDeleteSession(s.id, e)}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
                   ))}
                 </div>
               </ScrollArea>
@@ -1603,413 +1674,446 @@ export default function ChatInterface({
           )}
         </AnimatePresence>
 
-      <div className="flex flex-col h-full min-h-0 flex-1 min-w-0 bg-zinc-950 relative overflow-hidden">
-        <header className="px-3 py-2 border-b border-zinc-800 flex flex-col gap-2 bg-zinc-950/90 backdrop-blur-md sticky top-0 z-20 shrink-0">
-          {/* Row 1: Sidebar button, Chat Title with Rename Pencil, and single Overflow/Settings menu (Params & Providers) */}
+      <div className="flex flex-col h-full min-h-0 flex-1 min-w-0 bg-[#0A0E14] relative overflow-hidden">
+        {/* Clean Minimal Header — All secondary controls live in the Header Overflow Menu */}
+        <header
+          className="px-3 pb-2.5 border-b border-[#C8CDD3]/15 flex flex-col gap-2 bg-[#0A0E14]/95 backdrop-blur-md sticky top-0 z-20 shrink-0"
+          style={{ paddingTop: 'max(10px, env(safe-area-inset-top))' }}
+        >
           <div className="flex items-center justify-between gap-2 w-full min-w-0">
             <div className="flex items-center gap-1.5 flex-1 min-w-0">
-              <Button 
-                size="icon" 
-                variant="ghost" 
-                className="h-8 w-8 text-zinc-400 hover:text-white shrink-0" 
+              <Button
+                size="icon"
+                variant="ghost"
+                className="min-h-[48px] min-w-[48px] text-[#C8CDD3] hover:text-white rounded-xl shrink-0"
                 onClick={toggleSidebar}
                 title="Open Chats Drawer"
+                aria-label="Open Chats Drawer"
               >
-                <Sidebar className="w-4 h-4" />
+                <Sidebar className="w-5 h-5" />
               </Button>
 
               {isRenaming ? (
                 <div className="flex items-center gap-1 flex-1 max-w-xs min-w-0">
-                  <Input 
+                  <Input
                     value={newTitle}
                     onChange={(e) => setNewTitle(e.target.value)}
                     onKeyDown={(e) => e.key === 'Enter' && handleRenameSession()}
-                    className="h-7 bg-zinc-900 border-zinc-700 text-xs px-2"
+                    className="h-10 bg-[#101620] border-[#C8CDD3]/25 text-xs px-2.5"
                     autoFocus
                   />
-                  <Button size="icon" variant="ghost" className="h-7 w-7 text-green-400 shrink-0" onClick={handleRenameSession}>
-                    <Check className="w-3.5 h-3.5" />
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="min-h-[48px] min-w-[48px] text-emerald-400 shrink-0"
+                    onClick={handleRenameSession}
+                  >
+                    <Check className="w-4 h-4" />
                   </Button>
-                  <Button size="icon" variant="ghost" className="h-7 w-7 text-red-400 shrink-0" onClick={() => setIsRenaming(false)}>
-                    <X className="w-3.5 h-3.5" />
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="min-h-[48px] min-w-[48px] text-red-400 shrink-0"
+                    onClick={() => setIsRenaming(false)}
+                  >
+                    <X className="w-4 h-4" />
                   </Button>
                 </div>
               ) : (
-                <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
+                <div className="flex items-center gap-1 min-w-0 flex-1">
                   <button
                     type="button"
                     onClick={toggleSidebar}
-                    className="flex items-center gap-1 text-sm font-semibold truncate hover:text-purple-300 transition-colors text-left min-w-0"
+                    className="min-h-[48px] flex items-center gap-1.5 text-sm font-display font-semibold text-white truncate transition-colors text-left min-w-0 px-1.5 rounded-xl hover:bg-white/5"
                     title="Switch chat session"
                   >
-                    <span className="truncate max-w-[180px] sm:max-w-[280px]">{sessionTitle}</span>
-                    <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                    <span className="truncate max-w-[160px] sm:max-w-[260px]">{sessionTitle}</span>
+                    <ChevronDown className="w-4 h-4 text-[#C8CDD3]/60 shrink-0" />
                   </button>
-                  <Button 
-                    variant="ghost" 
-                    size="icon" 
-                    className="h-6 w-6 text-zinc-500 hover:text-zinc-300 shrink-0"
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="min-h-[48px] min-w-[48px] text-[#C8CDD3]/70 hover:text-white shrink-0 rounded-xl"
                     onClick={() => {
                       setNewTitle(sessionTitle);
                       setIsRenaming(true);
                     }}
                     title="Rename Chat"
+                    aria-label="Rename Chat"
                   >
-                    <Edit2 className="w-3 h-3" />
+                    <Edit2 className="w-4 h-4" />
                   </Button>
                 </div>
               )}
             </div>
 
-            {/* Single Overflow / Settings Menu holding Params & Providers */}
+            {/* Single Header Overflow / Options Menu */}
             <div className="relative shrink-0">
               <Button
                 variant="ghost"
                 size="sm"
+                data-testid="chat-options-menu-btn"
                 onClick={() => setIsTopMenuOpen((prev) => !prev)}
                 className={cn(
-                  "h-8 px-2.5 text-xs gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 hover:bg-zinc-800",
-                  (isParamsOpen || isTopMenuOpen) ? "text-purple-300 border-purple-500/40" : "text-zinc-300"
+                  'min-h-[48px] px-3 text-xs gap-2 rounded-xl border bg-[#101620] hover:bg-white/5',
+                  isParamsOpen || isTopMenuOpen ? 'text-white' : 'text-[#C8CDD3] border-[#C8CDD3]/20'
                 )}
-                title="Model Parameters & AI Providers"
+                style={
+                  isParamsOpen || isTopMenuOpen
+                    ? { borderColor: accentHex, color: accentHex }
+                    : undefined
+                }
+                title="Chat Options, Model, Persona & Grounding"
               >
-                <Settings className="w-3.5 h-3.5 text-purple-400" />
-                <span>Options</span>
-                <ChevronDown className="w-3 h-3 text-zinc-500" />
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: accentHex }}
+                />
+                <span className="hidden sm:inline font-mono text-[10px] truncate max-w-[110px]">
+                  {(lastAnsweredModel || selectedModelId).split('/').pop()}
+                </span>
+                <MoreVertical className="w-4 h-4 shrink-0" />
               </Button>
 
               {isTopMenuOpen && (
                 <>
                   <div
-                    className="fixed inset-0 z-30"
+                    className="fixed inset-0 z-40 bg-black/50 backdrop-blur-[2px]"
                     onClick={() => setIsTopMenuOpen(false)}
                   />
-                  <div className="absolute right-0 mt-1.5 w-48 rounded-xl bg-zinc-900 border border-zinc-800 shadow-2xl py-1.5 z-40">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsTopMenuOpen(false);
-                        setIsParamsOpen(true);
-                      }}
-                      className="w-full px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-800 flex items-center justify-between"
-                    >
-                      <span className="flex items-center gap-2">
-                        <Settings className="w-3.5 h-3.5 text-purple-400" />
-                        <span>Params</span>
+                  <div
+                    data-testid="chat-options-overflow-menu"
+                    className="fixed inset-x-3 top-[max(72px,calc(env(safe-area-inset-top)+60px))] sm:inset-x-auto sm:absolute sm:right-0 sm:top-full sm:mt-2 sm:w-[360px] max-h-[75dvh] overflow-y-auto rounded-2xl bg-[#0A0E14] border border-[#C8CDD3]/25 shadow-2xl p-4 z-50 space-y-3.5"
+                  >
+                    <div className="flex items-center justify-between pb-2 border-b border-[#C8CDD3]/15">
+                      <span className="text-xs font-display font-bold uppercase tracking-wider text-white">
+                        Chat Options &amp; Model
                       </span>
-                      <span className="text-[10px] text-zinc-500 font-mono uppercase">{responseSpeed}</span>
-                    </button>
-                    {onOpenSettings && (
                       <button
                         type="button"
+                        onClick={() => setIsTopMenuOpen(false)}
+                        className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[#C8CDD3] hover:text-white"
+                        aria-label="Close options"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    {/* Provider & Model */}
+                    <div className="grid grid-cols-1 gap-2.5">
+                      <div>
+                        <label className="text-[10px] font-bold uppercase tracking-wider text-[#C8CDD3]/70 block mb-1">
+                          Provider
+                        </label>
+                        <select
+                          data-testid="chat-provider-select"
+                          value={activeProvider}
+                          onChange={(e) => {
+                            const nextProv = e.target.value as ProviderId;
+                            setActiveChatProvider(nextProv);
+                            setOpenRouterLastError(null);
+                            setGeminiQuotaExhausted(false);
+                          }}
+                          aria-label="Chat AI Provider"
+                          className="w-full min-h-[48px] bg-[#101620] border border-[#C8CDD3]/20 text-xs font-semibold text-white px-3 rounded-xl"
+                        >
+                          {(Object.keys(PROVIDER_METADATA) as ProviderId[]).map((pid) => (
+                            <option key={pid} value={pid}>
+                              {PROVIDER_METADATA[pid].name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-[10px] font-bold uppercase tracking-wider text-[#C8CDD3]/70 block mb-1">
+                          Model
+                        </label>
+                        <Select value={selectedModelId} onValueChange={handleModelChange}>
+                          <SelectTrigger className="w-full min-h-[48px] bg-[#101620] border border-[#C8CDD3]/20 text-xs font-semibold text-white px-3 rounded-xl">
+                            <div className="flex items-center gap-2 truncate">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: accentHex }}
+                              />
+                              <span className="truncate">
+                                {availableChatModels.find((m) => m.id === selectedModelId)?.name?.split('(')[0]?.trim() ||
+                                  selectedModelId}
+                              </span>
+                            </div>
+                          </SelectTrigger>
+                          <SelectContent className="bg-[#101620] border-[#C8CDD3]/25 text-slate-100 max-h-80">
+                            <div className="px-2 py-1 text-[9px] font-bold text-[#C8CDD3]/70 uppercase tracking-wider border-b border-[#C8CDD3]/15 mb-1">
+                              {activeProviderMeta?.name || activeProvider} Models
+                            </div>
+                            {availableChatModels.map((m) => (
+                              <SelectItem key={m.id} value={m.id} className="text-xs">
+                                {m.name}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      <div
+                        data-testid="chat-answered-model-label"
+                        className="px-3 py-2 rounded-xl bg-[#101620] border border-[#C8CDD3]/15 text-[11px] font-mono text-[#C8CDD3] flex items-center justify-between gap-2"
+                      >
+                        <span>Answered:</span>
+                        <span className="font-semibold truncate" style={{ color: accentHex }}>
+                          {lastAnsweredModel || selectedModelId}
+                        </span>
+                      </div>
+                    </div>
+
+                    {activeProvider === 'openrouter' && (
+                      <div className="space-y-2 pt-1">
+                        <label
+                          className={cn(
+                            'min-h-[44px] flex items-center gap-2 px-3 rounded-xl bg-[#101620] border border-[#C8CDD3]/15 text-xs cursor-pointer',
+                            contentMode === 'mature' ? 'text-[#C8CDD3]/50 cursor-not-allowed' : 'text-[#C8CDD3]'
+                          )}
+                        >
+                          <input
+                            data-testid="chat-openrouter-try-free"
+                            type="checkbox"
+                            disabled={contentMode === 'mature'}
+                            checked={contentMode !== 'mature' && openRouterSettings.tryFreeFirst}
+                            onChange={(e) => {
+                              const next = saveOpenRouterModelSettings({ tryFreeFirst: e.target.checked });
+                              setOpenRouterSettings(next);
+                            }}
+                            className="rounded border-[#C8CDD3]/30"
+                          />
+                          <span>
+                            {contentMode === 'mature'
+                              ? 'Try free first (disabled in 18+)'
+                              : 'Try free model first'}
+                          </span>
+                        </label>
+                        {openRouterLastError && (
+                          <button
+                            type="button"
+                            data-testid="chat-openrouter-fallback-paid"
+                            onClick={() => {
+                              const fallbackModel = fallbackToOpenRouterPaidDefault(openRouterLastError);
+                              setOpenRouterSettings(getOpenRouterModelSettings());
+                              setSelectedModelId(fallbackModel);
+                              setActiveProviderModel(fallbackModel);
+                              setOpenRouterLastError(null);
+                              toast.success(`Switched to default paid model: ${fallbackModel}`);
+                            }}
+                            className="w-full min-h-[48px] px-3 rounded-xl bg-amber-500/20 border border-amber-500/40 text-amber-200 text-xs font-semibold hover:bg-amber-500/30 transition-colors"
+                          >
+                            Use Paid Default (Dolphin 24B)
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Persona, Voice & Content Mode */}
+                    <div className="space-y-2 pt-1 border-t border-[#C8CDD3]/15">
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            addDebugLog('ChatSelector:Tap', '[ChatSelector:Tap] Content mode button tapped -> sfw');
+                            handleContentModeChange('sfw');
+                          }}
+                          className={cn(
+                            'min-h-[48px] px-3 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5',
+                            contentMode === 'sfw'
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              : 'bg-[#101620] text-[#C8CDD3]/70 border-[#C8CDD3]/15'
+                          )}
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>SFW Mode</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            addDebugLog('ChatSelector:Tap', '[ChatSelector:Tap] Content mode button tapped -> mature');
+                            handleContentModeChange('mature');
+                          }}
+                          className={cn(
+                            'min-h-[48px] px-3 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5',
+                            contentMode === 'mature'
+                              ? 'bg-rose-500/20 text-rose-300 border-rose-500/45'
+                              : 'bg-[#101620] text-[#C8CDD3]/70 border-[#C8CDD3]/15'
+                          )}
+                        >
+                          <Flame className="w-3.5 h-3.5 text-rose-400" />
+                          <span>18+ Mature</span>
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="chat-control-persona"
                         onClick={() => {
                           setIsTopMenuOpen(false);
-                          onOpenSettings('chat');
+                          addDebugLog(
+                            'ChatSelector:Tap',
+                            `[ChatSelector:Tap] Persona selector tapped (identity=${companionIdentity}, persona=${selectedPersonaId})`
+                          );
+                          setIsPersonaModalOpen(true);
                         }}
-                        className="w-full px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-800 flex items-center gap-2"
+                        className="w-full min-h-[48px] px-3 rounded-xl bg-[#101620] border border-[#C8CDD3]/20 hover:border-[#C8CDD3]/40 text-xs text-white flex items-center justify-between"
                       >
-                        <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-                        <span>Open full settings</span>
+                        <span className="flex items-center gap-2">
+                          <span>{IDENTITIES[companionIdentity]?.avatar || '👩'}</span>
+                          <span className="font-semibold">{IDENTITIES[companionIdentity]?.name || 'Sierra'}</span>
+                        </span>
+                        <span className="text-[#C8CDD3]/75">
+                          {UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || selectedPersonaId}
+                        </span>
                       </button>
-                    )}
+
+                      <button
+                        type="button"
+                        data-testid="chat-control-voice"
+                        onClick={() => {
+                          setIsTopMenuOpen(false);
+                          addDebugLog(
+                            'ChatSelector:Tap',
+                            `[ChatSelector:Tap] Voice/Accent/Tone selector tapped (voice=${chatVoiceId}, accent=${chatAccent}, tone=${chatTone})`
+                          );
+                          setIsChatVoiceModalOpen(true);
+                        }}
+                        className="w-full min-h-[48px] px-3 rounded-xl bg-[#101620] border border-[#C8CDD3]/20 hover:border-[#C8CDD3]/40 text-xs text-white flex items-center justify-between"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Volume2 className="w-4 h-4" style={{ color: accentHex }} />
+                          <span>Chat Voice</span>
+                        </span>
+                        <span className="text-[#C8CDD3]/75 truncate max-w-[160px]">
+                          {OPEN_VOICE_POOL.find((v) => v.id === chatVoiceId)?.name || chatVoiceId}
+                        </span>
+                      </button>
+                    </div>
+
+                    {/* Grounding, TTS, Context, Params */}
+                    <div className="space-y-2 pt-1 border-t border-[#C8CDD3]/15">
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          data-testid="chat-control-tts"
+                          onClick={() => {
+                            const next = !isChatSpeechActive;
+                            addDebugLog('ChatSelector:Tap', `[ChatSelector:Tap] TTS toggle tapped -> ${next ? 'ON' : 'MUTED'}`);
+                            setIsChatSpeechActive(next);
+                            setChatSpeechEnabled(next);
+                            if (!next) {
+                              stopSpeaking('User muted TTS chip');
+                            }
+                            toast.success(next ? 'Voice enabled' : 'Voice muted');
+                          }}
+                          className={cn(
+                            'min-h-[48px] px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5',
+                            isChatSpeechActive
+                              ? 'bg-white/10 text-white'
+                              : 'bg-[#101620] text-[#C8CDD3]/70 border-[#C8CDD3]/15'
+                          )}
+                          style={isChatSpeechActive ? { borderColor: accentHex, color: accentHex } : undefined}
+                        >
+                          {isChatSpeechActive ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+                          <span>{isChatSpeechActive ? 'TTS: On' : 'TTS: Off'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setIsMultiTurn(!isMultiTurn)}
+                          className={cn(
+                            'min-h-[48px] px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5',
+                            isMultiTurn
+                              ? 'bg-white/10 text-white'
+                              : 'bg-[#101620] text-[#C8CDD3]/70 border-[#C8CDD3]/15'
+                          )}
+                          style={isMultiTurn ? { borderColor: accentHex, color: accentHex } : undefined}
+                        >
+                          {isMultiTurn ? <MessagesSquare className="w-4 h-4" /> : <MessageSquare className="w-4 h-4" />}
+                          <span>{isMultiTurn ? 'Context: Full' : 'Context: 1-Turn'}</span>
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between px-3 min-h-[48px] rounded-xl bg-[#101620] border border-[#C8CDD3]/15">
+                        <div className="flex items-center gap-2 text-xs text-[#C8CDD3]">
+                          <Search className={cn('w-4 h-4', useSearch ? 'text-cyan-400' : 'text-[#C8CDD3]/50')} />
+                          <span>Web Search Grounding</span>
+                        </div>
+                        <Switch checked={useSearch} onCheckedChange={setUseSearch} />
+                      </div>
+
+                      {doesModelSupportMapsGrounding(selectedModelId, activeProvider) ? (
+                        <div
+                          data-testid="chat-maps-grounding-toggle"
+                          className="flex items-center justify-between px-3 min-h-[48px] rounded-xl bg-[#101620] border border-[#C8CDD3]/15"
+                        >
+                          <div className="flex items-center gap-2 text-xs text-[#C8CDD3]">
+                            <MapPin className={cn('w-4 h-4', useMaps ? 'text-emerald-400' : 'text-[#C8CDD3]/50')} />
+                            <span>Maps (Chat Places)</span>
+                          </div>
+                          <Switch checked={useMaps} onCheckedChange={setUseMaps} />
+                        </div>
+                      ) : (
+                        <div
+                          data-testid="chat-maps-grounding-unsupported"
+                          className="flex items-center gap-2 px-3 min-h-[44px] rounded-xl bg-[#101620]/60 border border-[#C8CDD3]/10 text-[11px] text-[#C8CDD3]/55"
+                        >
+                          <MapPin className="w-3.5 h-3.5" />
+                          <span>Maps grounding unavailable for model (open_maps works)</span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Actions: Params, Clear Chat, Full Settings */}
+                    <div className="space-y-2 pt-1 border-t border-[#C8CDD3]/15">
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsTopMenuOpen(false);
+                            setIsParamsOpen(true);
+                          }}
+                          className="min-h-[48px] px-3 rounded-xl bg-[#101620] hover:bg-white/5 border border-[#C8CDD3]/20 text-xs text-white flex items-center justify-center gap-1.5"
+                        >
+                          <Settings className="w-4 h-4" style={{ color: accentHex }} />
+                          <span>Params ({responseSpeed})</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsTopMenuOpen(false);
+                            setIsClearDialogOpen(true);
+                          }}
+                          className="min-h-[48px] px-3 rounded-xl bg-[#101620] hover:bg-red-950/35 border border-[#C8CDD3]/20 hover:border-red-500/40 text-xs text-[#C8CDD3] hover:text-red-300 flex items-center justify-center gap-1.5"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                          <span>Clear Chat</span>
+                        </button>
+                      </div>
+
+                      {onOpenSettings && (
+                        <button
+                          type="button"
+                          data-testid="chat-open-full-settings"
+                          onClick={() => {
+                            setIsTopMenuOpen(false);
+                            onOpenSettings('chat');
+                          }}
+                          className="w-full min-h-[48px] px-3 rounded-xl bg-[#101620] border border-[#C8CDD3]/20 hover:bg-white/5 text-xs font-semibold flex items-center justify-center gap-2"
+                          style={{ color: accentHex }}
+                        >
+                          <Sparkles className="w-4 h-4" />
+                          <span>Open full settings</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </>
               )}
             </div>
-          </div>
-
-          {/* Row 2: Quick Toggles + Answered Model Label + Open Full Settings Link */}
-          <div className="flex flex-wrap items-center gap-1.5 pb-1 pt-0.5 w-full text-xs relative z-30 pointer-events-auto">
-            {/* Compact Chat Provider Selector */}
-            <select
-              data-testid="chat-provider-select"
-              value={activeProvider}
-              onChange={(e) => {
-                const nextProv = e.target.value as ProviderId;
-                setActiveChatProvider(nextProv);
-                setOpenRouterLastError(null);
-                setGeminiQuotaExhausted(false);
-              }}
-              aria-label="Chat AI Provider"
-              className="h-7 bg-zinc-900 border border-zinc-700/80 text-[10px] font-bold text-zinc-200 px-1.5 rounded-lg shrink-0 hover:border-zinc-500 transition-colors cursor-pointer"
-            >
-              {(Object.keys(PROVIDER_METADATA) as ProviderId[]).map((pid) => (
-                <option key={pid} value={pid}>
-                  {PROVIDER_METADATA[pid].name.split(' ')[0]}
-                </option>
-              ))}
-            </select>
-
-            {/* Model Picker */}
-            <Select value={selectedModelId} onValueChange={handleModelChange}>
-              <SelectTrigger className="h-7 bg-zinc-900 border-zinc-700/80 text-[10px] font-bold text-zinc-200 tracking-wider w-fit max-w-[165px] px-2 rounded-lg shrink-0 shadow-sm hover:border-zinc-500 transition-colors">
-                <div className="flex items-center gap-1.5 truncate">
-                  <span className={cn(
-                    "w-1.5 h-1.5 rounded-full shrink-0",
-                    activeProvider === 'gemini' ? "bg-purple-400 animate-pulse" :
-                    activeProvider === 'openrouter' ? "bg-rose-400" :
-                    activeProvider === 'openai' ? "bg-emerald-400" :
-                    activeProvider === 'anthropic' ? "bg-amber-400" :
-                    activeProvider === 'custom' ? "bg-blue-400" : "bg-cyan-400"
-                  )} />
-                  <span className="text-[9px] font-extrabold uppercase text-zinc-400 tracking-wider shrink-0">
-                    {activeProviderMeta?.name ? activeProviderMeta.name.split(' ')[0] : activeProvider}:
-                  </span>
-                  <span className="truncate">
-                    {availableChatModels.find(m => m.id === selectedModelId)?.name?.split('(')[0]?.trim() || selectedModelId}
-                  </span>
-                </div>
-              </SelectTrigger>
-              <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100 max-h-80">
-                <div className="px-2 py-1 text-[9px] font-bold text-zinc-400 uppercase tracking-wider border-b border-zinc-800/60 mb-1">
-                  {activeProviderMeta?.name || activeProvider} Models
-                </div>
-                {availableChatModels.map(m => (
-                  <SelectItem key={m.id} value={m.id} className="text-xs">
-                    {m.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-
-            {/* Small label showing the model that actually answered */}
-            <span
-              data-testid="chat-answered-model-label"
-              className="h-7 px-2 rounded-lg bg-zinc-900/80 border border-zinc-800 text-[10px] font-mono text-zinc-400 flex items-center gap-1 shrink-0"
-              title="Model that actually answered the latest turn"
-            >
-              <span>Answered:</span>
-              <span className="text-purple-300 font-semibold truncate max-w-[140px]">
-                {lastAnsweredModel || selectedModelId}
-              </span>
-            </span>
-
-            {/* OpenRouter Free Toggle (disabled/hidden auto-pick in mature mode) + One-Tap Paid Default Fallback */}
-            {activeProvider === 'openrouter' && (
-              <div className="flex flex-wrap items-center gap-1 shrink-0">
-                <label
-                  className={cn(
-                    "flex items-center gap-1 px-1.5 h-7 rounded-lg bg-zinc-900 border border-zinc-800 text-[10px] cursor-pointer",
-                    contentMode === 'mature' ? "text-zinc-500 opacity-60 cursor-not-allowed" : "text-zinc-300"
-                  )}
-                  title={
-                    contentMode === 'mature'
-                      ? 'Auto-pick free model is disabled in 18+ Mature mode (free models may refuse adult content)'
-                      : 'Try free model first'
-                  }
-                >
-                  <input
-                    data-testid="chat-openrouter-try-free"
-                    type="checkbox"
-                    disabled={contentMode === 'mature'}
-                    checked={contentMode !== 'mature' && openRouterSettings.tryFreeFirst}
-                    onChange={(e) => {
-                      const next = saveOpenRouterModelSettings({ tryFreeFirst: e.target.checked });
-                      setOpenRouterSettings(next);
-                    }}
-                    className="rounded border-zinc-700"
-                  />
-                  <span>Try free first</span>
-                </label>
-                {openRouterLastError && (
-                  <button
-                    type="button"
-                    data-testid="chat-openrouter-fallback-paid"
-                    onClick={() => {
-                      const fallbackModel = fallbackToOpenRouterPaidDefault(openRouterLastError);
-                      setOpenRouterSettings(getOpenRouterModelSettings());
-                      setSelectedModelId(fallbackModel);
-                      setActiveProviderModel(fallbackModel);
-                      setOpenRouterLastError(null);
-                      toast.success(`Switched to default paid model: ${fallbackModel}`);
-                    }}
-                    className="h-7 px-2 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-200 text-[10px] font-semibold hover:bg-amber-500/30 transition-colors"
-                  >
-                    Use Paid Default (Dolphin 24B)
-                  </button>
-                )}
-              </div>
-            )}
-
-            {/* Content-Mode Chip */}
-            <div className="flex items-center p-0.5 rounded-lg bg-zinc-900 border border-zinc-800 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  addDebugLog('ChatSelector:Tap', '[ChatSelector:Tap] Content mode button tapped -> sfw');
-                  handleContentModeChange('sfw');
-                }}
-                className={cn(
-                  "px-2 py-0.5 text-[10px] font-semibold rounded transition-all flex items-center gap-1 cursor-pointer touch-manipulation",
-                  contentMode === 'sfw'
-                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
-                    : "text-zinc-400 hover:text-zinc-200"
-                )}
-                title="SFW Mode: Everyday conversational companionship"
-              >
-                <ShieldCheck className="w-2.5 h-2.5 text-emerald-400" />
-                <span>SFW</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  addDebugLog('ChatSelector:Tap', '[ChatSelector:Tap] Content mode button tapped -> mature');
-                  handleContentModeChange('mature');
-                }}
-                className={cn(
-                  "px-2 py-0.5 text-[10px] font-semibold rounded transition-all flex items-center gap-1 cursor-pointer touch-manipulation",
-                  contentMode === 'mature'
-                    ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
-                    : "text-zinc-400 hover:text-zinc-200"
-                )}
-                title="Mature 18+ Mode: Adult conversations, romance, intimacy & consensual roleplay"
-              >
-                <Flame className="w-2.5 h-2.5 text-rose-400" />
-                <span>18+</span>
-              </button>
-            </div>
-
-            {/* Persona Chip */}
-            <button
-              type="button"
-              data-testid="chat-control-persona"
-              onClick={(e) => {
-                e.stopPropagation();
-                setIsTopMenuOpen(false);
-                const msg = `[ChatSelector:Tap] Persona selector tapped (identity=${companionIdentity}, persona=${selectedPersonaId})`;
-                addDebugLog('ChatSelector:Tap', msg);
-                console.log(msg);
-                setIsPersonaModalOpen(true);
-              }}
-              className="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 active:scale-95 text-[11px] text-zinc-200 flex items-center gap-1 shrink-0 cursor-pointer pointer-events-auto touch-manipulation relative z-30"
-              title="Manage Companion Identity & Persona"
-            >
-              <span>{IDENTITIES[companionIdentity]?.avatar || '👩'}</span>
-              <span className="font-semibold text-indigo-300">{IDENTITIES[companionIdentity]?.name || 'Sierra'}</span>
-              <span className="text-zinc-400 text-[10px]">({UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || selectedPersonaId})</span>
-            </button>
-
-            {/* Chat Voice / Accent / Tone Chip */}
-            <button
-              type="button"
-              data-testid="chat-control-voice"
-              onClick={(e) => {
-                e.stopPropagation();
-                setIsTopMenuOpen(false);
-                const msg = `[ChatSelector:Tap] Voice/Accent/Tone selector tapped (voice=${chatVoiceId}, accent=${chatAccent}, tone=${chatTone})`;
-                addDebugLog('ChatSelector:Tap', msg);
-                console.log(msg);
-                setIsChatVoiceModalOpen(true);
-              }}
-              className="h-7 px-2 rounded-lg bg-zinc-900 border border-indigo-500/30 hover:border-indigo-500/60 active:scale-95 text-[11px] text-indigo-300 flex items-center gap-1 shrink-0 cursor-pointer pointer-events-auto touch-manipulation relative z-30"
-              title="Configure Text Chat Voice, Accent & Tone"
-            >
-              <Volume2 className="w-3 h-3 text-indigo-400" />
-              <span>
-                Voice: {OPEN_VOICE_POOL.find(v => v.id === chatVoiceId)?.name || chatVoiceId}
-                {chatAccent && chatAccent !== 'Default' ? ` • ${chatAccent}` : ''}
-                {chatTone && chatTone !== 'Default' ? ` • ${chatTone}` : ''}
-              </span>
-            </button>
-
-            {/* TTS Chip */}
-            <button
-              type="button"
-              data-testid="chat-control-tts"
-              onClick={(e) => {
-                e.stopPropagation();
-                const next = !isChatSpeechActive;
-                addDebugLog('ChatSelector:Tap', `[ChatSelector:Tap] TTS toggle tapped -> ${next ? 'ON' : 'MUTED'}`);
-                setIsChatSpeechActive(next);
-                setChatSpeechEnabled(next);
-                if (!next) {
-                  stopSpeaking('User muted TTS chip');
-                }
-                toast.success(next ? "Voice enabled" : "Voice muted");
-              }}
-              className={cn(
-                "px-2 h-7 rounded-lg border text-[10px] flex items-center gap-1 shrink-0",
-                isChatSpeechActive ? "text-indigo-400 bg-indigo-500/10 border-indigo-500/30" : "text-zinc-400 border-zinc-800"
-              )}
-              title="Automatically speak assistant replies aloud in Text Chat"
-            >
-              {isChatSpeechActive ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-              <span>{isChatSpeechActive ? "TTS On" : "TTS Off"}</span>
-            </button>
-
-            {/* Search Grounding Chip */}
-            <div
-              className="flex items-center gap-1.5 px-2 h-7 rounded-lg bg-zinc-900/60 border border-zinc-800 shrink-0"
-              title="Grounds replies with live Google Search web results (Gemini models)"
-            >
-              <Search className={cn("w-3 h-3", useSearch ? "text-blue-400" : "text-zinc-500")} />
-              <span className="text-[10px] text-zinc-300 font-medium">Search</span>
-              <Switch size="sm" checked={useSearch} onCheckedChange={setUseSearch} className="scale-75 data-checked:bg-blue-500" />
-            </div>
-
-            {/* Maps Grounding Chip (Chat Places lookup, separate from open_maps device tool) */}
-            {doesModelSupportMapsGrounding(selectedModelId, activeProvider) ? (
-              <div
-                data-testid="chat-maps-grounding-toggle"
-                className="flex items-center gap-1.5 px-2 h-7 rounded-lg bg-zinc-900/60 border border-zinc-800 shrink-0"
-                title="Look up places in chat answers with Google Maps grounding. Separate from the open_maps device tool, which works regardless of this toggle."
-              >
-                <MapPin className={cn("w-3 h-3", useMaps ? "text-green-400" : "text-zinc-500")} />
-                <span className="text-[10px] text-zinc-300 font-medium">Maps (Chat Places)</span>
-                <Switch size="sm" checked={useMaps} onCheckedChange={setUseMaps} className="scale-75 data-checked:bg-green-500" />
-              </div>
-            ) : (
-              <div
-                data-testid="chat-maps-grounding-unsupported"
-                className="flex items-center gap-1.5 px-2 h-7 rounded-lg bg-zinc-900/40 border border-zinc-800/60 shrink-0 text-[10px] text-zinc-500"
-                title="The selected model does not support Google Maps chat-answer grounding. The open_maps device tool still works regardless."
-              >
-                <MapPin className="w-3 h-3 text-zinc-600" />
-                <span>Maps Places N/A for model (open_maps tool works)</span>
-              </div>
-            )}
-
-            {/* Conversation Context Chip (formerly Single/Multi) */}
-            <Button 
-              variant="ghost" 
-              size="sm" 
-              onClick={() => setIsMultiTurn(!isMultiTurn)}
-              className={cn(
-                "h-7 px-2 text-[10px] font-medium shrink-0 gap-1 rounded-lg border",
-                isMultiTurn
-                  ? "text-purple-300 bg-purple-500/10 border-purple-500/30"
-                  : "text-zinc-400 bg-zinc-900/60 border-zinc-800"
-              )}
-              title="Full Context sends earlier messages in this chat; 1-Turn sends only your latest message statelessly"
-            >
-              {isMultiTurn ? <MessagesSquare className="w-3 h-3" /> : <MessageSquare className="w-3 h-3" />}
-              <span>{isMultiTurn ? "Context: Full" : "Context: 1-Turn"}</span>
-            </Button>
-
-            {/* Clear Chat Chip */}
-            <Button 
-              variant="ghost" 
-              size="sm" 
-              onClick={() => setIsClearDialogOpen(true)}
-              className="h-7 px-2 text-[10px] font-medium text-zinc-400 hover:text-red-400 shrink-0 gap-1 rounded-lg border border-zinc-800 bg-zinc-900/60"
-              title="Clear all messages in the current chat session"
-            >
-              <Trash2 className="w-3 h-3" />
-              <span>Clear</span>
-            </Button>
-
-            {/* Open Full Settings Link */}
-            {onOpenSettings && (
-              <button
-                type="button"
-                data-testid="chat-open-full-settings"
-                onClick={() => onOpenSettings('chat')}
-                className="h-7 px-2 rounded-lg bg-zinc-900/80 border border-purple-500/30 text-[10px] font-semibold text-purple-300 hover:bg-purple-500/15 transition-colors flex items-center gap-1 shrink-0"
-              >
-                <Settings className="w-3 h-3" />
-                <span>Open full settings</span>
-              </button>
-            )}
           </div>
 
           {/* Gemini 429 Quota Exhausted Banner with One-Tap Switch to OpenRouter */}
@@ -2027,7 +2131,7 @@ export default function ChatInterface({
                   setGeminiQuotaExhausted(false);
                   toast.success('Switched Chat provider to OpenRouter');
                 }}
-                className="px-2.5 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/50 text-amber-100 text-[11px] font-bold transition-colors"
+                className="min-h-[40px] px-3 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/50 text-amber-100 text-[11px] font-bold transition-colors"
               >
                 Switch to OpenRouter
               </button>
@@ -2187,70 +2291,109 @@ export default function ChatInterface({
       >
         <div className="space-y-6 pb-20">
           {messages.length === 0 && !isLoading && (
-            <div className="h-full flex flex-col items-center justify-center text-center space-y-6 py-12">
+            <div className="h-full flex flex-col items-center justify-center text-center space-y-5 py-12">
               <div className="space-y-4">
-                <div className="w-16 h-16 rounded-3xl bg-zinc-900 flex items-center justify-center border border-zinc-800 mx-auto shadow-2xl">
-                  <Sparkles className="w-8 h-8 text-purple-400" />
+                <div
+                  className="w-16 h-16 rounded-3xl bg-[#101620] flex items-center justify-center border mx-auto shadow-2xl"
+                  style={{
+                    borderColor: `rgba(${accentRgb}, 0.4)`,
+                    boxShadow: `0 0 28px rgba(${accentRgb}, 0.18)`,
+                  }}
+                >
+                  <span className="text-2xl">{IDENTITIES[companionIdentity]?.avatar || '👩'}</span>
                 </div>
                 <div>
-                  <h3 className="text-2xl font-bold tracking-tight">Welcome to OmniAgent</h3>
-                  <p className="text-sm text-zinc-500 max-w-xs mx-auto mt-2">
-                    The most powerful AI collective ever built. How can I assist your brilliance today?
+                  <h3 className="text-2xl font-display font-bold tracking-tight text-white">
+                    Chat with {IDENTITIES[companionIdentity]?.name || 'Sierra'}
+                  </h3>
+                  <p className="text-sm text-[#C8CDD3]/70 max-w-xs mx-auto mt-2">
+                    {UNIFIED_PERSONAS[selectedPersonaId as PersonaId]?.name || 'Confident'} persona ready. Ask anything below.
                   </p>
                 </div>
               </div>
             </div>
           )}
-          
+
           <AnimatePresence initial={false}>
-            {messages.filter(m => !(isLoading && streamingContent && m.role === 'model' && m.content === "")).map((msg) => (
-              <motion.div
-                key={msg.id}
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                className={cn(
-                  "flex gap-4 max-w-[85%]",
-                  msg.role === 'user' ? "ml-auto flex-row-reverse" : ""
-                )}
-              >
-                <div className={cn(
-                  "w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border transition-transform hover:scale-110 duration-300",
-                  msg.role === 'user' ? "bg-zinc-800 border-zinc-700 shadow-lg" : "bg-purple-600/20 border-purple-500/30 shadow-[0_0_15px_rgba(168,85,247,0.2)]"
-                )}>
-                  {msg.role === 'user' ? <User className="w-5 h-5 text-zinc-300" /> : <Bot className="w-5 h-5 text-purple-400" />}
-                </div>
-                <div className="flex flex-col gap-1 flex-1 min-w-0">
-                  <div className={cn(
-                    "flex items-center gap-2 px-1",
-                    msg.role === 'user' ? "flex-row-reverse" : ""
-                  )}>
-                    <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest">
-                      {msg.role === 'user' ? 'You' : 'OmniAgent'}
-                    </span>
-                    <span className="text-[10px] text-zinc-600">
-                      {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                    </span>
-                  </div>
-                  <div className={cn(
-                    "space-y-2 p-5 rounded-2xl relative group/msg",
-                    msg.role === 'user' ? "bg-zinc-800 text-zinc-100" : "bg-zinc-900 border border-zinc-800/50 shadow-xl"
-                  )}>
-                    {msg.videoUrl && (
-                      <div className="mb-4 rounded-xl overflow-hidden border border-zinc-800 bg-black">
-                        <video src={msg.videoUrl} controls className="w-full h-auto" />
-                      </div>
-                    )}
-                    {msg.role === 'model' && msg.modelName && (
-                    <div className="flex items-center gap-2 mb-3">
-                      <div
-                        data-testid="chat-bubble-answered-model"
-                        className="px-2 py-0.5 rounded-full bg-purple-500/10 border border-purple-500/20 text-[9px] font-bold text-purple-400 uppercase tracking-widest"
-                      >
-                        Answered by: {msg.modelName}
-                      </div>
-                      <div className="h-px flex-1 bg-zinc-800/50" />
-                    </div>
+            {messages
+              .filter((m) => !(isLoading && streamingContent && m.role === 'model' && m.content === ''))
+              .map((msg) => (
+                <motion.div
+                  key={msg.id}
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className={cn(
+                    'flex gap-3 sm:gap-4 max-w-[90%] sm:max-w-[85%]',
+                    msg.role === 'user' ? 'ml-auto flex-row-reverse' : ''
                   )}
+                >
+                  <div
+                    className={cn(
+                      'w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border',
+                      msg.role === 'user' ? 'bg-[#101620] border-[#C8CDD3]/25' : 'bg-[#101620]'
+                    )}
+                    style={
+                      msg.role === 'model'
+                        ? {
+                            borderColor: `rgba(${accentRgb}, 0.45)`,
+                            boxShadow: `0 0 14px rgba(${accentRgb}, 0.18)`,
+                          }
+                        : undefined
+                    }
+                  >
+                    {msg.role === 'user' ? (
+                      <User className="w-5 h-5 text-[#C8CDD3]" />
+                    ) : (
+                      <Bot className="w-5 h-5" style={{ color: accentHex }} />
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-1 flex-1 min-w-0">
+                    <div
+                      className={cn(
+                        'flex items-center gap-2 px-1',
+                        msg.role === 'user' ? 'flex-row-reverse' : ''
+                      )}
+                    >
+                      <span className="text-[10px] font-bold text-[#C8CDD3]/70 uppercase tracking-widest">
+                        {msg.role === 'user' ? 'You' : IDENTITIES[companionIdentity]?.name || 'Sierra'}
+                      </span>
+                      <span className="text-[10px] text-[#C8CDD3]/45">
+                        {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </span>
+                    </div>
+                    <div
+                      className={cn(
+                        'space-y-2 p-4 sm:p-5 rounded-2xl relative group/msg border shadow-lg',
+                        msg.role === 'user'
+                          ? 'text-slate-100 rounded-tr-sm'
+                          : 'bg-[#101620] text-slate-100 border-[#C8CDD3]/20 rounded-tl-sm'
+                      )}
+                      style={
+                        msg.role === 'user'
+                          ? {
+                              backgroundColor: `rgba(${accentRgb}, 0.13)`,
+                              borderColor: `rgba(${accentRgb}, 0.38)`,
+                            }
+                          : undefined
+                      }
+                    >
+                      {msg.videoUrl && (
+                        <div className="mb-4 rounded-xl overflow-hidden border border-[#C8CDD3]/20 bg-black">
+                          <video src={msg.videoUrl} controls className="w-full h-auto" />
+                        </div>
+                      )}
+                      {msg.role === 'model' && msg.modelName && (
+                        <div className="flex items-center gap-2 mb-3">
+                          <div
+                            data-testid="chat-bubble-answered-model"
+                            className="px-2.5 py-0.5 rounded-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-[9px] font-bold uppercase tracking-widest"
+                            style={{ color: accentHex }}
+                          >
+                            Answered by: {msg.modelName}
+                          </div>
+                          <div className="h-px flex-1 bg-[#C8CDD3]/10" />
+                        </div>
+                      )}
                   {msg.attachments && msg.attachments.length > 0 && (
                     <div className="flex flex-wrap gap-2 mb-2">
                       {msg.attachments.map((att, i) => {
@@ -2520,10 +2663,10 @@ export default function ChatInterface({
         </div>
       </div>
 
-      <div className="p-4 bg-gradient-to-t from-zinc-950 via-zinc-950 to-transparent shrink-0 z-10">
+      <div className="p-3 sm:p-4 bg-gradient-to-t from-[#0A0E14] via-[#0A0E14] to-transparent shrink-0 z-10">
         <div className="relative max-w-4xl mx-auto">
           {attachments.length > 0 && (
-            <div className="flex flex-wrap gap-2 mb-2 p-2 bg-zinc-900/50 border border-zinc-800 rounded-xl">
+            <div className="flex flex-wrap gap-2 mb-2 p-2 bg-[#101620] border border-[#C8CDD3]/20 rounded-xl">
               {attachments.map((att, i) => {
                 const isImage = att.type.startsWith('image/');
                 const isVideo = att.type.startsWith('video/');
@@ -2531,29 +2674,31 @@ export default function ChatInterface({
                 const isPDF = att.type === 'application/pdf';
 
                 return (
-                  <div key={i} className="relative group w-16 h-16 rounded-lg overflow-hidden border border-zinc-700 shrink-0 bg-zinc-800">
+                  <div key={i} className="relative group w-16 h-16 rounded-lg overflow-hidden border border-[#C8CDD3]/25 shrink-0 bg-[#0A0E14]">
                     {isImage ? (
                       <img src={att.preview} alt="Preview" className="w-full h-full object-cover" />
                     ) : isVideo ? (
                       <div className="w-full h-full flex items-center justify-center">
-                        <Video className="w-6 h-6 text-blue-400" />
+                        <Video className="w-6 h-6 text-cyan-400" />
                       </div>
                     ) : isAudio ? (
                       <div className="w-full h-full flex items-center justify-center">
-                        <Mic className="w-6 h-6 text-green-400" />
+                        <Mic className="w-6 h-6 text-emerald-400" />
                       </div>
                     ) : (
                       <div className="w-full h-full flex items-center justify-center">
-                        {isPDF ? <FileIcon className="w-6 h-6 text-red-400" /> : <FileIcon className="w-6 h-6 text-zinc-500" />}
+                        {isPDF ? <FileIcon className="w-6 h-6 text-red-400" /> : <FileIcon className="w-6 h-6 text-[#C8CDD3]/60" />}
                       </div>
                     )}
-                    <button 
+                    <button
+                      type="button"
                       onClick={() => removeAttachment(i)}
-                      className="absolute top-0.5 right-0.5 text-red-500 bg-black/50 rounded-full hover:text-red-400 transition-colors z-10"
+                      className="absolute top-0.5 right-0.5 text-red-500 bg-black/60 rounded-full hover:text-red-400 transition-colors z-10"
+                      aria-label="Remove attachment"
                     >
                       <XCircle className="w-4 h-4" />
                     </button>
-                    <div className="absolute bottom-0 left-0 right-0 bg-black/60 text-[8px] text-white truncate px-1 py-0.5">
+                    <div className="absolute bottom-0 left-0 right-0 bg-black/70 text-[8px] text-white truncate px-1 py-0.5">
                       {att.file.name}
                     </div>
                   </div>
@@ -2561,89 +2706,44 @@ export default function ChatInterface({
               })}
             </div>
           )}
-          <div className="absolute -top-12 left-0 right-0 flex justify-center gap-2 pointer-events-none">
-            <AnimatePresence>
-              {input.trim() && (
-                <>
-                  <motion.div
-                    initial={{ opacity: 0, y: 10, scale: 0.9 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: 10, scale: 0.9 }}
-                    className="pointer-events-auto"
-                  >
-                    <Button
-                      onClick={openImageModal}
-                      variant="secondary"
-                      size="sm"
-                      className="h-8 rounded-full bg-zinc-900/80 backdrop-blur-md border border-zinc-800 text-[10px] font-bold uppercase tracking-widest gap-2 hover:bg-zinc-800 hover:border-purple-500/50 transition-all shadow-xl"
-                    >
-                      <ImageIcon className="w-3 h-3 text-purple-400" />
-                      Generate Image
-                    </Button>
-                  </motion.div>
-                  <motion.div
-                    initial={{ opacity: 0, y: 10, scale: 0.9 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: 10, scale: 0.9 }}
-                    transition={{ delay: 0.05 }}
-                    className="pointer-events-auto"
-                  >
-                    <Button
-                      onClick={openVideoModal}
-                      variant="secondary"
-                      size="sm"
-                      className="h-8 rounded-full bg-zinc-900/80 backdrop-blur-md border border-zinc-800 text-[10px] font-bold uppercase tracking-widest gap-2 hover:bg-zinc-800 hover:border-blue-400/50 transition-all shadow-xl"
-                    >
-                      <Video className="w-3 h-3 text-blue-400" />
-                      Generate Video
-                    </Button>
-                  </motion.div>
-                </>
-              )}
-            </AnimatePresence>
-          </div>
-          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-2 shadow-2xl focus-within:border-purple-500/50 transition-all">
-            <div className="flex items-end gap-2">
+
+          <div
+            className="bg-[#101620] border border-[#C8CDD3]/25 rounded-2xl p-2 shadow-2xl transition-all"
+            style={{
+              boxShadow: `0 0 24px rgba(${accentRgb}, 0.08)`,
+            }}
+          >
+            <div className="flex items-end gap-1.5">
               <div className="flex items-center shrink-0">
-                <input 
-                  type="file" 
-                  ref={fileInputRef} 
-                  onChange={handleFileChange} 
-                  className="hidden" 
+                <input
+                  type="file"
+                  ref={fileInputRef}
+                  onChange={handleFileChange}
+                  className="hidden"
                   multiple
                   accept="image/*,video/*,audio/*,application/pdf,text/*,.csv,.json"
                 />
-                <Button 
-                  variant="ghost" 
-                  size="icon" 
+                <Button
+                  variant="ghost"
+                  size="icon"
                   onClick={handleFileClick}
-                  className="text-zinc-500 hover:text-zinc-300"
+                  className="min-h-[48px] min-w-[48px] text-[#C8CDD3]/75 hover:text-white rounded-xl"
+                  aria-label="Attach file"
                 >
                   <Paperclip className="w-5 h-5" />
                 </Button>
-                <Button 
-                  variant="ghost" 
-                  size="icon" 
+                <Button
+                  variant="ghost"
+                  size="icon"
                   onClick={toggleListening}
                   className={cn(
-                    "transition-all duration-300 relative",
-                    isListening ? "text-red-500 bg-red-500/10" : "text-zinc-500 hover:text-zinc-300"
+                    'min-h-[48px] min-w-[48px] transition-all duration-300 relative rounded-xl',
+                    isListening ? 'text-red-400 bg-red-500/15' : 'text-[#C8CDD3]/75 hover:text-white'
                   )}
-                  title={isListening ? "Stop Recording" : "Voice Input"}
+                  title={isListening ? 'Stop Recording' : 'Voice Input'}
+                  aria-label={isListening ? 'Stop Recording' : 'Voice Input'}
                 >
-                  {isListening && (
-                    <motion.div
-                      className="absolute inset-0 rounded-full bg-red-500/20"
-                      animate={{ scale: [1, 1.5, 1], opacity: [0.5, 0, 0.5] }}
-                      transition={{ duration: 1.5, repeat: Infinity, ease: "easeInOut" }}
-                    />
-                  )}
-                  <motion.div
-                    animate={isListening ? { scale: [1, 1.1, 1] } : { scale: 1 }}
-                    transition={isListening ? { duration: 1.5, repeat: Infinity } : {}}
-                  >
-                    {isListening ? <Mic className="w-5 h-5 animate-pulse" /> : <Mic className="w-5 h-5" />}
-                  </motion.div>
+                  <Mic className={cn('w-5 h-5', isListening && 'animate-pulse')} />
                 </Button>
               </div>
               <textarea
@@ -2655,36 +2755,34 @@ export default function ChatInterface({
                     handleSend();
                   }
                 }}
-                placeholder={isListening ? "Listening to you..." : "Message Sierra..."}
-                className="flex-1 bg-transparent border-none focus:ring-0 resize-none py-3 px-2 text-sm max-h-32 min-h-[44px]"
+                placeholder={
+                  isListening
+                    ? 'Listening to you...'
+                    : `Message ${IDENTITIES[companionIdentity]?.name || 'Sierra'}...`
+                }
+                className="flex-1 bg-transparent border-none focus:outline-none focus:ring-0 resize-none py-3 px-2 text-sm text-white placeholder:text-[#C8CDD3]/45 max-h-32 min-h-[48px]"
                 rows={1}
               />
               {isListening && interimTranscript && (
-                <div className="absolute left-12 right-12 bottom-full mb-2 p-3 bg-zinc-900/90 backdrop-blur-xl border border-purple-500/30 rounded-xl shadow-2xl animate-in fade-in slide-in-from-bottom-2">
-                  <div className="flex items-center gap-3">
-                    <div className="flex gap-1">
-                      {[0, 1, 2].map(i => (
-                        <motion.div
-                          key={i}
-                          className="w-1 h-3 bg-purple-500 rounded-full"
-                          animate={{ height: [4, 12, 4] }}
-                          transition={{ duration: 0.5, repeat: Infinity, delay: i * 0.1 }}
-                        />
-                      ))}
-                    </div>
-                    <p className="text-xs text-zinc-300 italic truncate">
-                      {interimTranscript}
-                    </p>
-                  </div>
+                <div
+                  className="absolute left-4 right-4 bottom-full mb-2 p-3 bg-[#101620]/95 backdrop-blur-xl border rounded-xl shadow-2xl"
+                  style={{ borderColor: `rgba(${accentRgb}, 0.4)` }}
+                >
+                  <p className="text-xs text-[#C8CDD3] italic truncate">{interimTranscript}</p>
                 </div>
               )}
-              <div className="flex flex-col items-center gap-1 mb-1">
+              <div className="flex flex-col items-end gap-1 shrink-0">
                 {input.length > 0 && (
-                  <span className={cn(
-                    "text-[9px] font-bold transition-colors",
-                    input.length > MAX_MESSAGE_LENGTH ? "text-red-500" : 
-                    input.length > MAX_MESSAGE_LENGTH * 0.9 ? "text-amber-500" : "text-zinc-600"
-                  )}>
+                  <span
+                    className={cn(
+                      'text-[9px] font-bold transition-colors px-1',
+                      input.length > MAX_MESSAGE_LENGTH
+                        ? 'text-red-500'
+                        : input.length > MAX_MESSAGE_LENGTH * 0.9
+                          ? 'text-amber-500'
+                          : 'text-[#C8CDD3]/50'
+                    )}
+                  >
                     {input.length}/{MAX_MESSAGE_LENGTH}
                   </span>
                 )}
@@ -2694,36 +2792,24 @@ export default function ChatInterface({
                       onClick={() => stopSpeaking('User pressed Stop button')}
                       variant="destructive"
                       size="sm"
-                      className="h-8 px-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs gap-1.5 shadow-lg shadow-rose-600/30 animate-pulse"
+                      className="min-h-[48px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs gap-1.5 shadow-lg"
                       title="Stop speaking"
                     >
                       <Square className="w-3.5 h-3.5 fill-current" />
                       <span>Stop</span>
                     </Button>
                   )}
-                  <Button 
-                    onClick={openImageModal}
-                    variant="ghost"
-                    size="icon"
-                    className="text-zinc-500 hover:text-purple-400 transition-colors"
-                    title="Generate Image"
-                  >
-                    <ImageIcon className="w-5 h-5" />
-                  </Button>
-                  <Button 
-                    onClick={openVideoModal}
-                    variant="ghost"
-                    size="icon"
-                    className="text-zinc-500 hover:text-blue-400 transition-colors"
-                    title="Generate Video"
-                  >
-                    <Video className="w-5 h-5" />
-                  </Button>
-                  <Button 
+                  <Button
                     onClick={handleSend}
                     disabled={(!input.trim() && attachments.length === 0) || isLoading || input.length > MAX_MESSAGE_LENGTH}
-                    size="icon" 
-                    className="bg-purple-600 hover:bg-purple-500 text-white rounded-xl shrink-0 transition-all active:scale-95"
+                    size="icon"
+                    data-testid="chat-send-button"
+                    className="min-h-[48px] min-w-[48px] text-[#0A0E14] font-bold rounded-xl shrink-0 transition-all active:scale-95 disabled:opacity-40"
+                    style={{
+                      backgroundColor: accentHex,
+                      boxShadow: `0 0 18px rgba(${accentRgb}, 0.35)`,
+                    }}
+                    aria-label="Send message"
                   >
                     <Send className="w-4 h-4" />
                   </Button>
@@ -2731,9 +2817,6 @@ export default function ChatInterface({
               </div>
             </div>
           </div>
-          <p className="text-[10px] text-center text-zinc-600 mt-3 uppercase tracking-[0.2em]">
-            OmniAgent can make mistakes. Verify important info.
-          </p>
         </div>
       </div>
     </div>
@@ -3018,6 +3101,7 @@ export default function ChatInterface({
         onChanged={(newId, newPId) => {
           setCompanionIdentity(newId);
           setSelectedPersonaId(newPId);
+          notifyIdentityChanged(newId);
           const updatedChatCfg = getChatVoiceConfig(newPId, newId);
           setChatVoiceId(updatedChatCfg.voiceId);
           setChatAccent(updatedChatCfg.accent || 'Default');
@@ -3033,6 +3117,7 @@ export default function ChatInterface({
         onChanged={(newId, newPId, newVId) => {
           setCompanionIdentity(newId);
           setSelectedPersonaId(newPId);
+          notifyIdentityChanged(newId);
           const updatedChatCfg = getChatVoiceConfig(newPId, newId);
           setChatVoiceId(newVId || updatedChatCfg.voiceId);
           setChatAccent(updatedChatCfg.accent || 'Default');

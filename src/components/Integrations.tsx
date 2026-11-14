@@ -4,8 +4,14 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from './ui/
 import { Database, CheckCircle2, XCircle, ExternalLink, Loader2, RefreshCw, Share2 as GithubIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { createClient } from '@supabase/supabase-js';
+import { useActiveIdentityAccent } from '../lib/themeStore';
 
-export default function Integrations() {
+interface IntegrationsProps {
+  embedded?: boolean;
+}
+
+export default function Integrations({ embedded = false }: IntegrationsProps = {}) {
+  const { accentHex, accentRgb } = useActiveIdentityAccent();
   const [githubUser, setGithubUser] = useState<any>(null);
   const [isGithubLoading, setIsGithubLoading] = useState(false);
   const [supabaseConfig, setSupabaseConfig] = useState<{ url: string; anonKey: string } | null>(null);
@@ -41,7 +47,7 @@ export default function Integrations() {
         setSupabaseConfig(data);
         // Test connection
         const supabase = createClient(data.url, data.anonKey);
-        const { error } = await supabase.from('_test_connection').select('*').limit(1);
+        await supabase.from('_test_connection').select('*').limit(1);
         // We don't care if the table exists, just if the client initializes and can reach the server
         setIsSupabaseConnected(true);
       }
@@ -90,186 +96,205 @@ export default function Integrations() {
     }
   };
 
-  return (
-    <div className="flex-1 p-6 overflow-y-auto bg-zinc-950">
-      <div className="max-w-4xl mx-auto space-y-8">
-        <header className="space-y-2">
-          <h1 className="text-3xl font-bold tracking-tight bg-gradient-to-r from-white to-zinc-500 bg-clip-text text-transparent">
-            External Integrations
-          </h1>
-          <p className="text-zinc-400">Connect OmniAgent to your favorite 3rd party services.</p>
-        </header>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          {/* GitHub Integration */}
-          <Card className="bg-zinc-900 border-zinc-800 shadow-xl overflow-hidden">
-            <CardHeader className="border-b border-zinc-800 bg-zinc-900/50">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-lg bg-zinc-950 border border-zinc-800">
-                    <GithubIcon className="w-5 h-5 text-white" />
-                  </div>
-                  <div>
-                    <CardTitle className="text-lg">GitHub</CardTitle>
-                    <CardDescription className="text-xs">Code & Repositories</CardDescription>
-                  </div>
+  const cardsContent = (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        {/* GitHub Integration */}
+        <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 overflow-hidden">
+          <CardHeader className="border-b border-[#C8CDD3]/12 bg-[#0A0E14]/60">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-3">
+                <div
+                  className="p-2.5 rounded-xl bg-[#0A0E14] border border-[#C8CDD3]/20"
+                  style={{ boxShadow: `0 0 12px rgba(${accentRgb}, 0.14)` }}
+                >
+                  <GithubIcon className="w-5 h-5" style={{ color: accentHex }} />
                 </div>
-                {githubUser ? (
-                  <div className="flex items-center gap-1 text-[10px] font-bold text-green-400 uppercase tracking-widest bg-green-400/10 px-2 py-1 rounded-full">
-                    <CheckCircle2 className="w-3 h-3" /> Connected
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1 text-[10px] font-bold text-zinc-500 uppercase tracking-widest bg-zinc-800 px-2 py-1 rounded-full">
-                    <XCircle className="w-3 h-3" /> Disconnected
-                  </div>
-                )}
+                <div>
+                  <CardTitle className="text-lg font-display text-white">GitHub</CardTitle>
+                  <CardDescription className="text-xs text-[#C8CDD3]/70">Code &amp; Repositories</CardDescription>
+                </div>
               </div>
-            </CardHeader>
-            <CardContent className="p-6 space-y-4">
-              {isGithubLoading ? (
-                <div className="flex items-center justify-center py-8">
-                  <Loader2 className="w-8 h-8 animate-spin text-zinc-700" />
-                </div>
-              ) : githubUser ? (
-                <div className="space-y-4">
-                  <div className="flex items-center gap-4 p-3 rounded-xl bg-zinc-950 border border-zinc-800">
-                    <img src={githubUser.avatar_url} alt={githubUser.login} className="w-12 h-12 rounded-full border border-zinc-800" />
-                    <div>
-                      <p className="font-bold text-zinc-200">{githubUser.name || githubUser.login}</p>
-                      <p className="text-xs text-zinc-500">@{githubUser.login}</p>
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div className="p-3 rounded-xl bg-zinc-950 border border-zinc-800 text-center">
-                      <p className="text-xs text-zinc-500 uppercase tracking-widest font-bold">Repos</p>
-                      <p className="text-xl font-bold text-zinc-200">{githubUser.public_repos}</p>
-                    </div>
-                    <div className="p-3 rounded-xl bg-zinc-950 border border-zinc-800 text-center">
-                      <p className="text-xs text-zinc-500 uppercase tracking-widest font-bold">Followers</p>
-                      <p className="text-xl font-bold text-zinc-200">{githubUser.followers}</p>
-                    </div>
-                  </div>
-                  <Button 
-                    variant="outline" 
-                    className="w-full border-zinc-800 text-zinc-400 hover:bg-zinc-800 hover:text-red-400 transition-colors"
-                    onClick={handleDisconnectGithub}
-                  >
-                    Disconnect GitHub
-                  </Button>
+              {githubUser ? (
+                <div className="flex items-center gap-1 text-[10px] font-bold text-emerald-400 uppercase tracking-widest bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 rounded-full">
+                  <CheckCircle2 className="w-3 h-3" /> Connected
                 </div>
               ) : (
-                <div className="space-y-4">
-                  <p className="text-sm text-zinc-500">
-                    Connect your GitHub account to allow OmniAgent to interact with your repositories, create gists, and manage issues.
-                  </p>
-                  <Button 
-                    className="w-full bg-white text-black hover:bg-zinc-200 font-bold gap-2"
-                    onClick={handleConnectGithub}
-                  >
-                    <GithubIcon className="w-4 h-4" /> Connect GitHub
-                  </Button>
+                <div className="flex items-center gap-1 text-[10px] font-bold text-[#C8CDD3]/65 uppercase tracking-widest bg-[#151D2B] border border-[#C8CDD3]/15 px-2.5 py-1 rounded-full">
+                  <XCircle className="w-3 h-3" /> Disconnected
                 </div>
               )}
-            </CardContent>
-          </Card>
-
-          {/* Supabase Integration */}
-          <Card className="bg-zinc-900 border-zinc-800 shadow-xl overflow-hidden">
-            <CardHeader className="border-b border-zinc-800 bg-zinc-900/50">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-lg bg-zinc-950 border border-zinc-800">
-                    <Database className="w-5 h-5 text-green-400" />
-                  </div>
-                  <div>
-                    <CardTitle className="text-lg">Supabase</CardTitle>
-                    <CardDescription className="text-xs">Database & Storage</CardDescription>
-                  </div>
-                </div>
-                {isSupabaseConnected ? (
-                  <div className="flex items-center gap-1 text-[10px] font-bold text-green-400 uppercase tracking-widest bg-green-400/10 px-2 py-1 rounded-full">
-                    <CheckCircle2 className="w-3 h-3" /> Active
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1 text-[10px] font-bold text-zinc-500 uppercase tracking-widest bg-zinc-800 px-2 py-1 rounded-full">
-                    <XCircle className="w-3 h-3" /> Inactive
-                  </div>
-                )}
-              </div>
-            </CardHeader>
-            <CardContent className="p-6 space-y-4">
-              {supabaseConfig ? (
-                <div className="space-y-4">
-                  <div className="space-y-2">
-                    <label className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest">Project URL</label>
-                    <div className="p-3 rounded-xl bg-zinc-950 border border-zinc-800 text-xs font-mono text-zinc-400 truncate">
-                      {supabaseConfig.url}
-                    </div>
-                  </div>
-                  <div className="p-4 rounded-xl bg-green-400/5 border border-green-400/10">
-                    <p className="text-sm text-zinc-300 flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 text-green-400" />
-                      Supabase connection established.
-                    </p>
-                    <p className="text-xs text-zinc-500 mt-2">
-                      OmniAgent can now sync your chat history and media to your Supabase project.
-                    </p>
-                  </div>
-                  <Button 
-                    variant="outline" 
-                    className="w-full border-zinc-800 text-zinc-400 hover:bg-zinc-800 gap-2"
-                    onClick={fetchSupabaseConfig}
-                  >
-                    <RefreshCw className="w-4 h-4" /> Refresh Connection
-                  </Button>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  <p className="text-sm text-zinc-500">
-                    To connect Supabase, you must set the <code className="text-zinc-300">SUPABASE_URL</code> and <code className="text-zinc-300">SUPABASE_ANON_KEY</code> environment variables in the AI Studio settings.
-                  </p>
-                  <Button 
-                    variant="outline" 
-                    className="w-full border-zinc-800 text-zinc-400 hover:bg-zinc-800 gap-2"
-                    onClick={() => window.open('https://supabase.com/dashboard', '_blank')}
-                  >
-                    <ExternalLink className="w-4 h-4" /> Open Supabase Dashboard
-                  </Button>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </div>
-
-        <Card className="bg-zinc-900 border-zinc-800 shadow-xl">
-          <CardHeader>
-            <CardTitle className="text-lg">Integration Status</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-4">
-              <div className="flex items-center justify-between p-4 rounded-xl bg-zinc-950 border border-zinc-800">
-                <div className="flex items-center gap-3">
-                  <GithubIcon className="w-5 h-5 text-zinc-400" />
-                  <div>
-                    <p className="text-sm font-bold text-zinc-200">GitHub API</p>
-                    <p className="text-xs text-zinc-500">Operational</p>
-                  </div>
-                </div>
-                <div className="w-2 h-2 rounded-full bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.5)]" />
-              </div>
-              <div className="flex items-center justify-between p-4 rounded-xl bg-zinc-950 border border-zinc-800">
-                <div className="flex items-center gap-3">
-                  <Database className="w-5 h-5 text-zinc-400" />
-                  <div>
-                    <p className="text-sm font-bold text-zinc-200">Supabase Realtime</p>
-                    <p className="text-xs text-zinc-500">Operational</p>
-                  </div>
-                </div>
-                <div className="w-2 h-2 rounded-full bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.5)]" />
-              </div>
             </div>
+          </CardHeader>
+          <CardContent className="p-6 space-y-4">
+            {isGithubLoading ? (
+              <div className="flex items-center justify-center py-8">
+                <Loader2 className="w-8 h-8 animate-spin" style={{ color: accentHex }} />
+              </div>
+            ) : githubUser ? (
+              <div className="space-y-4">
+                <div className="flex items-center gap-4 p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15">
+                  <img src={githubUser.avatar_url} alt={githubUser.login} className="w-12 h-12 rounded-full border border-[#C8CDD3]/25" />
+                  <div>
+                    <p className="font-bold text-white">{githubUser.name || githubUser.login}</p>
+                    <p className="text-xs text-[#C8CDD3]/65">@{githubUser.login}</p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 text-center">
+                    <p className="text-xs text-[#C8CDD3]/65 uppercase tracking-widest font-bold">Repos</p>
+                    <p className="text-xl font-bold text-white">{githubUser.public_repos}</p>
+                  </div>
+                  <div className="p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 text-center">
+                    <p className="text-xs text-[#C8CDD3]/65 uppercase tracking-widest font-bold">Followers</p>
+                    <p className="text-xl font-bold text-white">{githubUser.followers}</p>
+                  </div>
+                </div>
+                <Button
+                  variant="outline"
+                  className="w-full min-h-[48px] border-[#C8CDD3]/20 text-[#C8CDD3] hover:bg-red-950/30 hover:text-red-300 rounded-xl transition-colors"
+                  onClick={handleDisconnectGithub}
+                >
+                  Disconnect GitHub
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <p className="text-sm text-[#C8CDD3]/75 leading-relaxed">
+                  Connect your GitHub account to allow OmniAgent to interact with your repositories, create gists, and manage issues.
+                </p>
+                <Button
+                  className="w-full min-h-[48px] font-bold gap-2 rounded-xl text-[#0A0E14] transition-all"
+                  style={{
+                    backgroundColor: accentHex,
+                    boxShadow: `0 0 18px rgba(${accentRgb}, 0.3)`,
+                  }}
+                  onClick={handleConnectGithub}
+                >
+                  <GithubIcon className="w-4 h-4" /> Connect GitHub
+                </Button>
+              </div>
+            )}
           </CardContent>
         </Card>
+
+        {/* Supabase Integration */}
+        <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 overflow-hidden">
+          <CardHeader className="border-b border-[#C8CDD3]/12 bg-[#0A0E14]/60">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-3">
+                <div
+                  className="p-2.5 rounded-xl bg-[#0A0E14] border border-[#C8CDD3]/20"
+                  style={{ boxShadow: `0 0 12px rgba(${accentRgb}, 0.14)` }}
+                >
+                  <Database className="w-5 h-5 text-emerald-400" />
+                </div>
+                <div>
+                  <CardTitle className="text-lg font-display text-white">Supabase</CardTitle>
+                  <CardDescription className="text-xs text-[#C8CDD3]/70">Database &amp; Storage</CardDescription>
+                </div>
+              </div>
+              {isSupabaseConnected ? (
+                <div className="flex items-center gap-1 text-[10px] font-bold text-emerald-400 uppercase tracking-widest bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 rounded-full">
+                  <CheckCircle2 className="w-3 h-3" /> Active
+                </div>
+              ) : (
+                <div className="flex items-center gap-1 text-[10px] font-bold text-[#C8CDD3]/65 uppercase tracking-widest bg-[#151D2B] border border-[#C8CDD3]/15 px-2.5 py-1 rounded-full">
+                  <XCircle className="w-3 h-3" /> Inactive
+                </div>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent className="p-6 space-y-4">
+            {supabaseConfig ? (
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <label className="text-[10px] font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Project URL</label>
+                  <div className="p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 text-xs font-mono text-[#C8CDD3]/80 truncate">
+                    {supabaseConfig.url}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-emerald-500/5 border border-emerald-500/20">
+                  <p className="text-sm text-white flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                    Supabase connection established.
+                  </p>
+                  <p className="text-xs text-[#C8CDD3]/70 mt-2">
+                    OmniAgent can now sync your chat history and media to your Supabase project.
+                  </p>
+                </div>
+                <Button
+                  variant="outline"
+                  className="w-full min-h-[48px] border-[#C8CDD3]/20 text-[#C8CDD3] hover:bg-[#151D2B] rounded-xl gap-2"
+                  onClick={fetchSupabaseConfig}
+                >
+                  <RefreshCw className="w-4 h-4" /> Refresh Connection
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <p className="text-sm text-[#C8CDD3]/75 leading-relaxed">
+                  To connect Supabase, set <code className="text-white">SUPABASE_URL</code> and <code className="text-white">SUPABASE_ANON_KEY</code> in AI Studio Secrets.
+                </p>
+                <Button
+                  variant="outline"
+                  className="w-full min-h-[48px] border-[#C8CDD3]/20 text-[#C8CDD3] hover:bg-[#151D2B] rounded-xl gap-2"
+                  onClick={() => window.open('https://supabase.com/dashboard', '_blank')}
+                >
+                  <ExternalLink className="w-4 h-4" /> Open Supabase Dashboard
+                </Button>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15">
+        <CardHeader>
+          <CardTitle className="text-lg font-display text-white">Cloud Integration Status</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="flex items-center justify-between p-4 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15">
+              <div className="flex items-center gap-3">
+                <GithubIcon className="w-5 h-5 text-[#C8CDD3]" />
+                <div>
+                  <p className="text-sm font-bold text-white">GitHub API</p>
+                  <p className="text-xs text-[#C8CDD3]/65">Operational</p>
+                </div>
+              </div>
+              <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]" />
+            </div>
+            <div className="flex items-center justify-between p-4 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15">
+              <div className="flex items-center gap-3">
+                <Database className="w-5 h-5 text-[#C8CDD3]" />
+                <div>
+                  <p className="text-sm font-bold text-white">Supabase Realtime</p>
+                  <p className="text-xs text-[#C8CDD3]/65">Operational</p>
+                </div>
+              </div>
+              <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]" />
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  );
+
+  if (embedded) {
+    return cardsContent;
+  }
+
+  return (
+    <div className="flex-1 p-6 overflow-y-auto bg-[#0A0E14]">
+      <div className="max-w-4xl mx-auto space-y-8">
+        <header className="space-y-2">
+          <h1 className="text-3xl font-display font-bold tracking-tight text-white">
+            External Integrations
+          </h1>
+          <p className="text-[#C8CDD3]/75">Connect OmniAgent to your favorite 3rd party services.</p>
+        </header>
+        {cardsContent}
       </div>
     </div>
   );

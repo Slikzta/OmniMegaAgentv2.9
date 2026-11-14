@@ -1,14 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { auth, signInWithGoogle, logout, useSafeAuthState } from '../lib/firebase';
-import { Button } from './ui/button';
+import { logout, useSafeAuthState } from '../lib/firebase';
 import { Avatar, AvatarFallback, AvatarImage } from './ui/avatar';
-import { LogIn, LogOut, Sparkles, MessageSquare, Image as ImageIcon, Video, Mic, Settings, Share2, ArrowLeft, Radio } from 'lucide-react';
+import { Home, Mic, MessageSquare, Sparkles, Settings, LogOut, Radio } from 'lucide-react';
 import { cn } from '../lib/utils';
 import {
   subscribeBackgroundLiveStatus,
   getBackgroundLiveSessionStatus,
   getActiveWakeWordEngine,
 } from '../lib/backgroundVoiceService';
+import { IDENTITIES } from '../lib/persona';
+import { useActiveIdentityAccent } from '../lib/themeStore';
+import { triggerHaptic } from '../lib/haptics';
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -19,25 +21,25 @@ interface LayoutProps {
 export default function Layout({ children, activeTab, setActiveTab }: LayoutProps) {
   const [user] = useSafeAuthState();
   const [bgStatus, setBgStatus] = useState(() => getBackgroundLiveSessionStatus());
+  const { identity, accentHex, accentRgb } = useActiveIdentityAccent();
 
   useEffect(() => {
     return subscribeBackgroundLiveStatus(setBgStatus);
   }, []);
 
   const navItems = [
-    { id: 'chat', icon: MessageSquare, label: 'Chat' },
-    { id: 'image', icon: ImageIcon, label: 'Image' },
-    { id: 'video', icon: Video, label: 'Video' },
+    { id: 'home', icon: Home, label: 'Home' },
     { id: 'live', icon: Mic, label: 'Live' },
-    { id: 'integrations', icon: Share2, label: 'Integrations' },
+    { id: 'chat', icon: MessageSquare, label: 'Chat' },
+    { id: 'create', icon: Sparkles, label: 'Create' },
     { id: 'settings', icon: Settings, label: 'Settings' },
   ];
 
   // Handle hardware / browser back navigation for mobile flow
   useEffect(() => {
     const handlePopState = () => {
-      if (activeTab !== 'chat') {
-        setActiveTab('chat');
+      if (activeTab !== 'home') {
+        setActiveTab('home');
       }
     };
     window.addEventListener('popstate', handlePopState);
@@ -46,58 +48,62 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
 
   const handleTabChange = (tabId: string) => {
     if (tabId !== activeTab) {
-      if (typeof navigator !== 'undefined' && navigator.vibrate) {
-        try {
-          navigator.vibrate(10);
-        } catch (_) {}
-      }
+      triggerHaptic('light');
       window.history.pushState({ tab: tabId }, '', `#${tabId}`);
       setActiveTab(tabId);
     }
   };
 
   const currentTabItem = navItems.find((n) => n.id === activeTab);
+  const identityObj = IDENTITIES[identity] || IDENTITIES.sierra;
 
   return (
-    <div className="flex flex-col md:flex-row h-[100dvh] min-h-0 w-screen bg-zinc-950 text-zinc-100 overflow-hidden font-sans select-none">
-      {/* Mobile Top App Bar */}
+    <div className="flex flex-col md:flex-row h-[100dvh] min-h-0 w-screen bg-[#0A0E14] text-slate-100 overflow-hidden font-sans select-none">
+      {/* Mobile Top Sci-Fi Header */}
       <header
-        className="md:hidden flex items-center justify-between px-4 pb-2.5 bg-zinc-900/90 border-b border-zinc-800/80 backdrop-blur-xl z-30 shrink-0"
-        style={{ paddingTop: 'max(24px, env(safe-area-inset-top))' }}
+        className="md:hidden flex items-center justify-between px-4 pb-2.5 bg-[#0D121A]/95 border-b border-[#C8CDD3]/15 backdrop-blur-xl z-30 shrink-0"
+        style={{ paddingTop: 'max(20px, env(safe-area-inset-top))' }}
       >
-        <div className="flex items-center gap-2.5">
-          {activeTab !== 'chat' ? (
-            <button
-              onClick={() => handleTabChange('chat')}
-              className="p-1.5 -ml-1 text-zinc-400 hover:text-white rounded-lg active:bg-zinc-800 touch-manipulation"
-              aria-label="Back to chat"
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div
+            className="w-8 h-8 rounded-xl flex items-center justify-center border transition-all duration-500 shrink-0"
+            style={{
+              backgroundColor: `rgba(${accentRgb}, 0.14)`,
+              borderColor: `rgba(${accentRgb}, 0.48)`,
+              boxShadow: `0 0 16px rgba(${accentRgb}, 0.25)`,
+              color: accentHex,
+            }}
+          >
+            <span className="text-sm">{identityObj.avatar}</span>
+          </div>
+          <div className="flex items-baseline gap-2 min-w-0">
+            <span className="sci-heading font-bold text-base tracking-tight text-white">
+              OmniAgent
+            </span>
+            <span
+              className="text-[10px] font-bold uppercase tracking-[0.18em] truncate transition-colors duration-500"
+              style={{ color: accentHex }}
             >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-          ) : (
-            <div className="w-7 h-7 bg-gradient-to-br from-indigo-500 via-purple-500 to-pink-500 rounded-lg flex items-center justify-center shadow-md shadow-purple-500/20">
-              <Sparkles className="w-4 h-4 text-white" />
-            </div>
-          )}
-          <div className="flex items-baseline gap-1.5">
-            <span className="font-bold text-base tracking-tight text-zinc-100">OmniAgent</span>
-            <span className="text-[10px] font-semibold text-purple-400 uppercase tracking-wider">
-              {currentTabItem ? currentTabItem.label : 'Sierra'}
+              {currentTabItem ? currentTabItem.label : identityObj.name}
             </span>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           {user && (
-            <div className="flex items-center gap-2">
-              <Avatar className="w-7 h-7 border border-zinc-700">
+            <div className="flex items-center gap-1.5">
+              <Avatar className="w-8 h-8 border border-[#C8CDD3]/25">
                 <AvatarImage src={user.photoURL || ''} />
-                <AvatarFallback className="text-xs">{user.displayName?.[0] || 'U'}</AvatarFallback>
+                <AvatarFallback className="text-xs bg-[#151E2B] text-[#C8CDD3]">
+                  {user.displayName?.[0] || 'U'}
+                </AvatarFallback>
               </Avatar>
               <button
+                type="button"
                 onClick={logout}
-                className="p-1.5 text-zinc-400 hover:text-zinc-200 active:bg-zinc-800 rounded-md touch-manipulation"
+                className="min-h-[48px] min-w-[48px] flex items-center justify-center text-[#C8CDD3]/75 hover:text-white active:bg-white/10 rounded-xl touch-manipulation"
                 title="Sign out"
+                aria-label="Sign out"
               >
                 <LogOut className="w-4 h-4" />
               </button>
@@ -106,39 +112,65 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
         </div>
       </header>
 
-      {/* Desktop / Tablet Sidebar */}
-      <aside className="hidden md:flex w-64 border-r border-zinc-800 flex-col bg-zinc-900/50 backdrop-blur-xl shrink-0">
+      {/* Desktop / Tablet Navigation Rail */}
+      <aside className="hidden md:flex w-64 border-r border-[#C8CDD3]/15 flex-col bg-[#0D121A]/95 backdrop-blur-xl shrink-0">
         <div
           className="px-6 pb-6 flex items-center gap-3"
           style={{ paddingTop: 'max(24px, env(safe-area-inset-top))' }}
         >
-          <div className="w-9 h-9 bg-gradient-to-br from-indigo-500 via-purple-500 to-pink-500 rounded-xl flex items-center justify-center shadow-lg shadow-purple-500/20">
-            <Sparkles className="w-5 h-5 text-white" />
+          <div
+            className="w-10 h-10 rounded-xl flex items-center justify-center border transition-all duration-500"
+            style={{
+              backgroundColor: `rgba(${accentRgb}, 0.15)`,
+              borderColor: `rgba(${accentRgb}, 0.5)`,
+              boxShadow: `0 0 22px rgba(${accentRgb}, 0.3)`,
+              color: accentHex,
+            }}
+          >
+            <span className="text-lg">{identityObj.avatar}</span>
           </div>
           <div>
-            <span className="font-bold text-xl tracking-tight block">OmniAgent</span>
-            <span className="text-[10px] font-semibold text-purple-400 block -mt-0.5 tracking-wider uppercase">Sierra Engine</span>
+            <span className="sci-heading font-bold text-xl tracking-tight block text-white">
+              OmniAgent
+            </span>
+            <span
+              className="text-[10px] font-bold block -mt-0.5 tracking-[0.2em] uppercase transition-colors duration-500"
+              style={{ color: accentHex }}
+            >
+              {identityObj.name} Core
+            </span>
           </div>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1.5">
+        <nav className="flex-1 px-3 py-4 space-y-2" aria-label="Main Navigation">
           {navItems.map((item) => {
             const isActive = activeTab === item.id;
             return (
               <button
                 key={item.id}
+                type="button"
+                data-testid={`nav-tab-${item.id}`}
                 onClick={() => handleTabChange(item.id)}
                 className={cn(
-                  "w-full flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all duration-200 group text-left min-h-[44px]",
-                  isActive 
-                    ? "bg-zinc-800 text-white shadow-inner font-semibold" 
-                    : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200 font-medium"
+                  'w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl transition-all duration-200 group text-left min-h-[48px] border cursor-pointer',
+                  isActive
+                    ? 'text-white font-semibold'
+                    : 'text-[#C8CDD3]/75 hover:bg-white/5 hover:text-white border-transparent font-medium'
                 )}
+                style={
+                  isActive
+                    ? {
+                        backgroundColor: `rgba(${accentRgb}, 0.12)`,
+                        borderColor: `rgba(${accentRgb}, 0.42)`,
+                        boxShadow: `0 0 20px -6px rgba(${accentRgb}, 0.45)`,
+                      }
+                    : undefined
+                }
               >
-                <item.icon className={cn(
-                  "w-5 h-5 transition-transform duration-200 group-hover:scale-110 shrink-0",
-                  isActive ? "text-purple-400" : ""
-                )} />
+                <item.icon
+                  className="w-5 h-5 transition-transform duration-200 group-hover:scale-110 shrink-0"
+                  style={isActive ? { color: accentHex } : undefined}
+                />
                 <span className="text-sm">{item.label}</span>
               </button>
             );
@@ -146,17 +178,18 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
         </nav>
 
         {user && (
-          <div className="p-4 border-t border-zinc-800">
-            <div className="flex items-center gap-3 p-2 rounded-xl bg-zinc-800/30">
-              <Avatar className="w-9 h-9 border border-zinc-700">
+          <div className="p-4 border-t border-[#C8CDD3]/15">
+            <div className="flex items-center gap-3 p-2.5 rounded-xl bg-[#101620] border border-[#C8CDD3]/15">
+              <Avatar className="w-9 h-9 border border-[#C8CDD3]/25">
                 <AvatarImage src={user.photoURL || ''} />
                 <AvatarFallback>{user.displayName?.[0] || 'U'}</AvatarFallback>
               </Avatar>
               <div className="flex-1 min-w-0">
-                <p className="text-sm font-medium truncate">{user.displayName || 'User'}</p>
-                <button 
+                <p className="text-sm font-medium truncate text-white">{user.displayName || 'User'}</p>
+                <button
+                  type="button"
                   onClick={logout}
-                  className="text-xs text-zinc-500 hover:text-zinc-300 flex items-center gap-1 mt-0.5"
+                  className="text-xs text-[#C8CDD3]/70 hover:text-white flex items-center gap-1 mt-0.5 min-h-[32px]"
                 >
                   <LogOut className="w-3 h-3" /> Sign out
                 </button>
@@ -167,7 +200,7 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
       </aside>
 
       {/* Main Content Area */}
-      <main className="flex-1 flex flex-col relative overflow-hidden bg-zinc-950 min-w-0 min-h-0">
+      <main className="flex-1 flex flex-col relative overflow-hidden bg-[#0A0E14] min-w-0 min-h-0">
         {bgStatus.isLiveSessionActive && activeTab !== 'live' && (
           <div
             data-testid="global-background-live-indicator"
@@ -177,12 +210,13 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
               <Radio className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span className="font-semibold truncate">
-                Sierra Live is active in background (Mic On)
+                {identityObj.name} Live is active in background (Mic On)
               </span>
             </div>
             <button
+              type="button"
               onClick={() => handleTabChange('live')}
-              className="px-2.5 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] shrink-0"
+              className="px-3 py-1 min-h-[36px] rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] shrink-0"
             >
               Return to Live
             </button>
@@ -191,17 +225,22 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
         {!bgStatus.isLiveSessionActive && Boolean(getActiveWakeWordEngine()) && (
           <div
             data-testid="global-wake-word-indicator"
-            className="w-full px-3 py-1 bg-indigo-950/70 border-b border-indigo-500/30 flex items-center justify-between gap-2 text-[11px] text-indigo-200 z-20 shrink-0"
+            className="w-full px-3 py-1 bg-[#101620] border-b border-[#C8CDD3]/15 flex items-center justify-between gap-2 text-[11px] text-[#C8CDD3] z-20 shrink-0"
           >
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse shrink-0" />
+              <span
+                className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
+                style={{ backgroundColor: accentHex }}
+              />
               <span className="truncate">
                 On-device wake word active ({bgStatus.identity === 'tyler' ? 'Tyler' : 'Sierra'}) — audio stays on phone until wake word
               </span>
             </div>
             <button
+              type="button"
               onClick={() => handleTabChange('settings')}
-              className="text-[10px] text-indigo-300 underline hover:text-white shrink-0"
+              className="text-[11px] underline hover:text-white shrink-0"
+              style={{ color: accentHex }}
             >
               Settings
             </button>
@@ -210,9 +249,9 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
         {children}
       </main>
 
-      {/* Mobile Android Material 3 Bottom Navigation Bar */}
-      <nav 
-        className="md:hidden flex items-center justify-around bg-zinc-900/95 border-t border-zinc-800/90 backdrop-blur-xl px-1 py-1 z-30 shrink-0 select-none touch-manipulation pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      {/* Mobile Persistent 5-Tab Bottom Navigation Bar */}
+      <nav
+        className="md:hidden flex items-center justify-around bg-[#0D121A]/95 border-t border-[#C8CDD3]/15 backdrop-blur-xl px-1 pt-1 z-30 shrink-0 select-none touch-manipulation pb-[max(0.5rem,env(safe-area-inset-bottom))]"
         role="navigation"
         aria-label="Main Navigation"
       >
@@ -221,24 +260,36 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
           return (
             <button
               key={item.id}
+              type="button"
+              data-testid={`nav-tab-${item.id}`}
               onClick={() => handleTabChange(item.id)}
               className={cn(
-                "flex flex-col items-center justify-center flex-1 py-1 px-1 rounded-xl transition-all duration-150 min-h-[48px]",
-                isActive ? "text-purple-400" : "text-zinc-400 active:text-zinc-200"
+                'flex flex-col items-center justify-center flex-1 py-1 px-1 rounded-xl transition-all duration-200 min-h-[52px] min-w-[48px] cursor-pointer',
+                isActive ? 'text-white' : 'text-[#C8CDD3]/65 active:text-white'
               )}
             >
               <div
-                className={cn(
-                  "w-12 h-7 rounded-full flex items-center justify-center transition-colors mb-0.5",
-                  isActive ? "bg-purple-950/70 text-purple-300" : "bg-transparent text-zinc-400"
-                )}
+                className="w-12 h-7 rounded-full flex items-center justify-center transition-all duration-300 mb-0.5 border"
+                style={
+                  isActive
+                    ? {
+                        backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                        borderColor: `rgba(${accentRgb}, 0.45)`,
+                        color: accentHex,
+                        boxShadow: `0 0 14px rgba(${accentRgb}, 0.35)`,
+                      }
+                    : {
+                        backgroundColor: 'transparent',
+                        borderColor: 'transparent',
+                      }
+                }
               >
                 <item.icon className="w-4 h-4" />
               </div>
               <span
                 className={cn(
-                  "text-[10px] tracking-tight truncate max-w-[56px]",
-                  isActive ? "font-semibold text-zinc-100" : "font-normal text-zinc-400"
+                  'text-[10.5px] tracking-tight truncate max-w-[60px]',
+                  isActive ? 'font-bold text-white' : 'font-medium text-[#C8CDD3]/70'
                 )}
               >
                 {item.label}

@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import Layout from './components/Layout';
+import HomeView from './components/HomeView';
 import ChatInterface from './components/ChatInterface';
 import MediaGenerator from './components/MediaGenerator';
 import LiveVoice from './components/LiveVoice';
-import Integrations from './components/Integrations';
 import SettingsView, { type SettingsSectionId } from './components/Settings';
 import { Toaster } from './components/ui/sonner';
 import { TooltipProvider } from './components/ui/tooltip';
@@ -15,6 +15,7 @@ import { UIProvider } from './contexts/UIContext';
 import { ActionConfirmDialog } from './components/ActionConfirmDialog';
 import { hydratePersistentStateFromNative } from './config/models';
 import { auditDevicePermissionsOnLaunch } from './lib/deviceControl';
+import { applyThemeAccentCssVars } from './lib/themeStore';
 import {
   isBackgroundLiveEnabled,
   isWakeWordEnabled,
@@ -29,8 +30,9 @@ import {
 } from './lib/backgroundVoiceService';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('chat');
-  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('live');
+  const [activeTab, setActiveTab] = useState('home');
+  const [createInitialMode, setCreateInitialMode] = useState<'image' | 'video'>('image');
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('keys');
   const [liveAutoStartTrigger, setLiveAutoStartTrigger] = useState(0);
   const [bgLiveStatus, setBgLiveStatus] = useState(() => getBackgroundLiveSessionStatus());
 
@@ -41,7 +43,27 @@ export default function App() {
     setActiveTab('settings');
   };
 
+  const handleNavigateTab = (tab: string) => {
+    if (tab === 'image') {
+      setCreateInitialMode('image');
+      setActiveTab('create');
+      return;
+    }
+    if (tab === 'video') {
+      setCreateInitialMode('video');
+      setActiveTab('create');
+      return;
+    }
+    if (tab === 'integrations') {
+      setSettingsSection('integrations');
+      setActiveTab('settings');
+      return;
+    }
+    setActiveTab(tab);
+  };
+
   useEffect(() => {
+    applyThemeAccentCssVars();
     void hydratePersistentStateFromNative();
     void auditDevicePermissionsOnLaunch();
     return subscribeBackgroundLiveStatus(setBgLiveStatus);
@@ -114,17 +136,30 @@ export default function App() {
 
   const renderNonLiveContent = () => {
     switch (activeTab) {
+      case 'home':
+        return <HomeView onNavigateTab={handleNavigateTab} />;
       case 'chat':
         return <ChatInterface onOpenSettings={(sec) => handleOpenSettings(sec || 'chat')} />;
+      case 'create':
       case 'image':
       case 'video':
-        return <MediaGenerator />;
+        return <MediaGenerator initialMode={createInitialMode} />;
       case 'integrations':
-        return <Integrations />;
+        return (
+          <SettingsView
+            initialSection="integrations"
+            onNavigateToChat={() => setActiveTab('chat')}
+          />
+        );
       case 'settings':
-        return <SettingsView initialSection={settingsSection} onNavigateToChat={() => setActiveTab('chat')} />;
+        return (
+          <SettingsView
+            initialSection={settingsSection}
+            onNavigateToChat={() => setActiveTab('chat')}
+          />
+        );
       default:
-        return <ChatInterface onOpenSettings={(sec) => handleOpenSettings(sec || 'chat')} />;
+        return <HomeView onNavigateTab={handleNavigateTab} />;
     }
   };
 
@@ -132,7 +167,7 @@ export default function App() {
     <ErrorBoundary>
       <UIProvider>
         <TooltipProvider>
-          <Layout activeTab={activeTab} setActiveTab={setActiveTab}>
+          <Layout activeTab={activeTab} setActiveTab={handleNavigateTab}>
             {keepLiveMounted && (
               <div
                 className={
@@ -157,4 +192,3 @@ export default function App() {
     </ErrorBoundary>
   );
 }
-

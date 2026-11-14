@@ -24,7 +24,7 @@ import { executeSierraToolCall } from '../lib/toolRouter';
 import { auditDevicePermissionsOnLaunch } from '../lib/deviceControl';
 import { 
   Mic, MicOff, Loader2, Sparkles, AlertCircle, RefreshCw, Volume2, Headphones, MessageSquare,
-  Copy, FileText, Trash2, Check, X, AlertTriangle, ChevronDown,
+  Copy, FileText, Trash2, Check, X, AlertTriangle, ChevronDown, ChevronUp, Settings,
   Camera, CameraOff, Monitor, MonitorOff, SwitchCamera, Globe, Sliders, User, ArrowDown
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -136,6 +136,8 @@ import {
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
+import { triggerHaptic } from '../lib/haptics';
+import { useActiveIdentityAccent, notifyIdentityChanged } from '../lib/themeStore';
 
 // Tunable constants for Client-Side Adaptive Barge-In
 export const SPEAKER_BARGE_IN_MULTIPLE = 2.5;
@@ -343,10 +345,11 @@ export { formatDebugLogs, type DebugLogEvent };
 
 export interface LiveVoiceProps {
   autoStartTrigger?: number;
-  onOpenSettings?: (section?: 'live' | 'chat' | 'persona' | 'keys' | 'advanced') => void;
+  onOpenSettings?: (section?: 'live' | 'chat' | 'persona' | 'keys' | 'appearance' | 'integrations' | 'advanced') => void;
 }
 
 export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoiceProps = {}) {
+  const { accentHex, accentRgb } = useActiveIdentityAccent();
   const [user] = useSafeAuthState();
   const [isActive, setIsActive] = useState(false);
   const [isBackgroundLiveMode, setIsBackgroundLiveMode] = useState<boolean>(() => isBackgroundLiveEnabled());
@@ -646,7 +649,9 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
     }
   }, [liveProvider]);
   const [isDebugLogOpen, setIsDebugLogOpen] = useState(false);
-  const [isConfigExpanded, setIsConfigExpanded] = useState(false);
+  const [isConfigExpanded, setIsConfigExpanded] = useState(true);
+  const [isLiveDrawerOpen, setIsLiveDrawerOpen] = useState(false);
+  const drawerTouchStartYRef = useRef<number | null>(null);
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [isCopied, setIsCopied] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -2988,6 +2993,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   };
 
   const startSession = async () => {
+    triggerHaptic('medium');
     const sessionStartTime = new Date().toISOString();
     firstSessionInputTranscriptLoggedRef.current = false;
     addDebugLog('Session', `Starting voice session... [${sessionStartTime}]`);
@@ -5400,55 +5406,75 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   const currentPersonaObj = UNIFIED_PERSONAS[selectedPersona as PersonaId] || UNIFIED_PERSONAS.classy;
   const currentIdentityObj = IDENTITIES[companionIdentity] || IDENTITIES.sierra;
   const currentLangObj = SUPPORTED_LIVE_LANGUAGES.find(l => l.code === selectedLanguage) || SUPPORTED_LIVE_LANGUAGES[0];
+  const showActiveTranscript =
+    isActive &&
+    (isSpeaking ||
+      userSpeechDetected ||
+      isThinking ||
+      isPushing ||
+      localVoiceStatus === 'listening' ||
+      localVoiceStatus === 'thinking' ||
+      localVoiceStatus === 'speaking' ||
+      transcripts.length > 0);
 
   return (
-    <div 
-      className="flex-1 flex flex-col h-full max-h-full w-full bg-zinc-950 text-zinc-100 relative overflow-hidden font-sans select-none"
+    <div
+      className="flex-1 flex flex-col h-full max-h-full w-full bg-[#0A0E14] text-slate-100 relative overflow-hidden font-sans select-none"
       style={{
-        paddingTop: 'max(24px, env(safe-area-inset-top))',
-        paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))',
+        paddingTop: 'max(16px, env(safe-area-inset-top))',
         paddingLeft: 'max(0.5rem, env(safe-area-inset-left))',
         paddingRight: 'max(0.5rem, env(safe-area-inset-right))',
       }}
     >
-      {/* Background Ambience */}
+      {/* Dynamic Assistant Accent Ambient Glow */}
       <div className="absolute inset-0 pointer-events-none">
-        <div className={cn(
-          "absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[550px] h-[550px] rounded-full blur-[140px] transition-all duration-1000",
-          isActive ? (isSpeaking ? "bg-purple-600/25 scale-110" : "bg-indigo-600/15 scale-100") : "bg-zinc-900/20 scale-90"
-        )} />
+        <div
+          className={cn(
+            'absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[520px] h-[520px] rounded-full blur-[140px] transition-all duration-1000',
+            isActive ? (isSpeaking ? 'scale-110 opacity-35' : 'scale-100 opacity-25') : 'scale-90 opacity-15'
+          )}
+          style={{
+            background: `radial-gradient(circle, rgba(${accentRgb}, 0.55) 0%, rgba(${accentRgb}, 0.08) 60%, transparent 100%)`,
+          }}
+        />
       </div>
 
-      {/* Hidden Video and Canvas for Frame Processing */}
+      {/* Hidden Video Element for Frame Processing */}
       <video ref={videoElementRef} playsInline muted autoPlay className="hidden" />
 
       {/* Floating Picture-in-Picture Video Preview when Camera or Screen Share is Active */}
       {(isCameraActive || isScreenShareActive) && (
-        <div className="absolute top-14 right-3 z-30 w-32 sm:w-40 bg-zinc-900/90 border border-purple-500/50 rounded-xl overflow-hidden shadow-2xl backdrop-blur-md flex flex-col animate-in fade-in zoom-in-95">
+        <div
+          className="absolute top-14 right-3 z-30 w-32 sm:w-40 sci-card rounded-xl overflow-hidden shadow-2xl backdrop-blur-md flex flex-col animate-in fade-in zoom-in-95"
+          style={{ borderColor: `rgba(${accentRgb}, 0.45)` }}
+        >
           <div className="relative aspect-video bg-black flex items-center justify-center overflow-hidden">
-            <video 
+            <video
               ref={(el) => {
                 if (el && videoStreamRef.current && el.srcObject !== videoStreamRef.current) {
                   el.srcObject = videoStreamRef.current;
                   el.play().catch(() => {});
                 }
               }}
-              playsInline 
-              muted 
-              autoPlay 
-              className={cn("w-full h-full object-cover", cameraFacingMode === 'user' && isCameraActive && "scale-x-[-1]")}
+              playsInline
+              muted
+              autoPlay
+              className={cn('w-full h-full object-cover', cameraFacingMode === 'user' && isCameraActive && 'scale-x-[-1]')}
             />
-            <div className="absolute top-1 left-1.5 flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/70 text-[9px] text-purple-300 font-mono">
-              <span className="w-1.5 h-1.5 rounded-full bg-purple-400 animate-ping" />
+            <div
+              className="absolute top-1 left-1.5 flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-black/70 text-[9px] font-mono"
+              style={{ color: accentHex }}
+            >
+              <span className="w-1.5 h-1.5 rounded-full animate-ping" style={{ backgroundColor: accentHex }} />
               {isCameraActive ? 'CAM' : 'SCREEN'}
             </div>
           </div>
-          <div className="p-1.5 flex items-center justify-between gap-1 bg-zinc-950/80">
+          <div className="p-1.5 flex items-center justify-between gap-1 bg-[#0A0E14]/90">
             {isCameraActive && (
               <button
                 type="button"
                 onClick={flipCamera}
-                className="p-1 rounded-md bg-zinc-800 text-zinc-300 hover:text-white text-[10px] flex items-center gap-1"
+                className="min-h-[36px] px-2 rounded-md bg-white/5 text-[#C8CDD3] hover:text-white text-[10px] flex items-center gap-1"
                 title="Flip Camera (Front/Rear)"
               >
                 <SwitchCamera className="w-3.5 h-3.5" />
@@ -5458,504 +5484,118 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             <button
               type="button"
               onClick={stopVideoStreaming}
-              className="p-1 rounded-md bg-red-950/60 text-red-300 hover:text-red-200 text-[10px] ml-auto flex items-center"
+              className="min-h-[36px] min-w-[36px] p-1 rounded-md bg-red-950/60 text-red-300 hover:text-red-200 text-[10px] ml-auto flex items-center justify-center"
               title="Stop Video Stream"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
           {videoFpsStats && (
-            <div className="px-1.5 py-0.5 bg-black/90 text-[8px] font-mono text-zinc-400 truncate">
+            <div className="px-1.5 py-0.5 bg-black/90 text-[8px] font-mono text-[#C8CDD3]/70 truncate">
               {videoFpsStats}
             </div>
           )}
         </div>
       )}
 
-      {/* TOP HEADER CONTROLS BAR (Wraps cleanly onto multiple lines on narrow 360px phones so all 8 controls + Log are always reachable) */}
-      <div className="w-full max-w-lg mx-auto relative z-20 shrink-0 px-2 space-y-1.5 text-center">
-        {/* In-App Background Mic Live Indicator Banner */}
-        {isActive && isBackgroundLiveMode && (
-          <div
-            data-testid="background-mic-live-indicator"
-            className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-emerald-950/80 border border-emerald-500/50 text-emerald-200 text-[10.5px] shadow-md"
-          >
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
-              <span className="font-semibold truncate">
-                Background Mic Live • Active while switching apps
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => stopSession('user')}
-              className="px-2 py-0.5 rounded-md bg-red-600/80 hover:bg-red-500 text-white font-bold text-[9.5px] uppercase tracking-wider shrink-0"
+      {/* Optional Transient Banners Only (Background Live active / Error Banner) */}
+      {(isActive && isBackgroundLiveMode) || connectionError || openRouterModelError ? (
+        <div className="w-full max-w-lg mx-auto relative z-20 shrink-0 px-3 pt-1 space-y-2">
+          {isActive && isBackgroundLiveMode && (
+            <div
+              data-testid="background-mic-live-indicator"
+              className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-950/80 border border-emerald-500/45 text-emerald-200 text-xs shadow-md"
             >
-              Stop
-            </button>
-          </div>
-        )}
-
-        {/* Top Badges & Actions (w-full flex-wrap ensures all 8 controls are visible and reachable at 360px width) */}
-        <div
-          data-testid="live-top-controls-row"
-          className="w-full flex flex-wrap items-center gap-1.5"
-        >
-          <div className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-zinc-900/90 border border-zinc-800 shadow-sm shrink-0">
-            <Sparkles className="w-3 h-3 text-purple-400" />
-            <span className="text-[9.5px] font-bold text-zinc-300 uppercase tracking-wider">{currentIdentityObj.name} Live</span>
-          </div>
-          <span className={cn(
-            "text-[9px] font-bold uppercase tracking-wider px-2 py-1 rounded-full border shrink-0",
-            contentMode === 'mature' 
-              ? "bg-rose-500/15 border-rose-500/40 text-rose-300" 
-              : "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
-          )}>
-            {contentMode === 'mature' ? '18+ Mature' : 'SFW'}
-          </span>
-
-          {/* Persona Picker Trigger (Persona Modal only) */}
-          <button
-            type="button"
-            data-testid="live-control-persona"
-            onClick={() => setIsPersonaModalOpen(true)}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-purple-500/30 text-[10px] font-semibold text-purple-300 shadow-sm active:scale-95 transition-all shrink-0"
-            title="Choose Companion Identity & Persona"
-          >
-            <span>{currentIdentityObj.avatar}</span>
-            <span className="font-bold text-indigo-300">{currentIdentityObj.name}</span>
-            <span className="text-zinc-400">({currentPersonaObj.name})</span>
-          </button>
-
-          {/* Live Voice Picker Trigger (Live Voice Modal only) */}
-          <button
-            type="button"
-            data-testid="live-control-voice"
-            onClick={() => setIsVoiceModalOpen(true)}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all shrink-0"
-            title="Configure Live Voice, Accent & Tone"
-          >
-            <Volume2 className="w-3 h-3 text-indigo-400" />
-            <span>{selectedVoice}</span>
-          </button>
-
-          {/* Language Selector Trigger */}
-          <button
-            type="button"
-            data-testid="live-control-language"
-            onClick={() => setIsLanguageModalOpen(true)}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-indigo-500/30 text-[10px] font-semibold text-indigo-300 shadow-sm active:scale-95 transition-all shrink-0"
-            title="Lock Spoken Language"
-          >
-            <span>{currentLangObj.flag}</span>
-            <span className="font-mono text-[9px]">{currentLangObj.code}</span>
-          </button>
-
-          {/* Camera Toggle */}
-          <button
-            type="button"
-            data-testid="live-control-camera"
-            onClick={toggleCamera}
-            className={cn(
-              "inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10px] font-semibold transition-all shadow-sm active:scale-95 shrink-0",
-              isCameraActive 
-                ? "bg-purple-600 border-purple-400 text-white animate-pulse" 
-                : "bg-zinc-900/90 border-zinc-800 text-zinc-300 hover:text-white"
-            )}
-            title={isCameraActive ? "Turn off Camera" : "Turn on Camera (~1 fps)"}
-          >
-            {isCameraActive ? <Camera className="w-3.5 h-3.5" /> : <CameraOff className="w-3.5 h-3.5" />}
-            <span>Cam</span>
-          </button>
-
-          {/* Screen Share Toggle */}
-          <button
-            type="button"
-            data-testid="live-control-screenshare"
-            onClick={toggleScreenShare}
-            className={cn(
-              "inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10px] font-semibold transition-all shadow-sm active:scale-95 shrink-0",
-              isScreenShareActive 
-                ? "bg-indigo-600 border-indigo-400 text-white animate-pulse" 
-                : "bg-zinc-900/90 border-zinc-800 text-zinc-300 hover:text-white"
-            )}
-            title={isScreenShareActive ? "Stop Screen Share" : "Share Screen (~1 fps)"}
-          >
-            {isScreenShareActive ? <Monitor className="w-3.5 h-3.5" /> : <MonitorOff className="w-3.5 h-3.5" />}
-            <span>Screen</span>
-          </button>
-
-          {/* Audio Output Mode Toggle (Speaker vs Headphones) */}
-          <button
-            type="button"
-            data-testid="live-control-audiomode"
-            onClick={() => handleToggleAudioOutputMode(audioOutputMode === 'headphones' ? 'speaker' : 'headphones')}
-            className={cn(
-              "inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10px] font-semibold transition-all shadow-sm active:scale-95 shrink-0",
-              audioOutputMode === 'headphones'
-                ? "bg-emerald-600/30 border-emerald-500/50 text-emerald-300"
-                : "bg-zinc-900/90 border-zinc-800 text-zinc-300 hover:text-white"
-            )}
-            title={`Audio Output: ${audioOutputMode === 'headphones' ? 'Headphones' : 'Speaker'} (Tap to toggle)`}
-          >
-            {audioOutputMode === 'headphones' ? <Headphones className="w-3.5 h-3.5 text-emerald-400" /> : <Volume2 className="w-3.5 h-3.5 text-zinc-400" />}
-            <span className="capitalize">{audioOutputMode}</span>
-          </button>
-
-          {/* Debug Log Trigger (Always visible and reachable) */}
-          <button
-            type="button"
-            data-testid="live-control-debuglog"
-            onClick={() => setIsDebugLogOpen(true)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-zinc-900/90 hover:bg-zinc-800 border border-amber-500/30 text-[10px] font-semibold text-amber-300 transition-all shadow-sm active:scale-95 shrink-0 ml-auto"
-            title="Open Diagnostic Pipeline Logs"
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-            <span>Log</span>
-            {debugLogs.length > 0 && (
-              <span className="px-1 rounded-full bg-amber-500/20 text-[8.5px] font-mono text-amber-300">
-                {debugLogs.length}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* Collapsible Model & Endpoint Config */}
-        <div className="w-full bg-zinc-900/80 border border-zinc-800/80 rounded-xl p-2 shadow-sm text-left backdrop-blur-md">
-          <button
-            type="button"
-            onClick={() => setIsConfigExpanded(!isConfigExpanded)}
-            className="w-full flex items-center justify-between text-left cursor-pointer"
-          >
-            <div className="flex items-center gap-1.5 text-[9.5px] font-bold text-zinc-400 uppercase tracking-wider">
-              <Sliders className="w-3 h-3 text-purple-400" />
-              <span>Voice Model & Engine</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              {(liveProvider === 'local' || liveProvider === 'openrouter') && (
-                <span
-                  data-testid="local-voice-status-badge"
-                  className={cn(
-                    'text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border',
-                    localVoiceStatus === 'error'
-                      ? 'bg-red-500/20 border-red-500/40 text-red-300'
-                      : localVoiceStatus === 'interrupted'
-                        ? 'bg-orange-500/20 border-orange-500/40 text-orange-300'
-                        : localVoiceStatus === 'speaking'
-                          ? 'bg-purple-500/20 border-purple-500/40 text-purple-200'
-                          : localVoiceStatus === 'thinking' || localVoiceStatus === 'loading_model' || localVoiceStatus === 'downloading'
-                            ? 'bg-amber-500/20 border-amber-500/40 text-amber-200'
-                            : 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300',
-                  )}
-                >
-                  {localVoiceStatus === 'downloading'
-                    ? 'Downloading'
-                    : localVoiceStatus === 'loading_model'
-                      ? 'Loading model'
-                      : localVoiceStatus === 'listening'
-                        ? 'Listening'
-                        : localVoiceStatus === 'thinking'
-                          ? 'Thinking...'
-                          : localVoiceStatus === 'speaking'
-                            ? 'Speaking'
-                            : localVoiceStatus === 'interrupted'
-                              ? 'Interrupted'
-                              : localVoiceStatus === 'error'
-                                ? 'Error'
-                                : liveProvider === 'openrouter'
-                                  ? 'OpenRouter Ready'
-                                  : 'Offline Ready'}
-                </span>
-              )}
-              <span className="text-[9px] font-mono text-zinc-400">
-                {liveProvider === 'local'
-                  ? `Local (${getLocalVoiceSettings().llmPreset.toUpperCase()})`
-                  : liveProvider === 'openrouter'
-                    ? `OpenRouter (${resolveEffectiveOpenRouterModel(openRouterSettings, openRouterFreeModels, contentMode).split('/').pop()})`
-                    : `${customVoiceModel.trim() || voiceModel}${isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) ? ` (${thinkingLevel})` : ''}`}
-                {' • '}
-                {selectedVoice}
-              </span>
-              {lastAnsweredLiveModel && (
-                <span
-                  data-testid="live-answered-model-label"
-                  className="text-[8.5px] font-mono px-1.5 py-0.5 rounded bg-purple-950/60 border border-purple-700/40 text-purple-200 truncate max-w-[140px]"
-                  title={`Answered by: ${lastAnsweredLiveModel}`}
-                >
-                  Answered: {lastAnsweredLiveModel.split('/').pop()}
-                </span>
-              )}
-              <ChevronDown className={cn("w-3 h-3 text-zinc-500 transition-transform duration-200", isConfigExpanded ? "rotate-180" : "")} />
-            </div>
-          </button>
-
-          {isConfigExpanded && (
-            <div className="space-y-2 pt-2 mt-1.5 border-t border-zinc-800/60 animate-in fade-in">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div>
-                  <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                    Live Provider
-                  </label>
-                  <select
-                    data-testid="live-provider-select"
-                    value={liveProvider}
-                    disabled={isActive}
-                    onChange={(e) => {
-                      const next = setLiveVoiceProvider(e.target.value as LiveVoiceProviderId);
-                      setLiveProviderState(next);
-                      setConnectionError(null);
-                      setOpenRouterModelError(null);
-                      addDebugLog('LiveVoice:ProviderSwitch', `Switched Live provider to "${next}"`);
-                    }}
-                    className="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg px-2"
-                  >
-                    <option value="gemini">Gemini Live (Cloud)</option>
-                    <option value="openrouter">OpenRouter (Cloud Uncensored)</option>
-                    <option value="local">Local (on-phone)</option>
-                  </select>
-                </div>
-                {liveProvider === 'gemini' ? (
-                  <div>
-                    <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                      Live Model
-                    </label>
-                    <Select value={voiceModel} onValueChange={setVoiceModel} disabled={isActive}>
-                      <SelectTrigger className="w-full bg-zinc-950 border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg">
-                        <SelectValue placeholder="Model" />
-                      </SelectTrigger>
-                      <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-200 text-xs">
-                        {LIVE_VOICE_MODELS.map((m) => {
-                          const supportsTools = doesModelSupportFunctionCalling(m.id);
-                          return (
-                            <SelectItem key={m.id} value={m.id} className="text-xs">
-                              {m.name}{!supportsTools ? ' — no tool support' : ''}
-                            </SelectItem>
-                          );
-                        })}
-                      </SelectContent>
-                    </Select>
-                    {!doesModelSupportFunctionCalling(customVoiceModel.trim() || voiceModel) && (
-                      <span className="mt-1 inline-block text-[9.5px] font-semibold text-amber-400">
-                        no tool support
-                      </span>
-                    )}
-                  </div>
-                ) : liveProvider === 'openrouter' ? (
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider">
-                        OpenRouter Model
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => void refreshOpenRouterFreeModels()}
-                        className="text-[9px] text-purple-300 hover:text-purple-200 underline"
-                      >
-                        {isLoadingFreeModels ? 'Loading...' : `Refresh Free (${openRouterFreeModels.length})`}
-                      </button>
-                    </div>
-                    <select
-                      data-testid="openrouter-live-model-select"
-                      value={openRouterSettings.selectedModel}
-                      onChange={(e) => {
-                        const updated = saveOpenRouterModelSettings({
-                          selectedModel: e.target.value,
-                        });
-                        setOpenRouterSettingsState(updated);
-                        setOpenRouterModelError(null);
-                      }}
-                      className="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-xs h-8 rounded-lg px-2"
-                    >
-                      <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
-                        Dolphin Mistral 24B Venice (Paid Default ~$0.20/$0.90/M)
-                      </option>
-                      {openRouterFreeModels.map((fm) => (
-                        <option key={fm.id} value={fm.id}>
-                          {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ) : (
-                  <div className="flex items-end">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      data-testid="open-local-models-modal-btn"
-                      onClick={() => setShowLocalDownloadModal(true)}
-                      className="w-full border-purple-500/40 text-purple-200 hover:bg-purple-950/40 text-xs h-8 rounded-lg"
-                    >
-                      Manage Local Models &amp; Offline Settings
-                    </Button>
-                  </div>
-                )}
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
+                <span className="font-semibold truncate">Background Mic Live • Active</span>
               </div>
+              <button
+                type="button"
+                onClick={() => stopSession('user')}
+                className="min-h-[36px] px-3 rounded-lg bg-red-600/80 hover:bg-red-500 text-white font-bold text-[10px] uppercase tracking-wider shrink-0"
+              >
+                Stop
+              </button>
+            </div>
+          )}
 
+          {(connectionError || openRouterModelError) && (
+            <div className="p-3 bg-red-950/75 border border-red-500/45 rounded-2xl text-red-200 text-xs flex flex-wrap items-center gap-2 shadow-lg">
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
+              <p className="flex-1 text-xs leading-snug text-left">{openRouterModelError || connectionError}</p>
               {liveProvider === 'openrouter' && (
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <label className="inline-flex items-center gap-1.5 text-[10px] text-zinc-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      data-testid="openrouter-try-free-first-toggle"
-                      checked={contentMode === 'mature' ? false : openRouterSettings.tryFreeFirst}
-                      disabled={contentMode === 'mature'}
-                      onChange={(e) => {
-                        const updated = saveOpenRouterModelSettings({
-                          tryFreeFirst: e.target.checked,
-                        });
-                        setOpenRouterSettingsState(updated);
-                      }}
-                      className="rounded border-zinc-700 bg-zinc-900 text-purple-500 disabled:opacity-50"
-                    />
-                    <span>
-                      {contentMode === 'mature'
-                        ? 'Try free first (disabled in 18+ Mature mode)'
-                        : 'Try free first (auto-falls back to paid default on error)'}
-                    </span>
-                  </label>
-                  <button
-                    type="button"
-                    data-testid="openrouter-manage-stt-btn"
-                    onClick={() => setShowLocalDownloadModal(true)}
-                    className="text-[10px] text-purple-300 hover:text-purple-200 underline"
-                  >
-                    Whisper STT Models
-                  </button>
-                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid="openrouter-fallback-paid-default-btn"
+                  onClick={() => {
+                    fallbackToOpenRouterPaidDefault();
+                    setOpenRouterSettingsState(getOpenRouterModelSettings());
+                    setOpenRouterModelError(null);
+                    setConnectionError(null);
+                    toast.success(`Switched to paid default: ${OPENROUTER_DEFAULT_PAID_MODEL}`);
+                  }}
+                  className="min-h-[40px] px-3 text-[11px] border-amber-500/50 text-amber-200 hover:bg-amber-950/50"
+                >
+                  Use Paid Default (Dolphin 24B)
+                </Button>
               )}
-
-              {isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) && (
-                <div>
-                  <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                    Thinking Level (Extended Thinking)
-                  </label>
-                  <div className="grid grid-cols-3 gap-1" data-testid="live-voice-thinking-level-selector">
-                    {VALID_THINKING_LEVELS.map((lvl) => (
-                      <button
-                        key={lvl}
-                        type="button"
-                        disabled={isActive}
-                        onClick={() => {
-                          const validated = setGeminiThinkingLevel(lvl);
-                          setThinkingLevelState(validated);
-                        }}
-                        className={cn(
-                          "py-1 rounded-md text-[10px] font-semibold uppercase tracking-wider border transition-all",
-                          thinkingLevel === lvl
-                            ? "bg-purple-600/30 border-purple-500 text-purple-200"
-                            : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                        )}
-                      >
-                        {lvl}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div>
-                <label className="text-[9px] font-semibold text-zinc-500 uppercase tracking-wider block mb-1">
-                  Barge-In Sensitivity (Mic RMS Gate)
-                </label>
-                <div className="grid grid-cols-3 gap-1">
-                  {(['low', 'medium', 'high'] as const).map(sens => (
-                    <button
-                      key={sens}
-                      type="button"
-                      onClick={() => {
-                        setBargeInSensitivity(sens);
-                        if (typeof localStorage !== 'undefined') {
-                          localStorage.setItem('sierra_bargein_sensitivity', sens);
-                        }
-                      }}
-                      className={cn(
-                        "py-1 rounded-md text-[10px] font-semibold uppercase tracking-wider border transition-all",
-                        bargeInSensitivity === sens 
-                          ? "bg-purple-600/30 border-purple-500 text-purple-200" 
-                          : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                      )}
-                    >
-                      {sens === 'low' ? 'Low (0.025)' : (sens === 'medium' ? 'Med (0.015)' : 'High (0.008)')}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {onOpenSettings && (
-                <div className="flex items-center justify-end pt-1 border-t border-zinc-800/50">
-                  <button
-                    type="button"
-                    data-testid="live-open-full-settings"
-                    onClick={() => onOpenSettings('live')}
-                    className="text-[10px] font-medium text-purple-300 hover:text-purple-200 underline flex items-center gap-1"
-                  >
-                    Open full settings
-                  </button>
-                </div>
-              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={startSession}
+                className="min-h-[40px] px-3 text-xs text-red-100 hover:bg-red-900/50"
+              >
+                <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> Retry
+              </Button>
             </div>
           )}
         </div>
+      ) : null}
 
-        {/* Connection / Model Error Banner */}
-        {(connectionError || openRouterModelError) && (
-          <div className="p-2 bg-red-950/70 border border-red-800 rounded-xl text-red-300 text-xs flex flex-wrap items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
-            <p className="flex-1 text-[10.5px] leading-tight text-left">
-              {openRouterModelError || connectionError}
-            </p>
-            {liveProvider === 'openrouter' && (
-              <Button
-                size="sm"
-                variant="outline"
-                data-testid="openrouter-fallback-paid-default-btn"
-                onClick={() => {
-                  fallbackToOpenRouterPaidDefault();
-                  setOpenRouterSettingsState(getOpenRouterModelSettings());
-                  setOpenRouterModelError(null);
-                  setConnectionError(null);
-                  toast.success(`Switched to paid default: ${OPENROUTER_DEFAULT_PAID_MODEL}`);
-                }}
-                className="h-6 px-2 text-[10px] border-amber-500/50 text-amber-200 hover:bg-amber-950/50"
-              >
-                Use Paid Default (Dolphin 24B)
-              </Button>
-            )}
-            <Button size="sm" variant="ghost" onClick={startSession} className="h-6 px-2 text-[10.5px] text-red-200 hover:bg-red-900/50">
-              <RefreshCw className="w-3 h-3 mr-1" /> Retry
-            </Button>
+      {/* CENTRAL FLEX CONTAINER: Large Centered Mic Orb + Conditional Independent Scrollable Transcript */}
+      <div className="flex-1 min-h-0 w-full max-w-lg mx-auto flex flex-col items-center justify-center px-4 py-2 gap-4 relative z-10 overflow-hidden">
+        {/* Minimal Identity Subtitle */}
+        <div className="shrink-0 text-center space-y-1">
+          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#101620]/80 border border-[#C8CDD3]/20 text-[11px] font-medium text-[#C8CDD3]">
+            <span>{currentIdentityObj.avatar}</span>
+            <span className="font-display font-semibold text-white">{currentIdentityObj.name}</span>
+            <span className="text-[#C8CDD3]/50">•</span>
+            <span style={{ color: accentHex }}>{currentPersonaObj.name}</span>
           </div>
-        )}
-      </div>
+        </div>
 
-      {/* CENTRAL FLEX CONTAINER: Interactive Voice Orb + Scrollable Alternating Message Bubbles */}
-      <div className="flex-1 min-h-0 w-full max-w-lg mx-auto flex flex-col px-2 py-1 relative z-10 overflow-hidden">
-        {/* Interactive Voice Orb (Compact, centered, responsive) */}
-        <div className="relative flex flex-col items-center justify-center py-2 shrink-0">
+        {/* Interactive Mic Orb — Always centered and never pushed off-screen */}
+        <div className="relative flex flex-col items-center justify-center shrink-0 py-2">
           <AnimatePresence mode="wait">
-            {(isActive && (mode === 'continuous' || isPushing)) && (
-              <motion.div 
-                initial={{ opacity: 0, scale: 0.8 }}
+            {isActive && (mode === 'continuous' || isPushing) && (
+              <motion.div
+                initial={{ opacity: 0, scale: 0.85 }}
                 animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.8 }}
+                exit={{ opacity: 0, scale: 0.85 }}
                 className="absolute inset-0 flex items-center justify-center pointer-events-none"
               >
-                {[...Array(3)].map((_, i) => (
+                {[0, 1, 2].map((i) => (
                   <motion.div
                     key={i}
                     animate={{
-                      scale: isSpeaking ? [1, 1.6, 1] : (userSpeechDetected ? [1, 1.3, 1] : [1, 1.15, 1]),
-                      opacity: isSpeaking ? [0.4, 0, 0.4] : [0.2, 0, 0.2],
+                      scale: isSpeaking ? [1, 1.55, 1] : userSpeechDetected ? [1, 1.32, 1] : [1, 1.18, 1],
+                      opacity: isSpeaking ? [0.45, 0, 0.45] : [0.25, 0, 0.25],
                     }}
                     transition={{
-                      duration: isSpeaking ? 1.4 : 2.0,
+                      duration: isSpeaking ? 1.3 : 2.0,
                       repeat: Infinity,
-                      delay: i * 0.4,
+                      delay: i * 0.35,
                     }}
                     className={cn(
-                      "absolute w-24 h-24 sm:w-28 sm:h-28 rounded-full border",
-                      isSpeaking ? "border-purple-500/50 bg-purple-500/5" : "border-indigo-500/30"
+                      'absolute rounded-full border',
+                      showActiveTranscript ? 'w-28 h-28 sm:w-32 sm:h-32' : 'w-36 h-36 sm:w-44 sm:h-44'
                     )}
+                    style={{
+                      borderColor: `rgba(${accentRgb}, ${isSpeaking ? 0.65 : 0.4})`,
+                      backgroundColor: isSpeaking ? `rgba(${accentRgb}, 0.06)` : 'transparent',
+                    }}
                   />
                 ))}
               </motion.div>
@@ -5963,6 +5603,8 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           </AnimatePresence>
 
           <button
+            type="button"
+            data-testid="live-mic-orb-button"
             onMouseDown={() => mode === 'push' && setIsPushing(true)}
             onMouseUp={() => mode === 'push' && setIsPushing(false)}
             onMouseLeave={() => mode === 'push' && setIsPushing(false)}
@@ -5970,176 +5612,708 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             onTouchEnd={() => mode === 'push' && setIsPushing(false)}
             onClick={handleMicTap}
             disabled={isConnecting}
-            aria-label={isActive ? (isPaused ? "Resume voice session" : "End voice session") : "Start voice session"}
+            aria-label={isActive ? (isPaused ? 'Resume voice session' : 'End voice session') : 'Start voice session'}
             style={{
-              transform: isActive && !isSpeaking && !isPaused && micRms > 0.01 
-                ? `scale(${(1 + Math.min(0.2, micRms * 1.5)).toFixed(3)})` 
-                : undefined,
-              boxShadow: isActive && !isSpeaking && !isPaused && micRms > 0.015
-                ? `0 0 ${Math.min(30, Math.round(micRms * 150))}px rgba(168, 85, 247, ${Math.min(0.8, micRms * 2.5).toFixed(2)})`
-                : undefined
+              borderColor: isActive
+                ? isPaused || isThinking
+                  ? '#F59E0B'
+                  : accentHex
+                : `rgba(${accentRgb}, 0.45)`,
+              boxShadow:
+                isActive && !isPaused
+                  ? `0 0 ${Math.min(44, Math.max(22, Math.round(micRms * 160) + 20))}px rgba(${accentRgb}, ${isSpeaking ? 0.55 : 0.38})`
+                  : `0 0 28px rgba(${accentRgb}, 0.2)`,
+              transform:
+                isActive && !isSpeaking && !isPaused && micRms > 0.01
+                  ? `scale(${(1 + Math.min(0.16, micRms * 1.3)).toFixed(3)})`
+                  : undefined,
             }}
             className={cn(
-              "w-20 h-20 sm:w-24 sm:h-24 rounded-full flex flex-col items-center justify-center transition-all duration-200 relative z-20 shadow-xl focus:outline-none touch-manipulation min-h-[48px] min-w-[48px]",
-              isActive 
-                ? (isSpeaking 
-                    ? "bg-purple-950/80 border-2 border-purple-400 text-purple-300 shadow-purple-500/30 scale-105" 
-                    : (isThinking
-                        ? "bg-amber-950/60 border-2 border-amber-400 text-amber-300 shadow-amber-500/20 animate-pulse"
-                        : (userSpeechDetected || isPushing
-                            ? "bg-zinc-900 border-2 border-indigo-400 text-indigo-300 shadow-indigo-500/20" 
-                            : (isPaused
-                                ? "bg-amber-950/40 border-2 border-amber-500/60 text-amber-300 shadow-amber-500/20"
-                                : "bg-zinc-900 border border-zinc-700 text-zinc-300"))))
-                : "bg-zinc-900 border border-zinc-800 text-zinc-500 hover:border-purple-500/50 hover:text-purple-400"
+              'rounded-full flex flex-col items-center justify-center transition-all duration-300 relative z-20 border-2 bg-[#101620] focus:outline-none touch-manipulation min-h-[48px] min-w-[48px]',
+              showActiveTranscript ? 'w-28 h-28 sm:w-32 sm:h-32' : 'w-36 h-36 sm:w-44 sm:h-44',
+              !isActive && 'animate-sci-orb-idle hover:scale-[1.03]',
+              isActive && !isSpeaking && !isPaused && !isThinking && 'animate-sci-mic-listen'
             )}
           >
             {isConnecting ? (
-              <Loader2 className="w-8 h-8 animate-spin text-purple-400" />
+              <Loader2 className="w-10 h-10 animate-spin" style={{ color: accentHex }} />
             ) : isActive ? (
-              <>
-                {isSpeaking ? (
-                  <Volume2 className="w-8 h-8 animate-pulse text-purple-400" />
-                ) : isPaused ? (
-                  <MicOff className="w-8 h-8 text-amber-400" />
-                ) : isThinking ? (
-                  <Loader2 className="w-8 h-8 animate-spin text-amber-400" />
-                ) : (
-                  <Mic 
-                    className={cn(
-                      "w-8 h-8 transition-transform duration-100", 
-                      userSpeechDetected ? "text-indigo-400" : "text-zinc-300"
-                    )}
+              isSpeaking ? (
+                <div className="flex flex-col items-center gap-2" aria-label="Speaking waveform">
+                  <div className="flex items-center justify-center gap-1 h-9">
+                    {[0, 0.14, 0.28, 0.1, 0.22].map((delay, idx) => (
+                      <span
+                        key={idx}
+                        className="w-1.5 h-8 rounded-full animate-sci-wave-bar"
+                        style={{
+                          backgroundColor: accentHex,
+                          animationDelay: `${delay}s`,
+                          boxShadow: `0 0 10px rgba(${accentRgb}, 0.7)`,
+                        }}
+                      />
+                    ))}
+                  </div>
+                  <span className="text-[10px] font-bold uppercase tracking-widest" style={{ color: accentHex }}>
+                    Speaking
+                  </span>
+                </div>
+              ) : isPaused ? (
+                <>
+                  <MicOff className="w-9 h-9 text-amber-400" />
+                  <span className="text-[10px] font-bold uppercase tracking-widest mt-1.5 text-amber-300">
+                    Paused
+                  </span>
+                </>
+              ) : isThinking ? (
+                <>
+                  <Loader2 className="w-9 h-9 animate-spin text-amber-400" />
+                  <span className="text-[10px] font-bold uppercase tracking-widest mt-1.5 text-amber-300">
+                    Thinking
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Mic
+                    className="w-10 h-10 transition-transform duration-150"
+                    style={{ color: userSpeechDetected ? accentHex : '#F1F5F9' }}
                   />
-                )}
-                <span className="text-[9px] font-bold uppercase tracking-wider mt-0.5 text-zinc-400">
-                  {isSpeaking ? "Speaking" : (isThinking ? "Thinking" : (userSpeechDetected ? "Hearing you" : (isPaused ? "Paused" : "Listening")))}
+                  <span
+                    className="text-[10px] font-bold uppercase tracking-widest mt-1.5"
+                    style={{ color: userSpeechDetected ? accentHex : '#C8CDD3' }}
+                  >
+                    {userSpeechDetected ? 'Hearing You' : 'Listening'}
+                  </span>
+                </>
+              )
+            ) : (
+              <>
+                <Mic className="w-11 h-11 mb-1.5" style={{ color: accentHex }} />
+                <span className="text-[11px] font-display font-bold uppercase tracking-widest text-white">
+                  Tap to Start
                 </span>
               </>
-            ) : (
-              <>
-                <MicOff className="w-8 h-8 text-zinc-500" />
-                <span className="text-[9px] font-bold uppercase tracking-wider mt-0.5 text-zinc-500">Tap to Start</span>
-              </>
             )}
           </button>
         </div>
 
-        {/* Scrollable Dialogue Bubble Container (Flex child, min-height: 0, overflow-y: auto) */}
-        <div className="flex-1 min-h-0 bg-zinc-900/60 border border-zinc-800/80 rounded-2xl shadow-xl backdrop-blur-md flex flex-col overflow-hidden relative">
-          {/* Header of Dialogue Container */}
-          <div className="flex items-center justify-between text-[9.5px] font-bold text-zinc-500 uppercase tracking-widest px-3 py-2 border-b border-zinc-800/60 shrink-0">
-            <div className="flex items-center gap-1.5">
-              <MessageSquare className="w-3 h-3 text-purple-400" />
-              <span>Live Dialogue & Transcripts</span>
-            </div>
-            {isActive && (
-              <span className="flex items-center gap-1 text-emerald-400 text-[9px]">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                Live Session Active
-              </span>
-            )}
-          </div>
-
-          {/* Scrollable Area */}
-          <div
-            ref={scrollContainerRef}
-            onScroll={handleTranscriptScroll}
-            className="flex-1 min-h-0 overflow-y-auto space-y-2.5 p-3 pr-2 overscroll-contain"
-            style={{
-              WebkitOverflowScrolling: 'touch',
-              touchAction: 'pan-y',
-            }}
-          >
-            {transcripts.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center p-4">
-                <span className="text-2xl mb-1">{currentPersonaObj.avatar}</span>
-                <p className="text-xs text-zinc-400 font-medium">{currentPersonaObj.name}</p>
-                <p className="text-[11px] text-zinc-600 mt-1 max-w-xs leading-relaxed">
-                  {isActive 
-                    ? "Speak naturally. Your words and Sierra's responses will alternate as clean chat bubbles here." 
-                    : "Tap the orb above to connect live with Sierra."}
-                </p>
-              </div>
-            ) : (
-              transcripts.map((t) => (
-                <div 
-                  key={t.id} 
-                  className={cn(
-                    "flex flex-col max-w-[85%] transition-all",
-                    t.sender === 'user' ? "ml-auto items-end" : "mr-auto items-start"
-                  )}
-                >
-                  <div className="flex items-center gap-1.5 px-1 mb-0.5 text-[9px] font-bold uppercase tracking-wider text-zinc-500">
-                    <span>{t.sender === 'user' ? 'You' : `${currentPersonaObj.avatar} Sierra`}</span>
-                    {t.sender !== 'user' && t.model && (
-                      <span
-                        data-testid="live-bubble-answered-model"
-                        className="text-[8.5px] font-mono normal-case font-normal px-1.5 py-0.5 rounded bg-zinc-900/80 border border-zinc-800 text-zinc-400"
-                      >
-                        {t.model.split('/').pop()}
-                      </span>
-                    )}
-                  </div>
-                  <div className={cn(
-                    "p-3 rounded-2xl text-xs leading-relaxed shadow-sm",
-                    t.sender === 'user'
-                      ? "bg-zinc-800/90 text-zinc-100 border border-zinc-700/60 rounded-tr-sm"
-                      : "bg-purple-950/45 text-purple-100 border border-purple-800/50 rounded-tl-sm"
-                  )}>
-                    <p className="whitespace-pre-wrap">{t.text}</p>
-                  </div>
-                </div>
-              ))
-            )}
-            <div ref={transcriptEndRef} />
-          </div>
-
-          {/* Floating Jump to Latest Button */}
-          {showJumpToBottom && (
+        {/* Continuous / Push-to-Talk Mode Switcher */}
+        <div className="shrink-0 flex flex-col items-center gap-1.5">
+          <div className="bg-[#101620] p-1 rounded-2xl border border-[#C8CDD3]/20 flex items-center gap-1">
             <button
               type="button"
-              onClick={() => scrollToBottom(true)}
-              className="absolute bottom-3 right-3 z-30 px-3 py-1.5 rounded-full bg-purple-600/90 hover:bg-purple-500 text-white text-[11px] font-semibold shadow-lg flex items-center gap-1 backdrop-blur-sm transition-all active:scale-95"
+              onClick={() => setMode('continuous')}
+              className={cn(
+                'min-h-[48px] px-4 rounded-xl font-bold uppercase tracking-wider transition-all text-[10px]',
+                mode === 'continuous'
+                  ? 'bg-white/10 text-white border border-white/15 shadow-inner'
+                  : 'text-[#C8CDD3]/65 hover:text-white border border-transparent'
+              )}
+              style={mode === 'continuous' ? { borderColor: `rgba(${accentRgb}, 0.45)`, color: accentHex } : undefined}
             >
-              <ArrowDown className="w-3.5 h-3.5" />
-              <span>Jump to latest</span>
+              Continuous
             </button>
+            <button
+              type="button"
+              onClick={() => setMode('push')}
+              className={cn(
+                'min-h-[48px] px-4 rounded-xl font-bold uppercase tracking-wider transition-all text-[10px]',
+                mode === 'push'
+                  ? 'bg-white/10 text-white border border-white/15 shadow-inner'
+                  : 'text-[#C8CDD3]/65 hover:text-white border border-transparent'
+              )}
+              style={mode === 'push' ? { borderColor: `rgba(${accentRgb}, 0.45)`, color: accentHex } : undefined}
+            >
+              Push-to-Talk
+            </button>
+          </div>
+          <p className="text-[11px] text-[#C8CDD3]/70 text-center">
+            {mode === 'push'
+              ? isPushing
+                ? 'Listening while held...'
+                : 'Hold mic orb to speak'
+              : isActive
+                ? isSpeaking
+                  ? `${currentIdentityObj.name} speaking...`
+                  : userSpeechDetected
+                    ? 'Hearing you...'
+                    : 'Listening continuously'
+                : 'Swipe up below for models, voice & debug logs'}
+          </p>
+        </div>
+
+        {/* Active-Only Independent Scrollable Transcript Box (never pushes mic orb off-screen) */}
+        {showActiveTranscript && (
+          <div
+            data-testid="live-active-transcript-panel"
+            className="flex-1 min-h-0 max-h-[34dvh] w-full sci-card rounded-2xl shadow-xl flex flex-col overflow-hidden relative"
+          >
+            <div className="flex items-center justify-between text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-widest px-3.5 py-2 border-b border-[#C8CDD3]/15 shrink-0">
+              <div className="flex items-center gap-1.5">
+                <MessageSquare className="w-3.5 h-3.5" style={{ color: accentHex }} />
+                <span>Live Transcript</span>
+              </div>
+              <span className="flex items-center gap-1.5 text-emerald-400 text-[10px]">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                Active
+              </span>
+            </div>
+
+            <div
+              ref={scrollContainerRef}
+              onScroll={handleTranscriptScroll}
+              className="flex-1 min-h-0 overflow-y-auto space-y-2.5 p-3 pr-2 overscroll-contain"
+              style={{
+                WebkitOverflowScrolling: 'touch',
+                touchAction: 'pan-y',
+              }}
+            >
+              {transcripts.length === 0 ? (
+                <div className="h-full flex items-center justify-center text-center p-3">
+                  <p className="text-xs text-[#C8CDD3]/65">
+                    Listening... spoken phrases will stream here.
+                  </p>
+                </div>
+              ) : (
+                transcripts.map((t) => (
+                  <div
+                    key={t.id}
+                    className={cn(
+                      'flex flex-col max-w-[85%] transition-all',
+                      t.sender === 'user' ? 'ml-auto items-end' : 'mr-auto items-start'
+                    )}
+                  >
+                    <div className="flex items-center gap-1.5 px-1 mb-0.5 text-[9px] font-bold uppercase tracking-wider text-[#C8CDD3]/70">
+                      <span>{t.sender === 'user' ? 'You' : `${currentIdentityObj.avatar} ${currentIdentityObj.name}`}</span>
+                      {t.sender !== 'user' && t.model && (
+                        <span
+                          data-testid="live-bubble-answered-model"
+                          className="text-[8.5px] font-mono normal-case font-normal px-1.5 py-0.5 rounded bg-[#0A0E14]/90 border border-[#C8CDD3]/20 text-[#C8CDD3]/80"
+                        >
+                          {t.model.split('/').pop()}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className={cn(
+                        'p-3 rounded-2xl text-xs leading-relaxed shadow-sm border',
+                        t.sender === 'user'
+                          ? 'text-slate-100 rounded-tr-sm'
+                          : 'bg-[#0A0E14]/85 text-slate-100 border-[#C8CDD3]/20 rounded-tl-sm'
+                      )}
+                      style={
+                        t.sender === 'user'
+                          ? {
+                              backgroundColor: `rgba(${accentRgb}, 0.14)`,
+                              borderColor: `rgba(${accentRgb}, 0.4)`,
+                            }
+                          : undefined
+                      }
+                    >
+                      <p className="whitespace-pre-wrap">{t.text}</p>
+                    </div>
+                  </div>
+                ))
+              )}
+              <div ref={transcriptEndRef} />
+            </div>
+
+            {showJumpToBottom && (
+              <button
+                type="button"
+                onClick={() => scrollToBottom(true)}
+                className="min-h-[40px] absolute bottom-2.5 right-2.5 z-30 px-3 py-1.5 rounded-full text-[#0A0E14] text-[11px] font-bold shadow-lg flex items-center gap-1 transition-all active:scale-95"
+                style={{ backgroundColor: accentHex }}
+              >
+                <ArrowDown className="w-3.5 h-3.5" />
+                <span>Latest</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* SLIDE-UP DRAWER HANDLE BAR (Always reachable via tap or swipe-up) */}
+      <div
+        data-testid="live-drawer-handle"
+        onClick={() => setIsLiveDrawerOpen(true)}
+        onTouchStart={(e) => {
+          drawerTouchStartYRef.current = e.touches[0]?.clientY ?? null;
+        }}
+        onTouchEnd={(e) => {
+          const startY = drawerTouchStartYRef.current;
+          const endY = e.changedTouches[0]?.clientY ?? null;
+          drawerTouchStartYRef.current = null;
+          if (startY !== null && endY !== null && startY - endY > 24) {
+            setIsLiveDrawerOpen(true);
+          }
+        }}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setIsLiveDrawerOpen(true);
+          }
+        }}
+        aria-label="Open Live controls, model picker, and debug log drawer"
+        className="w-full max-w-lg mx-auto shrink-0 min-h-[48px] px-4 py-2 border-t border-[#C8CDD3]/20 bg-[#101620]/95 backdrop-blur-md flex items-center justify-between gap-2 cursor-pointer touch-manipulation rounded-t-2xl"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <ChevronUp className="w-4 h-4 shrink-0" style={{ color: accentHex }} />
+          <span className="text-xs font-display font-semibold text-white truncate">
+            Controls, Model &amp; Logs
+          </span>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {debugLogs.length > 0 && (
+            <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-mono text-amber-300">
+              {debugLogs.length} logs
+            </span>
           )}
+          <span className="text-[10px] font-mono text-[#C8CDD3]/70 uppercase">
+            {liveProvider}
+          </span>
         </div>
       </div>
 
-      {/* BOTTOM CONTROLS & MODE BAR (Fixed height, safe-area aware) */}
-      <div className="w-full max-w-lg mx-auto shrink-0 px-3 pt-1 pb-1 flex items-center justify-between gap-2 text-xs">
-        <div className="bg-zinc-900/80 p-0.5 rounded-xl border border-zinc-800 flex">
-          <button
-            type="button"
-            onClick={() => setMode('continuous')}
-            className={cn(
-              "px-3 py-1.5 rounded-lg font-bold uppercase tracking-wider transition-all text-[9.5px]",
-              mode === 'continuous' ? "bg-zinc-800 text-white shadow-inner" : "text-zinc-500 hover:text-zinc-300"
-            )}
+      {/* SLIDE-UP BOTTOM DRAWER: Debug Log, Model Picker, Persona/Voice Switcher, Media & Settings */}
+      <AnimatePresence>
+        {isLiveDrawerOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Live Voice Controls Drawer"
+            className="fixed inset-0 z-40 flex items-end justify-center bg-black/75 backdrop-blur-sm"
           >
-            Continuous
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('push')}
-            className={cn(
-              "px-3 py-1.5 rounded-lg font-bold uppercase tracking-wider transition-all text-[9.5px]",
-              mode === 'push' ? "bg-zinc-800 text-white shadow-inner" : "text-zinc-500 hover:text-zinc-300"
-            )}
-          >
-            Push-to-Talk
-          </button>
-        </div>
+            <div className="absolute inset-0" onClick={() => setIsLiveDrawerOpen(false)} />
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              transition={{ type: 'spring', damping: 28, stiffness: 280 }}
+              className="relative z-10 w-full max-w-lg max-h-[82dvh] bg-[#0A0E14] border-t border-x border-[#C8CDD3]/25 rounded-t-3xl flex flex-col overflow-hidden shadow-2xl"
+              style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom))' }}
+            >
+              {/* Drawer Drag Handle & Header */}
+              <div
+                onTouchStart={(e) => {
+                  drawerTouchStartYRef.current = e.touches[0]?.clientY ?? null;
+                }}
+                onTouchEnd={(e) => {
+                  const startY = drawerTouchStartYRef.current;
+                  const endY = e.changedTouches[0]?.clientY ?? null;
+                  drawerTouchStartYRef.current = null;
+                  if (startY !== null && endY !== null && endY - startY > 36) {
+                    setIsLiveDrawerOpen(false);
+                  }
+                }}
+                className="px-4 pt-3 pb-3 border-b border-[#C8CDD3]/15 flex items-center justify-between shrink-0"
+              >
+                <div className="flex items-center gap-2">
+                  <Sliders className="w-4 h-4" style={{ color: accentHex }} />
+                  <h3 className="text-sm font-display font-bold text-white">
+                    Live Controls, Models &amp; Debug
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsLiveDrawerOpen(false)}
+                  className="min-h-[48px] min-w-[48px] flex items-center justify-center rounded-xl text-[#C8CDD3] hover:text-white hover:bg-white/5"
+                  aria-label="Close Live drawer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
 
-        <div className="text-[10px] text-zinc-500 truncate text-right">
-          {mode === 'push' 
-            ? (isPushing ? "Listening..." : "Hold orb to speak") 
-            : (isSpeaking ? "Sierra speaking..." : (userSpeechDetected ? "Hearing you..." : "Continuous mic on"))}
-        </div>
-      </div>
+              {/* Drawer Scrollable Body */}
+              <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+                {/* Quick Actions Row: Debug Log, Persona, Voice, Language, Audio Mode, Cam, Screen */}
+                <div
+                  data-testid="live-top-controls-row"
+                  className="grid grid-cols-2 sm:grid-cols-3 gap-2"
+                >
+                  <button
+                    type="button"
+                    data-testid="live-control-debuglog"
+                    onClick={() => {
+                      setIsLiveDrawerOpen(false);
+                      setIsDebugLogOpen(true);
+                    }}
+                    className="min-h-[48px] px-3 py-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/35 text-xs font-semibold text-amber-300 flex items-center justify-center gap-2"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                    <span>Debug Log ({debugLogs.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="live-control-persona"
+                    onClick={() => setIsPersonaModalOpen(true)}
+                    className="min-h-[48px] px-3 py-2 rounded-xl sci-card-interactive text-xs font-semibold text-white flex items-center justify-center gap-1.5"
+                  >
+                    <span>{currentIdentityObj.avatar}</span>
+                    <span className="truncate">
+                      {currentIdentityObj.name} ({currentPersonaObj.name})
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="live-control-voice"
+                    onClick={() => setIsVoiceModalOpen(true)}
+                    className="min-h-[48px] px-3 py-2 rounded-xl sci-card-interactive text-xs font-semibold text-white flex items-center justify-center gap-1.5"
+                  >
+                    <Volume2 className="w-4 h-4 shrink-0" style={{ color: accentHex }} />
+                    <span className="truncate">{selectedVoice}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="live-control-language"
+                    onClick={() => setIsLanguageModalOpen(true)}
+                    className="min-h-[48px] px-3 py-2 rounded-xl sci-card-interactive text-xs font-semibold text-white flex items-center justify-center gap-1.5"
+                  >
+                    <span>{currentLangObj.flag}</span>
+                    <span className="font-mono">{currentLangObj.code}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="live-control-audiomode"
+                    onClick={() =>
+                      handleToggleAudioOutputMode(audioOutputMode === 'headphones' ? 'speaker' : 'headphones')
+                    }
+                    className={cn(
+                      'min-h-[48px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all',
+                      audioOutputMode === 'headphones'
+                        ? 'bg-emerald-600/20 border-emerald-500/45 text-emerald-300'
+                        : 'bg-[#101620] border-[#C8CDD3]/20 text-[#C8CDD3]'
+                    )}
+                  >
+                    {audioOutputMode === 'headphones' ? (
+                      <Headphones className="w-4 h-4 text-emerald-400" />
+                    ) : (
+                      <Volume2 className="w-4 h-4" />
+                    )}
+                    <span className="capitalize">{audioOutputMode}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="live-control-camera"
+                    onClick={toggleCamera}
+                    className={cn(
+                      'min-h-[48px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all',
+                      isCameraActive
+                        ? 'bg-white/15 text-white animate-pulse'
+                        : 'bg-[#101620] border-[#C8CDD3]/20 text-[#C8CDD3]'
+                    )}
+                    style={isCameraActive ? { borderColor: accentHex, color: accentHex } : undefined}
+                  >
+                    {isCameraActive ? <Camera className="w-4 h-4" /> : <CameraOff className="w-4 h-4" />}
+                    <span>Camera</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="live-control-screenshare"
+                    onClick={toggleScreenShare}
+                    className={cn(
+                      'min-h-[48px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-all',
+                      isScreenShareActive
+                        ? 'bg-white/15 text-white animate-pulse'
+                        : 'bg-[#101620] border-[#C8CDD3]/20 text-[#C8CDD3]'
+                    )}
+                    style={isScreenShareActive ? { borderColor: accentHex, color: accentHex } : undefined}
+                  >
+                    {isScreenShareActive ? <Monitor className="w-4 h-4" /> : <MonitorOff className="w-4 h-4" />}
+                    <span>Screen Share</span>
+                  </button>
+                </div>
+
+                {/* Model & Engine Card */}
+                <div className="sci-card rounded-2xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-display font-bold uppercase tracking-wider text-white">
+                      <Sparkles className="w-3.5 h-3.5" style={{ color: accentHex }} />
+                      <span>Voice Model &amp; Engine</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {(liveProvider === 'local' || liveProvider === 'openrouter') && (
+                        <span
+                          data-testid="local-voice-status-badge"
+                          className={cn(
+                            'text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border',
+                            localVoiceStatus === 'error'
+                              ? 'bg-red-500/20 border-red-500/40 text-red-300'
+                              : localVoiceStatus === 'interrupted'
+                                ? 'bg-orange-500/20 border-orange-500/40 text-orange-300'
+                                : localVoiceStatus === 'speaking'
+                                  ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-200'
+                                  : localVoiceStatus === 'thinking' ||
+                                      localVoiceStatus === 'loading_model' ||
+                                      localVoiceStatus === 'downloading'
+                                    ? 'bg-amber-500/20 border-amber-500/40 text-amber-200'
+                                    : 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                          )}
+                        >
+                          {localVoiceStatus === 'downloading'
+                            ? 'Downloading'
+                            : localVoiceStatus === 'loading_model'
+                              ? 'Loading model'
+                              : localVoiceStatus === 'listening'
+                                ? 'Listening'
+                                : localVoiceStatus === 'thinking'
+                                  ? 'Thinking...'
+                                  : localVoiceStatus === 'speaking'
+                                    ? 'Speaking'
+                                    : localVoiceStatus === 'interrupted'
+                                      ? 'Interrupted'
+                                      : localVoiceStatus === 'error'
+                                        ? 'Error'
+                                        : liveProvider === 'openrouter'
+                                          ? 'OpenRouter Ready'
+                                          : 'Offline Ready'}
+                        </span>
+                      )}
+                      <span
+                        className={cn(
+                          'text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border',
+                          contentMode === 'mature'
+                            ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                            : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        )}
+                      >
+                        {contentMode === 'mature' ? '18+ Mature' : 'SFW'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {lastAnsweredLiveModel && (
+                    <div
+                      data-testid="live-answered-model-label"
+                      className="text-[10px] font-mono px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/20 text-[#C8CDD3]"
+                    >
+                      Answered by: <span style={{ color: accentHex }}>{lastAnsweredLiveModel}</span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-[10px] font-semibold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                        Live Provider
+                      </label>
+                      <select
+                        data-testid="live-provider-select"
+                        value={liveProvider}
+                        disabled={isActive}
+                        onChange={(e) => {
+                          const next = setLiveVoiceProvider(e.target.value as LiveVoiceProviderId);
+                          setLiveProviderState(next);
+                          setConnectionError(null);
+                          setOpenRouterModelError(null);
+                          addDebugLog('LiveVoice:ProviderSwitch', `Switched Live provider to "${next}"`);
+                        }}
+                        className="w-full min-h-[48px] bg-[#0A0E14] border border-[#C8CDD3]/20 text-white text-xs rounded-xl px-3"
+                      >
+                        <option value="gemini">Gemini Live (Cloud)</option>
+                        <option value="openrouter">OpenRouter (Cloud Uncensored)</option>
+                        <option value="local">Local (on-phone)</option>
+                      </select>
+                    </div>
+
+                    {liveProvider === 'gemini' ? (
+                      <div>
+                        <label className="text-[10px] font-semibold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                          Live Model
+                        </label>
+                        <Select value={voiceModel} onValueChange={setVoiceModel} disabled={isActive}>
+                          <SelectTrigger className="w-full min-h-[48px] bg-[#0A0E14] border border-[#C8CDD3]/20 text-white text-xs rounded-xl">
+                            <SelectValue placeholder="Model" />
+                          </SelectTrigger>
+                          <SelectContent className="bg-[#101620] border-[#C8CDD3]/25 text-slate-100 text-xs">
+                            {LIVE_VOICE_MODELS.map((m) => {
+                              const supportsTools = doesModelSupportFunctionCalling(m.id);
+                              return (
+                                <SelectItem key={m.id} value={m.id} className="text-xs">
+                                  {m.name}
+                                  {!supportsTools ? ' — no tool support' : ''}
+                                </SelectItem>
+                              );
+                            })}
+                          </SelectContent>
+                        </Select>
+                        {!doesModelSupportFunctionCalling(customVoiceModel.trim() || voiceModel) && (
+                          <span className="mt-1 inline-block text-[10px] font-semibold text-amber-400">
+                            no tool support
+                          </span>
+                        )}
+                      </div>
+                    ) : liveProvider === 'openrouter' ? (
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[10px] font-semibold text-[#C8CDD3]/75 uppercase tracking-wider">
+                            OpenRouter Model
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => void refreshOpenRouterFreeModels()}
+                            className="text-[10px] underline"
+                            style={{ color: accentHex }}
+                          >
+                            {isLoadingFreeModels ? 'Loading...' : `Refresh Free (${openRouterFreeModels.length})`}
+                          </button>
+                        </div>
+                        <select
+                          data-testid="openrouter-live-model-select"
+                          value={openRouterSettings.selectedModel}
+                          onChange={(e) => {
+                            const updated = saveOpenRouterModelSettings({
+                              selectedModel: e.target.value,
+                            });
+                            setOpenRouterSettingsState(updated);
+                            setOpenRouterModelError(null);
+                          }}
+                          className="w-full min-h-[48px] bg-[#0A0E14] border border-[#C8CDD3]/20 text-white text-xs rounded-xl px-3"
+                        >
+                          <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
+                            Dolphin Mistral 24B Venice (Paid Default ~$0.20/$0.90/M)
+                          </option>
+                          {openRouterFreeModels.map((fm) => (
+                            <option key={fm.id} value={fm.id}>
+                              {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <div className="flex items-end">
+                        <Button
+                          variant="outline"
+                          data-testid="open-local-models-modal-btn"
+                          onClick={() => setShowLocalDownloadModal(true)}
+                          className="w-full min-h-[48px] border-[#C8CDD3]/25 text-white hover:bg-white/5 text-xs rounded-xl"
+                        >
+                          Manage Local Models &amp; Offline Settings
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+
+                  {liveProvider === 'openrouter' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <label className="min-h-[44px] inline-flex items-center gap-2 text-xs text-[#C8CDD3] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          data-testid="openrouter-try-free-first-toggle"
+                          checked={contentMode === 'mature' ? false : openRouterSettings.tryFreeFirst}
+                          disabled={contentMode === 'mature'}
+                          onChange={(e) => {
+                            const updated = saveOpenRouterModelSettings({
+                              tryFreeFirst: e.target.checked,
+                            });
+                            setOpenRouterSettingsState(updated);
+                          }}
+                          className="rounded border-[#C8CDD3]/30 bg-[#0A0E14] disabled:opacity-50"
+                        />
+                        <span>
+                          {contentMode === 'mature'
+                            ? 'Try free first (disabled in 18+ Mature mode)'
+                            : 'Try free first (auto-falls back to paid default on error)'}
+                        </span>
+                      </label>
+                      <button
+                        type="button"
+                        data-testid="openrouter-manage-stt-btn"
+                        onClick={() => setShowLocalDownloadModal(true)}
+                        className="min-h-[44px] text-xs underline"
+                        style={{ color: accentHex }}
+                      >
+                        Whisper STT Models
+                      </button>
+                    </div>
+                  )}
+
+                  {isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) && (
+                    <div>
+                      <label className="text-[10px] font-semibold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                        Thinking Level (Extended Thinking)
+                      </label>
+                      <div className="grid grid-cols-3 gap-1.5" data-testid="live-voice-thinking-level-selector">
+                        {VALID_THINKING_LEVELS.map((lvl) => (
+                          <button
+                            key={lvl}
+                            type="button"
+                            disabled={isActive}
+                            onClick={() => {
+                              const validated = setGeminiThinkingLevel(lvl);
+                              setThinkingLevelState(validated);
+                            }}
+                            className={cn(
+                              'min-h-[48px] rounded-xl text-xs font-semibold uppercase tracking-wider border transition-all',
+                              thinkingLevel === lvl
+                                ? 'bg-white/10 text-white'
+                                : 'bg-[#0A0E14] border-[#C8CDD3]/20 text-[#C8CDD3]/75 hover:text-white'
+                            )}
+                            style={thinkingLevel === lvl ? { borderColor: accentHex, color: accentHex } : undefined}
+                          >
+                            {lvl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="text-[10px] font-semibold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                      Barge-In Sensitivity (Mic RMS Gate)
+                    </label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(['low', 'medium', 'high'] as const).map((sens) => (
+                        <button
+                          key={sens}
+                          type="button"
+                          onClick={() => {
+                            setBargeInSensitivity(sens);
+                            if (typeof localStorage !== 'undefined') {
+                              localStorage.setItem('sierra_bargein_sensitivity', sens);
+                            }
+                          }}
+                          className={cn(
+                            'min-h-[48px] rounded-xl text-[11px] font-semibold uppercase tracking-wider border transition-all',
+                            bargeInSensitivity === sens
+                              ? 'bg-white/10 text-white'
+                              : 'bg-[#0A0E14] border-[#C8CDD3]/20 text-[#C8CDD3]/75 hover:text-white'
+                          )}
+                          style={bargeInSensitivity === sens ? { borderColor: accentHex, color: accentHex } : undefined}
+                        >
+                          {sens === 'low' ? 'Low (0.025)' : sens === 'medium' ? 'Med (0.015)' : 'High (0.008)'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    data-testid="live-open-full-settings"
+                    onClick={() => {
+                      setIsLiveDrawerOpen(false);
+                      onOpenSettings('live');
+                    }}
+                    className="w-full min-h-[48px] rounded-xl border border-[#C8CDD3]/20 bg-[#101620] hover:bg-white/5 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                    style={{ color: accentHex }}
+                  >
+                    <Settings className="w-4 h-4" />
+                    <span>Open full settings</span>
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* PERSONA MODAL (Identity, Persona, Content Mode, Custom Directives) */}
       <PersonaVoiceModal
@@ -6149,6 +6323,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         onChanged={(newId, newPId) => {
           setCompanionIdentity(newId);
           setSelectedPersona(newPId);
+          notifyIdentityChanged(newId);
           const updatedLiveCfg = getLiveVoiceConfig(newPId, newId);
           setSelectedVoice(updatedLiveCfg.voiceId);
           setLiveAccent(updatedLiveCfg.accent);
@@ -6166,6 +6341,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         onClose={() => setIsVoiceModalOpen(false)}
         mode="live-voice"
         onChanged={(newId, newPId, newVId) => {
+          notifyIdentityChanged(newId);
           const updatedLiveCfg = getLiveVoiceConfig(newPId, newId);
           if (SUPPORTED_LIVE_VOICES.includes(newVId as LiveVoiceName)) {
             setSelectedVoice(newVId as LiveVoiceName);
@@ -6177,9 +6353,13 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           const nextLocale = deriveLanguageCodeFromAccent(updatedLiveCfg.accent, selectedLanguage);
           setSelectedLanguage(nextLocale);
           if (isActiveRef.current) {
-            toast.info(`Restarting Live session with ${updatedLiveCfg.voiceId} (${updatedLiveCfg.accent || 'Default accent'} • ${nextLocale} • ${updatedLiveCfg.tone || 'Natural tone'})`);
+            toast.info(
+              `Restarting Live session with ${updatedLiveCfg.voiceId} (${updatedLiveCfg.accent || 'Default accent'} • ${nextLocale} • ${updatedLiveCfg.tone || 'Natural tone'})`
+            );
           } else {
-            toast.success(`Live voice updated: ${updatedLiveCfg.voiceId} (${updatedLiveCfg.accent || 'Default accent'} • ${nextLocale} • ${updatedLiveCfg.tone || 'Natural tone'}) — applies when session starts`);
+            toast.success(
+              `Live voice updated: ${updatedLiveCfg.voiceId} (${updatedLiveCfg.accent || 'Default accent'} • ${nextLocale} • ${updatedLiveCfg.tone || 'Natural tone'}) — applies when session starts`
+            );
           }
           restartLiveSessionIfActive();
         }}
@@ -6192,23 +6372,23 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3"
         >
-          <div className="bg-zinc-950 border border-indigo-500/40 rounded-2xl w-full max-w-sm max-h-[85vh] flex flex-col p-4 shadow-2xl space-y-3 animate-in fade-in zoom-in-95">
-            <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
+          <div className="bg-[#0A0E14] border border-[#C8CDD3]/25 rounded-2xl w-full max-w-sm max-h-[85vh] flex flex-col p-4 shadow-2xl space-y-3 animate-in fade-in zoom-in-95">
+            <div className="flex items-center justify-between pb-2 border-b border-[#C8CDD3]/15">
               <div className="flex items-center gap-2">
-                <Globe className="w-4 h-4 text-indigo-400" />
-                <h3 className="text-sm font-bold text-zinc-100">Spoken Language Lock</h3>
+                <Globe className="w-4 h-4" style={{ color: accentHex }} />
+                <h3 className="text-sm font-display font-bold text-white">Spoken Language Lock</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setIsLanguageModalOpen(false)}
-                className="p-1 text-zinc-400 hover:text-white rounded-lg"
+                className="min-h-[48px] min-w-[48px] flex items-center justify-center text-[#C8CDD3] hover:text-white rounded-xl"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <p className="text-[11px] text-zinc-400">
-              Select the language Sierra must strictly adhere to. Automatic language switching is disabled to prevent drift.
+            <p className="text-[11px] text-[#C8CDD3]/75">
+              Select the language {currentIdentityObj.name} must strictly adhere to. Automatic language switching is disabled to prevent drift.
             </p>
 
             <div className="flex-1 overflow-y-auto space-y-1.5 pr-1">
@@ -6220,20 +6400,21 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                     type="button"
                     onClick={() => handleSelectLanguage(lang.code)}
                     className={cn(
-                      "w-full p-2.5 rounded-xl border text-left transition-all flex items-center justify-between text-xs",
+                      'w-full min-h-[48px] p-3 rounded-xl border text-left transition-all flex items-center justify-between text-xs',
                       isSelected
-                        ? "bg-indigo-950/40 border-indigo-500 text-indigo-100"
-                        : "bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                        ? 'bg-white/10 text-white'
+                        : 'bg-[#101620] border-[#C8CDD3]/15 text-[#C8CDD3] hover:border-[#C8CDD3]/35'
                     )}
+                    style={isSelected ? { borderColor: accentHex } : undefined}
                   >
                     <div className="flex items-center gap-2.5">
                       <span className="text-lg">{lang.flag}</span>
                       <div>
-                        <div className="font-semibold text-zinc-100">{lang.name}</div>
-                        <div className="text-[10px] text-zinc-500">{lang.nativeName}</div>
+                        <div className="font-semibold text-white">{lang.name}</div>
+                        <div className="text-[10px] text-[#C8CDD3]/65">{lang.nativeName}</div>
                       </div>
                     </div>
-                    <span className="font-mono text-[10px] text-zinc-400">{lang.code}</span>
+                    <span className="font-mono text-[10px] text-[#C8CDD3]/75">{lang.code}</span>
                   </button>
                 );
               })}
@@ -6242,23 +6423,21 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         </div>
       )}
 
-      {/* On-Demand Diagnostic Pipeline Debug Log Modal / Bottom Sheet (Fix 3) */}
+      {/* On-Demand Diagnostic Pipeline Debug Log Modal / Bottom Sheet */}
       {isDebugLogOpen && (
         <div
           role="dialog"
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
         >
-          {/* Backdrop click to close */}
           <div className="absolute inset-0" onClick={() => setIsDebugLogOpen(false)} />
 
-          <div className="relative z-10 bg-zinc-950 border border-amber-500/40 rounded-t-2xl sm:rounded-2xl w-full max-w-lg max-h-[85vh] flex flex-col p-4 shadow-2xl space-y-3 animate-in fade-in slide-in-from-bottom-6 sm:zoom-in-95">
-            {/* Header */}
-            <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
+          <div className="relative z-10 bg-[#0A0E14] border border-amber-500/40 rounded-t-2xl sm:rounded-2xl w-full max-w-lg max-h-[85vh] flex flex-col p-4 shadow-2xl space-y-3 animate-in fade-in slide-in-from-bottom-6 sm:zoom-in-95">
+            <div className="flex items-center justify-between pb-2 border-b border-[#C8CDD3]/15">
               <div className="flex items-center gap-1.5 text-amber-400">
                 <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-                <span className="text-xs font-bold uppercase tracking-wider">Pipeline Stage Debug Output</span>
-                <span className="text-zinc-500 font-mono text-[10px]">({debugLogs.length} events)</span>
+                <span className="text-xs font-display font-bold uppercase tracking-wider">Pipeline Stage Debug Output</span>
+                <span className="text-[#C8CDD3]/65 font-mono text-[10px]">({debugLogs.length} events)</span>
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -6268,23 +6447,23 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                     setIsFallbackModalOpen(true);
                   }}
                   disabled={debugLogs.length === 0}
-                  className="text-[10px] text-zinc-400 hover:text-zinc-200 underline font-sans flex items-center gap-1 disabled:opacity-30 disabled:no-underline"
+                  className="min-h-[40px] px-2 text-[11px] text-[#C8CDD3] hover:text-white underline font-sans flex items-center gap-1 disabled:opacity-30 disabled:no-underline"
                 >
-                  <FileText className="w-3 h-3" />
+                  <FileText className="w-3.5 h-3.5" />
                   <span>View Text</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setShowClearConfirm(true)}
                   disabled={debugLogs.length === 0}
-                  className="text-[10px] text-zinc-400 hover:text-red-300 underline font-sans disabled:opacity-30 disabled:no-underline"
+                  className="min-h-[40px] px-2 text-[11px] text-[#C8CDD3] hover:text-red-300 underline font-sans disabled:opacity-30 disabled:no-underline"
                 >
                   Clear
                 </button>
                 <button
                   type="button"
                   onClick={() => setIsDebugLogOpen(false)}
-                  className="p-1 text-zinc-400 hover:text-white rounded-lg active:bg-zinc-800"
+                  className="min-h-[48px] min-w-[48px] flex items-center justify-center text-[#C8CDD3] hover:text-white rounded-xl active:bg-white/10"
                   aria-label="Close debug logs"
                 >
                   <X className="w-4 h-4" />
@@ -6292,34 +6471,40 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
               </div>
             </div>
 
-            {/* Log event scroll area */}
-            <div className="font-mono text-[10.5px] leading-relaxed flex-1 min-h-[160px] max-h-64 sm:max-h-80 overflow-y-auto space-y-1 pr-1 bg-black/60 p-2.5 rounded-xl border border-zinc-900">
+            <div className="font-mono text-[10.5px] leading-relaxed flex-1 min-h-[160px] max-h-64 sm:max-h-80 overflow-y-auto space-y-1 pr-1 bg-black/60 p-2.5 rounded-xl border border-[#C8CDD3]/15">
               {debugLogs.length === 0 ? (
-                <p className="text-zinc-500 italic py-4 text-center font-sans text-xs">
+                <p className="text-[#C8CDD3]/60 italic py-4 text-center font-sans text-xs">
                   No pipeline events logged yet. Tap the orb to trigger speech recognition.
                 </p>
               ) : (
                 debugLogs.map((log) => (
-                  <div key={log.id} className="border-b border-zinc-900/80 pb-0.5">
-                    <span className="text-zinc-500">[{log.time}]</span>{' '}
-                    <span className={cn(
-                      "font-bold",
-                      log.stage.includes('Error') || log.stage.includes('Catch') ? "text-red-400" :
-                      log.stage.includes('partialResults') ? "text-cyan-300" :
-                      log.stage.includes('listeningState') ? "text-yellow-300" :
-                      log.stage.includes('commit') ? "text-emerald-400" :
-                      log.stage.includes('streamChat') ? "text-purple-300" : "text-amber-300"
-                    )}>
+                  <div key={log.id} className="border-b border-white/5 pb-0.5">
+                    <span className="text-[#C8CDD3]/55">[{log.time}]</span>{' '}
+                    <span
+                      className={cn(
+                        'font-bold',
+                        log.stage.includes('Error') || log.stage.includes('Catch')
+                          ? 'text-red-400'
+                          : log.stage.includes('partialResults')
+                            ? 'text-cyan-300'
+                            : log.stage.includes('listeningState')
+                              ? 'text-yellow-300'
+                              : log.stage.includes('commit')
+                                ? 'text-emerald-400'
+                                : log.stage.includes('streamChat')
+                                  ? 'text-cyan-200'
+                                  : 'text-amber-300'
+                      )}
+                    >
                       [{log.stage}]
                     </span>{' '}
-                    <span className="text-zinc-300 break-all">{log.detail}</span>
+                    <span className="text-slate-200 break-all">{log.detail}</span>
                   </div>
                 ))
               )}
               <div ref={debugScrollRef} />
             </div>
 
-            {/* Clear confirmation prompt */}
             {showClearConfirm && (
               <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-red-950/70 border border-red-500/50 rounded-xl text-xs">
                 <div className="flex items-center gap-1.5 text-red-200 font-medium">
@@ -6330,14 +6515,14 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                   <button
                     type="button"
                     onClick={handleClearConfirm}
-                    className="min-h-[38px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 active:bg-red-700 text-white rounded-lg font-semibold text-xs flex items-center justify-center transition-all active:scale-95 shadow-sm"
+                    className="min-h-[48px] px-3.5 py-1.5 bg-red-600 hover:bg-red-500 active:bg-red-700 text-white rounded-lg font-semibold text-xs flex items-center justify-center transition-all active:scale-95 shadow-sm"
                   >
                     Yes, Clear
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowClearConfirm(false)}
-                    className="min-h-[38px] px-3.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 active:bg-zinc-750 text-zinc-300 rounded-lg text-xs flex items-center justify-center transition-all active:scale-95"
+                    className="min-h-[48px] px-3.5 py-1.5 bg-[#101620] hover:bg-white/10 text-[#C8CDD3] rounded-lg text-xs flex items-center justify-center transition-all active:scale-95"
                   >
                     Cancel
                   </button>
@@ -6345,19 +6530,17 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
               </div>
             )}
 
-            {/* Diagnostic Export and Management Actions */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => copyDebugLogs()}
                 disabled={debugLogs.length === 0}
                 className={cn(
-                  "min-h-[44px] px-3 py-2 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all active:scale-95 shadow-sm",
+                  'min-h-[48px] px-3 py-2 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all active:scale-95 shadow-sm',
                   debugLogs.length === 0
-                    ? "bg-zinc-900/50 border border-zinc-800 text-zinc-600 cursor-not-allowed"
-                    : "bg-amber-500/20 hover:bg-amber-500/30 active:bg-amber-500/40 border border-amber-500/50 text-amber-300"
+                    ? 'bg-[#101620]/50 border border-[#C8CDD3]/10 text-[#C8CDD3]/40 cursor-not-allowed'
+                    : 'bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-300'
                 )}
-                title="Copy all debug events to clipboard"
               >
                 {isCopied ? (
                   <>
@@ -6377,15 +6560,14 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                 onClick={() => copyDebugLogs(20)}
                 disabled={debugLogs.length === 0}
                 className={cn(
-                  "min-h-[44px] px-3 py-2 rounded-xl font-medium text-xs flex items-center justify-center gap-2 transition-all active:scale-95",
+                  'min-h-[48px] px-3 py-2 rounded-xl font-medium text-xs flex items-center justify-center gap-2 transition-all active:scale-95',
                   debugLogs.length === 0
-                    ? "bg-zinc-900/50 border border-zinc-800 text-zinc-600 cursor-not-allowed"
-                    : "bg-zinc-900 hover:bg-zinc-800 active:bg-zinc-750 border border-zinc-700/60 text-zinc-200"
+                    ? 'bg-[#101620]/50 border border-[#C8CDD3]/10 text-[#C8CDD3]/40 cursor-not-allowed'
+                    : 'bg-[#101620] hover:bg-white/10 border border-[#C8CDD3]/20 text-slate-200'
                 )}
-                title="Copy the most recent 20 lines to clipboard"
               >
-                <FileText className="w-4 h-4 shrink-0 text-zinc-400" />
-                <span>Copy Last 20 Lines</span>
+                <FileText className="w-4 h-4 shrink-0 text-[#C8CDD3]" />
+                <span>Copy Last 20</span>
               </button>
 
               <button
@@ -6393,15 +6575,14 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                 onClick={() => setShowClearConfirm(true)}
                 disabled={debugLogs.length === 0}
                 className={cn(
-                  "min-h-[44px] px-3 py-2 rounded-xl font-medium text-xs flex items-center justify-center gap-2 transition-all active:scale-95",
+                  'min-h-[48px] px-3 py-2 rounded-xl font-medium text-xs flex items-center justify-center gap-2 transition-all active:scale-95',
                   debugLogs.length === 0
-                    ? "bg-zinc-900/50 border border-zinc-800 text-zinc-600 cursor-not-allowed"
-                    : "bg-zinc-900 hover:bg-red-950/40 active:bg-red-950/60 border border-zinc-800 hover:border-red-500/40 text-zinc-400 hover:text-red-300"
+                    ? 'bg-[#101620]/50 border border-[#C8CDD3]/10 text-[#C8CDD3]/40 cursor-not-allowed'
+                    : 'bg-[#101620] hover:bg-red-950/40 border border-[#C8CDD3]/20 hover:border-red-500/40 text-[#C8CDD3] hover:text-red-300'
                 )}
-                title="Clear all recorded events"
               >
                 <Trash2 className="w-4 h-4 shrink-0" />
-                <span>Clear Debug Log</span>
+                <span>Clear Log</span>
               </button>
             </div>
           </div>
@@ -6415,21 +6596,19 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-4"
         >
-          <div className="bg-zinc-900 border border-zinc-700/80 rounded-2xl w-full max-w-lg p-4 shadow-2xl flex flex-col max-h-[85vh] space-y-3 animate-in fade-in zoom-in-95">
-            <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
+          <div className="bg-[#0A0E14] border border-[#C8CDD3]/25 rounded-2xl w-full max-w-lg p-4 shadow-2xl flex flex-col max-h-[85vh] space-y-3 animate-in fade-in zoom-in-95">
+            <div className="flex items-center justify-between pb-2 border-b border-[#C8CDD3]/15">
               <div>
-                <h3 className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
+                <h3 className="text-sm font-display font-semibold text-slate-100 flex items-center gap-2">
                   <Copy className="w-4 h-4 text-amber-400" />
                   Diagnostic Debug Log
                 </h3>
-                <p className="text-[11px] text-zinc-400">
-                  Select all and copy to paste into ChatGPT:
-                </p>
+                <p className="text-[11px] text-[#C8CDD3]/70">Select all and copy:</p>
               </div>
               <button
                 type="button"
                 onClick={() => setIsFallbackModalOpen(false)}
-                className="min-h-[48px] min-w-[48px] p-2 flex items-center justify-center text-zinc-400 hover:text-white rounded-lg active:bg-zinc-800"
+                className="min-h-[48px] min-w-[48px] p-2 flex items-center justify-center text-[#C8CDD3] hover:text-white rounded-lg active:bg-white/10"
                 aria-label="Close dialog"
               >
                 <X className="w-5 h-5" />
@@ -6441,7 +6620,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
               readOnly
               value={fallbackLogText}
               onClick={(e) => (e.target as HTMLTextAreaElement).select()}
-              className="flex-1 w-full min-h-[220px] font-mono text-[11px] leading-relaxed bg-black/90 text-zinc-200 p-3 rounded-xl border border-zinc-800 focus:outline-none focus:ring-1 focus:ring-amber-500 select-all resize-none"
+              className="flex-1 w-full min-h-[220px] font-mono text-[11px] leading-relaxed bg-black/90 text-slate-200 p-3 rounded-xl border border-[#C8CDD3]/20 focus:outline-none select-all resize-none"
             />
 
             <div className="flex items-center justify-end gap-2 pt-1">
@@ -6453,21 +6632,21 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                     fallbackTextareaRef.current.select();
                     try {
                       document.execCommand('copy');
-                      toast.success("Debug log copied. Paste it into ChatGPT.");
+                      toast.success('Debug log copied.');
                     } catch (_) {
                       toast.info("Text selected! Use your device's copy option.");
                     }
                   }
                 }}
-                className="min-h-[48px] px-4 py-2 bg-amber-500 hover:bg-amber-400 active:bg-amber-600 text-black font-semibold text-xs rounded-xl flex items-center gap-2 active:scale-95 transition-all shadow-sm"
+                className="min-h-[48px] px-4 py-2 bg-amber-500 hover:bg-amber-400 text-black font-semibold text-xs rounded-xl flex items-center gap-2 active:scale-95 transition-all shadow-sm"
               >
                 <Copy className="w-4 h-4" />
-                Select & Copy All
+                Select &amp; Copy All
               </button>
               <button
                 type="button"
                 onClick={() => setIsFallbackModalOpen(false)}
-                className="min-h-[48px] px-4 py-2 bg-zinc-800 hover:bg-zinc-700 active:bg-zinc-750 text-zinc-200 text-xs font-medium rounded-xl active:scale-95 transition-all"
+                className="min-h-[48px] px-4 py-2 bg-[#101620] hover:bg-white/10 text-slate-200 text-xs font-medium rounded-xl active:scale-95 transition-all"
               >
                 Close
               </button>

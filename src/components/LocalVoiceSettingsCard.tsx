@@ -354,8 +354,8 @@ export function LocalVoiceSettingsCard({
     <Card
       data-testid="local-voice-settings-card"
       className={cn(
-        'bg-zinc-900/80 border-zinc-800 shadow-xl rounded-2xl p-5 space-y-4 text-zinc-100',
-        isModal && 'border-purple-500/50 bg-zinc-950',
+        'sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 space-y-4 text-zinc-100',
+        isModal && 'border-cyan-400/50 bg-[#0A0E14]',
       )}
     >
       {/* Header */}
@@ -653,7 +653,7 @@ export function LocalVoiceSettingsCard({
                 data-testid="local-download-selected-models-btn"
                 disabled={isDownloadingBatch || !preflight.hasEnoughStorage}
                 onClick={handleDownloadAllRequired}
-                className="bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold h-8 px-3 rounded-lg"
+                className="min-h-[48px] bg-cyan-500 hover:bg-cyan-400 text-[#071018] text-xs font-bold px-4 rounded-xl"
               >
                 <Download className="w-3.5 h-3.5 mr-1.5" />
                 {isDownloadingBatch ? 'Downloading...' : 'Download Selected Models'}
@@ -664,7 +664,7 @@ export function LocalVoiceSettingsCard({
               variant="outline"
               data-testid="local-delete-models-btn"
               onClick={handleDeleteAllModels}
-              className="border-red-800/60 text-red-300 hover:bg-red-950/50 text-xs h-8 px-2.5 rounded-lg"
+              className="min-h-[48px] border-red-800/60 text-red-300 hover:bg-red-950/50 text-xs px-3.5 rounded-xl"
             >
               <Trash2 className="w-3.5 h-3.5 mr-1" />
               Delete Models
