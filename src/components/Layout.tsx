@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { logout, useSafeAuthState } from '../lib/firebase';
 import { Avatar, AvatarFallback, AvatarImage } from './ui/avatar';
 import { Home, Mic, MessageSquare, Sparkles, Settings, LogOut, Radio } from 'lucide-react';
@@ -11,17 +11,38 @@ import {
 import { IDENTITIES } from '../lib/persona';
 import { useActiveIdentityAccent } from '../lib/themeStore';
 import { triggerHaptic } from '../lib/haptics';
+import { addDebugLog } from '../lib/debugLogStore';
+
+export const VALID_APP_TABS = new Set(['home', 'live', 'chat', 'create', 'settings']);
+
+export function resolvePopStateTabTarget(currentTab: string, eventState: unknown): string | null {
+  if (eventState && typeof eventState === 'object') {
+    const candidate = (eventState as { omniTab?: unknown }).omniTab;
+    if (typeof candidate === 'string' && VALID_APP_TABS.has(candidate) && candidate !== currentTab) {
+      return candidate;
+    }
+  }
+  return null;
+}
 
 interface LayoutProps {
   children: React.ReactNode;
   activeTab: string;
   setActiveTab: (tab: string) => void;
+  onPopStateTab?: (tab: string) => void;
 }
 
-export default function Layout({ children, activeTab, setActiveTab }: LayoutProps) {
+export default function Layout({ children, activeTab, setActiveTab, onPopStateTab }: LayoutProps) {
   const [user] = useSafeAuthState();
   const [bgStatus, setBgStatus] = useState(() => getBackgroundLiveSessionStatus());
   const { identity, accentHex, accentRgb } = useActiveIdentityAccent();
+
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const setActiveTabRef = useRef(setActiveTab);
+  setActiveTabRef.current = setActiveTab;
+  const onPopStateTabRef = useRef(onPopStateTab);
+  onPopStateTabRef.current = onPopStateTab;
 
   useEffect(() => {
     return subscribeBackgroundLiveStatus(setBgStatus);
@@ -35,21 +56,45 @@ export default function Layout({ children, activeTab, setActiveTab }: LayoutProp
     { id: 'settings', icon: Settings, label: 'Settings' },
   ];
 
-  // Handle hardware / browser back navigation for mobile flow
+  // Handle hardware / browser back navigation without clobbering active tabs on spurious popstate events
   useEffect(() => {
-    const handlePopState = () => {
-      if (activeTab !== 'home') {
-        setActiveTab('home');
+    if (typeof window === 'undefined') return;
+    if (!window.history.state?.omniTab) {
+      try {
+        window.history.replaceState(
+          { ...(window.history.state || {}), omniTab: activeTabRef.current },
+          '',
+          `#${activeTabRef.current}`,
+        );
+      } catch (_) {}
+    }
+
+    const handlePopState = (event: PopStateEvent) => {
+      const target = resolvePopStateTabTarget(activeTabRef.current, event.state);
+      addDebugLog(
+        'Nav:PopState',
+        `popstate current=${activeTabRef.current}, state=${JSON.stringify(event.state || null)}, hash=${window.location.hash || '""'}, target=${target || 'ignored'}`,
+      );
+      if (target) {
+        if (onPopStateTabRef.current) {
+          onPopStateTabRef.current(target);
+        } else {
+          setActiveTabRef.current(target);
+        }
       }
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [activeTab, setActiveTab]);
+  }, []);
 
   const handleTabChange = (tabId: string) => {
     if (tabId !== activeTab) {
       triggerHaptic('light');
-      window.history.pushState({ tab: tabId }, '', `#${tabId}`);
+      if (!onPopStateTab && typeof window !== 'undefined' && window.history?.state?.omniTab !== tabId) {
+        try {
+          window.history.pushState({ ...(window.history.state || {}), omniTab: tabId }, '', `#${tabId}`);
+        } catch (_) {}
+      }
       setActiveTab(tabId);
     }
   };

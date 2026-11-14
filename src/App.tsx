@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Layout from './components/Layout';
 import HomeView from './components/HomeView';
 import ChatInterface from './components/ChatInterface';
@@ -16,6 +16,7 @@ import { ActionConfirmDialog } from './components/ActionConfirmDialog';
 import { hydratePersistentStateFromNative } from './config/models';
 import { auditDevicePermissionsOnLaunch } from './lib/deviceControl';
 import { applyThemeAccentCssVars } from './lib/themeStore';
+import { addDebugLog } from './lib/debugLogStore';
 import {
   isBackgroundLiveEnabled,
   isWakeWordEnabled,
@@ -31,36 +32,61 @@ import {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('home');
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
   const [createInitialMode, setCreateInitialMode] = useState<'image' | 'video'>('image');
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('keys');
   const [liveAutoStartTrigger, setLiveAutoStartTrigger] = useState(0);
   const [bgLiveStatus, setBgLiveStatus] = useState(() => getBackgroundLiveSessionStatus());
 
-  const handleOpenSettings = (section?: SettingsSectionId) => {
+  const commitTabChange = useCallback((nextTab: string, source: string, fromPopState = false) => {
+    const prevTab = activeTabRef.current;
+    if (prevTab === nextTab) return;
+    addDebugLog('Nav:TabChange', `${prevTab} -> ${nextTab} (source=${source})`);
+    activeTabRef.current = nextTab;
+    setActiveTab(nextTab);
+    if (!fromPopState && typeof window !== 'undefined' && window.history?.pushState) {
+      if (window.history.state?.omniTab !== nextTab) {
+        try {
+          window.history.pushState({ ...(window.history.state || {}), omniTab: nextTab }, '', `#${nextTab}`);
+        } catch (_) {}
+      }
+    }
+  }, []);
+
+  const handleOpenSettings = useCallback((section?: SettingsSectionId) => {
     if (section) {
       setSettingsSection(section);
     }
-    setActiveTab('settings');
-  };
+    commitTabChange('settings', `open_settings:${section || 'default'}`);
+  }, [commitTabChange]);
 
-  const handleNavigateTab = (tab: string) => {
+  const handleNavigateTab = useCallback((tab: string) => {
     if (tab === 'image') {
       setCreateInitialMode('image');
-      setActiveTab('create');
+      commitTabChange('create', 'navigate:image');
       return;
     }
     if (tab === 'video') {
       setCreateInitialMode('video');
-      setActiveTab('create');
+      commitTabChange('create', 'navigate:video');
       return;
     }
     if (tab === 'integrations') {
       setSettingsSection('integrations');
-      setActiveTab('settings');
+      commitTabChange('settings', 'navigate:integrations');
       return;
     }
-    setActiveTab(tab);
-  };
+    commitTabChange(tab, 'navigate');
+  }, [commitTabChange]);
+
+  const handlePopStateTab = useCallback((tab: string) => {
+    commitTabChange(tab, 'popstate', true);
+  }, [commitTabChange]);
+
+  const handleNavigateToChat = useCallback(() => {
+    commitTabChange('chat', 'settings_to_chat');
+  }, [commitTabChange]);
 
   useEffect(() => {
     applyThemeAccentCssVars();
@@ -81,10 +107,10 @@ export default function App() {
     return subscribeWakeWordDetected((event) => {
       const name = event.identity === 'tyler' ? 'Tyler' : 'Sierra';
       toast.success(`Wake word "${event.keywordLabel}" detected — starting ${name} Live!`);
-      setActiveTab('live');
+      commitTabChange('live', 'wake_word');
       setLiveAutoStartTrigger((prev) => prev + 1);
     });
-  }, []);
+  }, [commitTabChange]);
 
   // Listen for Android Default Assistant gesture (both cold-start and already-running)
   useEffect(() => {
@@ -96,7 +122,7 @@ export default function App() {
       const id = getActiveIdentity();
       const name = id === 'tyler' ? 'Tyler' : 'Sierra';
       toast.info(`Launched via Android Assistant — starting ${name} Live...`);
-      setActiveTab('live');
+      commitTabChange('live', 'assistant_launch');
       setLiveAutoStartTrigger((prev) => prev + 1);
     };
 
@@ -126,7 +152,7 @@ export default function App() {
         listenerHandle.remove().catch(() => {});
       }
     };
-  }, []);
+  }, [commitTabChange]);
 
   const keepLiveMounted =
     activeTab === 'live' ||
@@ -148,14 +174,14 @@ export default function App() {
         return (
           <SettingsView
             initialSection="integrations"
-            onNavigateToChat={() => setActiveTab('chat')}
+            onNavigateToChat={handleNavigateToChat}
           />
         );
       case 'settings':
         return (
           <SettingsView
             initialSection={settingsSection}
-            onNavigateToChat={() => setActiveTab('chat')}
+            onNavigateToChat={handleNavigateToChat}
           />
         );
       default:
@@ -167,7 +193,7 @@ export default function App() {
     <ErrorBoundary>
       <UIProvider>
         <TooltipProvider>
-          <Layout activeTab={activeTab} setActiveTab={handleNavigateTab}>
+          <Layout activeTab={activeTab} setActiveTab={handleNavigateTab} onPopStateTab={handlePopStateTab}>
             {keepLiveMounted && (
               <div
                 className={

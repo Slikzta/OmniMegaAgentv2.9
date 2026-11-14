@@ -488,9 +488,11 @@ export default function ChatInterface({
   const [interimTranscript, setInterimTranscript] = useState('');
   const recognitionRef = useRef<any>(null);
 
-  // Stop speech when component unmounts (tab switch)
+  // Log mount/unmount and stop speech when component unmounts (genuine tab switch)
   useEffect(() => {
+    addDebugLog('Chat:Mount', `ChatInterface mounted (sessionId=${getActiveSessionId()})`);
     return () => {
+      addDebugLog('Chat:Unmount', 'ChatInterface unmounting');
       stopSpeaking('Tab changed / Chat unmounted');
     };
   }, []);

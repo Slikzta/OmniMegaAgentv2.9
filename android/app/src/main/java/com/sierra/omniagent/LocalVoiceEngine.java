@@ -31,18 +31,22 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent. LinkedBlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
+import ai.onnxruntime.NodeInfo;
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
+import ai.onnxruntime.TensorInfo;
 
 /**
  * Native Android on-device voice engine (AudioRecord 16kHz + AEC/NS -> Silero VAD ONNX ->
@@ -204,11 +208,16 @@ public class LocalVoiceEngine {
     private volatile int minUtteranceMs = 300;
     private volatile int preRollMs = 300;
     private volatile int bargeInSustainedMs = 250;
+    private volatile float idleVadThreshold = 0.42f;
     private volatile float bargeInThreshold = 0.55f;
     private volatile float bargeInSpeakerBoost = 0.20f;
     private volatile String ttsEngineType = "android_tts";
     private volatile String activeTtsEngine = "android_tts";
     private volatile String chatTemplate = "llama3";
+    private volatile boolean vadOnnxFallbackLogged = false;
+    private volatile boolean vadSrIsScalar = false;
+    private volatile CountDownLatch pendingAudioInitLatch;
+    private volatile AtomicReference<String> pendingAudioInitError;
 
     // Live telemetry
     private volatile double lastTokensPerSec = 0.0;
@@ -347,7 +356,15 @@ public class LocalVoiceEngine {
         // Reuse already-loaded models if identical
         if (sttOnly && whisperLoaded && loadedWhisperFile != null
                 && loadedWhisperFile.getAbsolutePath().equals(whisperFile.getAbsolutePath())) {
+            if (vadSession == null && vadFile != null && vadFile.exists()) {
+                initSileroVadSession(vadFile);
+            }
             Log.i(TAG, "Reusing already-loaded Whisper & VAD models for STT-only session");
+            listener.onDiagnosticLog(
+                    0,
+                    "LocalVoice:ModelsReady",
+                    "Reused Whisper=" + whisperFile.getName() + ", vadOnnxReady=" + (vadSession != null)
+            );
             return true;
         }
         if (!sttOnly && modelsLoaded
@@ -418,24 +435,68 @@ public class LocalVoiceEngine {
         }
 
         // Initialize ONNX Runtime session for Silero VAD
-        try {
-            if (ortEnv == null) {
-                ortEnv = OrtEnvironment.getEnvironment();
-            }
-            OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
-            opts.setIntraOpNumThreads(2);
-            vadSession = ortEnv.createSession(vadFile.getAbsolutePath(), opts);
-            vadState = new float[2][1][128];
-        } catch (Throwable ortErr) {
-            Log.w(TAG, "Silero VAD ONNX session notice: " + ortErr.getMessage());
-        }
+        initSileroVadSession(vadFile);
 
         loadedLlmFile = sttOnly ? null : llmFile;
         loadedWhisperFile = whisperFile;
         loadedVadFile = vadFile;
         loadedPiperFile = piperFile;
         modelsLoaded = !sttOnly;
+        listener.onDiagnosticLog(
+                0,
+                "LocalVoice:ModelsReady",
+                "Loaded sttOnly=" + sttOnly
+                        + ", whisper=" + whisperFile.getName()
+                        + ", vadOnnxReady=" + (vadSession != null)
+                        + ", vadSrIsScalar=" + vadSrIsScalar
+        );
         return true;
+    }
+
+    private void initSileroVadSession(File vadFile) {
+        vadOnnxFallbackLogged = false;
+        vadSrIsScalar = false;
+        try {
+            if (ortEnv == null) {
+                ortEnv = OrtEnvironment.getEnvironment();
+            }
+            if (vadSession != null) {
+                try {
+                    vadSession.close();
+                } catch (Throwable ignored) {}
+                vadSession = null;
+            }
+            OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
+            opts.setIntraOpNumThreads(2);
+            vadSession = ortEnv.createSession(vadFile.getAbsolutePath(), opts);
+            vadState = new float[2][1][128];
+            try {
+                Map<String, NodeInfo> inputInfo = vadSession.getInputInfo();
+                NodeInfo srNode = inputInfo.get("sr");
+                if (srNode != null && srNode.getInfo() instanceof TensorInfo) {
+                    long[] srShape = ((TensorInfo) srNode.getInfo()).getShape();
+                    if (srShape != null && srShape.length == 0) {
+                        vadSrIsScalar = true;
+                    }
+                }
+                listener.onDiagnosticLog(
+                        0,
+                        "LocalVAD:Init",
+                        "Silero VAD ONNX ready (inputs=" + inputInfo.keySet() + ", srScalar=" + vadSrIsScalar + ")"
+                );
+            } catch (Throwable infoErr) {
+                listener.onDiagnosticLog(0, "LocalVAD:Init", "Silero VAD ONNX ready");
+            }
+        } catch (Throwable ortErr) {
+            vadSession = null;
+            String errMsg = ortErr.getMessage() != null ? ortErr.getMessage() : ortErr.toString();
+            Log.w(TAG, "Silero VAD ONNX session notice: " + errMsg);
+            listener.onDiagnosticLog(
+                    0,
+                    "LocalVAD:InitError",
+                    "Silero VAD ONNX init failed (" + errMsg + "); using DSP VAD fallback"
+            );
+        }
     }
 
     public synchronized void unloadModels() {
@@ -524,6 +585,7 @@ public class LocalVoiceEngine {
         this.preRollMs = Math.max(100, Math.min(800, preRollMs));
         this.bargeInSustainedMs = Math.max(150, Math.min(800, bargeInSustainedMs));
         this.bargeInThreshold = Math.max(0.20f, Math.min(0.92f, bargeInThreshold));
+        this.idleVadThreshold = Math.max(0.25f, Math.min(0.45f, this.bargeInThreshold));
         this.bargeInSpeakerBoost = Math.max(0.05f, Math.min(0.40f, bargeInSpeakerBoost));
         if (ttsEngine != null && !ttsEngine.isEmpty()) {
             this.ttsEngineType = ttsEngine;
@@ -539,9 +601,30 @@ public class LocalVoiceEngine {
         llmCancelRequested.set(false);
         isSpeaking.set(false);
         isThinking.set(false);
+        vadOnnxFallbackLogged = false;
+        vadState = new float[2][1][128];
+
+        CountDownLatch initLatch = new CountDownLatch(1);
+        AtomicReference<String> initError = new AtomicReference<>(null);
+        this.pendingAudioInitLatch = initLatch;
+        this.pendingAudioInitError = initError;
 
         audioCaptureThread = new Thread(this::runAudioCaptureAndVadLoop, "SierraLocalAudioVadThread");
         audioCaptureThread.start();
+
+        boolean initializedInTime = initLatch.await(3000L, TimeUnit.MILLISECONDS);
+        String err = initError.get();
+        if (!initializedInTime || err != null) {
+            sessionActive.set(false);
+            if (audioCaptureThread != null) {
+                audioCaptureThread.interrupt();
+                audioCaptureThread = null;
+            }
+            String failureMsg = err != null
+                    ? err
+                    : "Timed out initializing 16kHz AudioRecord microphone capture.";
+            throw new IllegalStateException(failureMsg);
+        }
     }
 
     public synchronized void stopSession() {
@@ -594,6 +677,17 @@ public class LocalVoiceEngine {
         ttsQueue.clear();
     }
 
+    private void signalAudioInitDone(String errorMessage) {
+        AtomicReference<String> errRef = this.pendingAudioInitError;
+        CountDownLatch latch = this.pendingAudioInitLatch;
+        if (errRef != null && errorMessage != null) {
+            errRef.compareAndSet(null, errorMessage);
+        }
+        if (latch != null) {
+            latch.countDown();
+        }
+    }
+
     private void runAudioCaptureAndVadLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         int minBufSize = AudioRecord.getMinBufferSize(
@@ -601,11 +695,14 @@ public class LocalVoiceEngine {
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
         );
-        int bufferSizeInBytes = Math.max(minBufSize * 2, FRAME_SAMPLES * 2 * 8);
+        int safeMinBuf = minBufSize > 0 ? minBufSize : FRAME_SAMPLES * 2 * 4;
+        int bufferSizeInBytes = Math.max(safeMinBuf * 2, FRAME_SAMPLES * 2 * 8);
+        boolean initSignaled = false;
 
         try {
+            int chosenSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION;
             audioRecord = new AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    chosenSource,
                     SAMPLE_RATE_HZ,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -613,8 +710,9 @@ public class LocalVoiceEngine {
             );
             if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
                 audioRecord.release();
+                chosenSource = MediaRecorder.AudioSource.VOICE_RECOGNITION;
                 audioRecord = new AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                        chosenSource,
                         SAMPLE_RATE_HZ,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
@@ -622,27 +720,73 @@ public class LocalVoiceEngine {
                 );
             }
             if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                recordNativeError("AudioRecord", "Failed to initialize 16 kHz PCM16 AudioRecord.", false);
+                audioRecord.release();
+                chosenSource = MediaRecorder.AudioSource.MIC;
+                audioRecord = new AudioRecord(
+                        chosenSource,
+                        SAMPLE_RATE_HZ,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufferSizeInBytes
+                );
+            }
+            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
+                String msg = "Failed to initialize 16 kHz PCM16 AudioRecord (state=" + audioRecord.getState()
+                        + ", minBuf=" + minBufSize + ").";
+                recordNativeError("AudioRecord", msg, false);
+                signalAudioInitDone(msg);
+                initSignaled = true;
                 sessionActive.set(false);
                 return;
             }
 
             int sessionId = audioRecord.getAudioSessionId();
+            boolean aecEnabled = false;
+            boolean nsEnabled = false;
             if (AcousticEchoCanceler.isAvailable()) {
                 try {
                     echoCanceler = AcousticEchoCanceler.create(sessionId);
-                    if (echoCanceler != null) echoCanceler.setEnabled(true);
+                    if (echoCanceler != null) {
+                        echoCanceler.setEnabled(true);
+                        aecEnabled = echoCanceler.getEnabled();
+                    }
                 } catch (Throwable ignored) {}
             }
             if (NoiseSuppressor.isAvailable()) {
                 try {
                     noiseSuppressor = NoiseSuppressor.create(sessionId);
-                    if (noiseSuppressor != null) noiseSuppressor.setEnabled(true);
+                    if (noiseSuppressor != null) {
+                        noiseSuppressor.setEnabled(true);
+                        nsEnabled = noiseSuppressor.getEnabled();
+                    }
                 } catch (Throwable ignored) {}
             }
 
             audioRecord.startRecording();
+            if (audioRecord.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                String msg = "AudioRecord failed to enter RECORDSTATE_RECORDING (recordingState="
+                        + audioRecord.getRecordingState() + ").";
+                recordNativeError("AudioRecord", msg, false);
+                signalAudioInitDone(msg);
+                initSignaled = true;
+                sessionActive.set(false);
+                return;
+            }
+
+            signalAudioInitDone(null);
+            initSignaled = true;
             listener.onStatusChanged("listening", "audio_record_16khz_started");
+            listener.onDiagnosticLog(
+                    0,
+                    "LocalAudio:CaptureStart",
+                    "AudioRecord 16kHz PCM16 active (source=" + chosenSource
+                            + ", bufBytes=" + bufferSizeInBytes
+                            + ", aec=" + aecEnabled
+                            + ", ns=" + nsEnabled
+                            + ", vadOnnx=" + (vadSession != null)
+                            + ", idleVadThreshold=" + String.format(Locale.US, "%.2f", idleVadThreshold)
+                            + ", bargeInThreshold=" + String.format(Locale.US, "%.2f", bargeInThreshold) + ")"
+            );
 
             int maxPreRollFrames = Math.max(4, preRollMs / FRAME_DURATION_MS);
             List<short[]> preRollBuffer = new ArrayList<>();
@@ -652,17 +796,86 @@ public class LocalVoiceEngine {
             int consecutiveSpeechMs = 0;
             int consecutiveSilenceMs = 0;
             int bargeInSpeechMs = 0;
+            int consecutiveReadErrors = 0;
+            int consecutiveZeroReads = 0;
+            int framesSinceHeartbeat = 0;
+            double heartbeatMaxRms = 0.0;
+            float heartbeatMaxVadProb = 0.0f;
 
             short[] frameBuf = new short[FRAME_SAMPLES];
 
             while (sessionActive.get() && !Thread.currentThread().isInterrupted()) {
                 int read = audioRecord.read(frameBuf, 0, FRAME_SAMPLES);
-                if (read <= 0) continue;
+                if (read < 0) {
+                    consecutiveReadErrors++;
+                    if (consecutiveReadErrors == 1 || consecutiveReadErrors % 10 == 0) {
+                        listener.onDiagnosticLog(
+                                0,
+                                "LocalAudio:ReadError",
+                                "AudioRecord.read returned error code " + read + " (count=" + consecutiveReadErrors + ")"
+                        );
+                    }
+                    if (consecutiveReadErrors >= 5) {
+                        recordNativeError("AudioRecord", "AudioRecord.read failed repeatedly with code " + read, false);
+                        sessionActive.set(false);
+                        break;
+                    }
+                    continue;
+                }
+                if (read == 0) {
+                    consecutiveZeroReads++;
+                    if (consecutiveZeroReads % 64 == 0) {
+                        listener.onDiagnosticLog(
+                                0,
+                                "LocalAudio:ZeroReadWarning",
+                                "AudioRecord.read returned 0 samples for " + consecutiveZeroReads + " consecutive reads"
+                        );
+                    }
+                    continue;
+                }
+                consecutiveReadErrors = 0;
+                consecutiveZeroReads = 0;
 
                 short[] frameCopy = new short[read];
                 System.arraycopy(frameBuf, 0, frameCopy, 0, read);
 
+                double frameSumSq = 0.0;
+                for (int i = 0; i < read; i++) {
+                    double norm = frameCopy[i] / 32768.0;
+                    frameSumSq += norm * norm;
+                }
+                double frameRms = Math.sqrt(frameSumSq / read);
+                if (frameRms > heartbeatMaxRms) {
+                    heartbeatMaxRms = frameRms;
+                }
+
                 float vadProb = evaluateSileroVadOnFrame(frameCopy, read);
+                if (vadProb > heartbeatMaxVadProb) {
+                    heartbeatMaxVadProb = vadProb;
+                }
+
+                framesSinceHeartbeat++;
+                if (framesSinceHeartbeat >= 96) {
+                    String vadMode = (vadSession != null && !vadOnnxFallbackLogged) ? "ONNX" : "DSP";
+                    listener.onDiagnosticLog(
+                            0,
+                            "LocalAudio:Heartbeat",
+                            String.format(
+                                    Locale.US,
+                                    "3s mic capture stats: vadMode=%s, peakRms=%.4f, maxVadProb=%.3f, idleThresh=%.2f, capturing=%s, thinking=%s, speaking=%s",
+                                    vadMode,
+                                    heartbeatMaxRms,
+                                    heartbeatMaxVadProb,
+                                    idleVadThreshold,
+                                    capturingUtterance,
+                                    isThinking.get(),
+                                    isSpeaking.get()
+                            )
+                    );
+                    framesSinceHeartbeat = 0;
+                    heartbeatMaxRms = 0.0;
+                    heartbeatMaxVadProb = 0.0f;
+                }
 
                 // Maintain pre-roll buffer when not capturing
                 if (!capturingUtterance) {
@@ -705,7 +918,7 @@ public class LocalVoiceEngine {
                     continue;
                 }
 
-                boolean isSpeech = vadProb >= bargeInThreshold;
+                boolean isSpeech = vadProb >= idleVadThreshold;
                 if (!capturingUtterance) {
                     if (isSpeech) {
                         consecutiveSpeechMs += FRAME_DURATION_MS;
@@ -716,6 +929,18 @@ public class LocalVoiceEngine {
                             utteranceFrames.clear();
                             utteranceFrames.addAll(preRollBuffer);
                             listener.onVadFrame(vadProb, true, "utterance_started");
+                            listener.onDiagnosticLog(
+                                    0,
+                                    "LocalVAD:SpeechStart",
+                                    String.format(
+                                            Locale.US,
+                                            "Speech detected (vadProb=%.3f >= %.2f, source=%s, preRollFrames=%d)",
+                                            vadProb,
+                                            idleVadThreshold,
+                                            (vadSession != null && !vadOnnxFallbackLogged) ? "ONNX" : "DSP",
+                                            preRollBuffer.size()
+                                    )
+                            );
                         }
                     } else {
                         consecutiveSpeechMs = 0;
@@ -742,12 +967,22 @@ public class LocalVoiceEngine {
 
                             if (activeSpeechDurationMs < minUtteranceMs) {
                                 listener.onStatusChanged("listening", "discarded_short_utterance_" + activeSpeechDurationMs + "ms");
+                                listener.onDiagnosticLog(
+                                        0,
+                                        "LocalVAD:DiscardedShort",
+                                        "Discarded short utterance (" + activeSpeechDurationMs + "ms < min " + minUtteranceMs + "ms)"
+                                );
                                 continue;
                             }
 
                             lastSpeechEndTimestampMs = System.currentTimeMillis();
                             isThinking.set(true);
                             listener.onStatusChanged("thinking", "running_whisper_stt");
+                            listener.onDiagnosticLog(
+                                    0,
+                                    "LocalSTT:WhisperStart",
+                                    "Submitting " + totalDurationMs + "ms audio (" + totalSamples + " samples) to Whisper STT"
+                            );
 
                             inferenceExecutor.submit(() -> runWhisperSttOnUtterance(completedFrames, totalDurationMs, wasBargeIn));
                         }
@@ -755,10 +990,18 @@ public class LocalVoiceEngine {
                 }
             }
         } catch (Throwable t) {
+            String errMsg = t.getMessage() != null ? t.getMessage() : t.toString();
+            if (!initSignaled) {
+                signalAudioInitDone("Microphone capture failed: " + errMsg);
+                initSignaled = true;
+            }
             if (sessionActive.get()) {
-                recordNativeError("AudioCaptureLoop", "Microphone capture error: " + t.getMessage(), false);
+                recordNativeError("AudioCaptureLoop", "Microphone capture error: " + errMsg, false);
             }
         } finally {
+            if (!initSignaled) {
+                signalAudioInitDone("Audio capture thread exited before starting.");
+            }
             releaseAudioHardware();
         }
     }
@@ -769,13 +1012,14 @@ public class LocalVoiceEngine {
                 : computeJavaFrameVadFeature(pcmFrame, length);
 
         if (vadSession != null && ortEnv != null && length == FRAME_SAMPLES) {
-            try {
-                float[] floatSamples = new float[FRAME_SAMPLES];
-                for (int i = 0; i < FRAME_SAMPLES; i++) {
-                    floatSamples[i] = pcmFrame[i] / 32768.0f;
-                }
+            float[] floatSamples = new float[FRAME_SAMPLES];
+            for (int i = 0; i < FRAME_SAMPLES; i++) {
+                floatSamples[i] = pcmFrame[i] / 32768.0f;
+            }
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long[] srShape = vadSrIsScalar ? new long[]{} : new long[]{1};
                 try (OnnxTensor inputTensor = OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(floatSamples), new long[]{1, FRAME_SAMPLES});
-                     OnnxTensor srTensor = OnnxTensor.createTensor(ortEnv, LongBuffer.wrap(new long[]{SAMPLE_RATE_HZ}), new long[]{1});
+                     OnnxTensor srTensor = OnnxTensor.createTensor(ortEnv, LongBuffer.wrap(new long[]{SAMPLE_RATE_HZ}), srShape);
                      OnnxTensor stateTensor = OnnxTensor.createTensor(ortEnv, vadState)) {
                     Map<String, OnnxTensor> inputs = new HashMap<>();
                     inputs.put("input", inputTensor);
@@ -791,9 +1035,23 @@ public class LocalVoiceEngine {
                             return Math.max(0.0f, Math.min(1.0f, onnxProb));
                         }
                     }
+                } catch (Throwable onnxErr) {
+                    String errMsg = onnxErr.getMessage() != null ? onnxErr.getMessage() : onnxErr.toString();
+                    if (attempt == 0 && !vadSrIsScalar && (errMsg.contains("sr") || errMsg.contains("Rank") || errMsg.contains("rank"))) {
+                        vadSrIsScalar = true;
+                        continue;
+                    }
+                    if (!vadOnnxFallbackLogged) {
+                        vadOnnxFallbackLogged = true;
+                        Log.w(TAG, "Silero VAD ONNX inference failed, falling back to DSP VAD: " + errMsg);
+                        listener.onDiagnosticLog(
+                                0,
+                                "LocalVAD:OnnxFallback",
+                                "Silero VAD ONNX run failed (" + errMsg + "); using DSP VAD fallback"
+                        );
+                    }
+                    break;
                 }
-            } catch (Throwable ignored) {
-                // Fall back cleanly to DSP voice-band energy feature if ONNX tensor names differ
             }
         }
         return dspScore;
@@ -851,6 +1109,11 @@ public class LocalVoiceEngine {
             if (totalSamples < (SAMPLE_RATE_HZ * minUtteranceMs) / 1000) {
                 isThinking.set(false);
                 listener.onStatusChanged("listening", "utterance_too_short");
+                listener.onDiagnosticLog(
+                        0,
+                        "LocalSTT:Skipped",
+                        "Utterance too short (" + totalSamples + " samples < min " + ((SAMPLE_RATE_HZ * minUtteranceMs) / 1000) + ")"
+                );
                 return;
             }
 
@@ -870,6 +1133,11 @@ public class LocalVoiceEngine {
             if (rms < 0.008) {
                 isThinking.set(false);
                 listener.onStatusChanged("listening", "skipped_silent_or_noise_utterance");
+                listener.onDiagnosticLog(
+                        0,
+                        "LocalSTT:Skipped",
+                        String.format(Locale.US, "Skipped low-energy audio before Whisper (rms=%.4f < 0.0080)", rms)
+                );
                 return;
             }
 
@@ -892,6 +1160,11 @@ public class LocalVoiceEngine {
             if (isWhisperNoiseOrBlank(rawTranscript)) {
                 isThinking.set(false);
                 listener.onStatusChanged("listening", "skipped_blank_or_noise_transcript");
+                listener.onDiagnosticLog(
+                        0,
+                        "LocalSTT:Skipped",
+                        "Whisper returned blank/noise transcript: \"" + sanitizePieceForLog(rawTranscript) + "\""
+                );
                 return;
             }
 
@@ -899,9 +1172,19 @@ public class LocalVoiceEngine {
             if (cleanedTranscript.isEmpty()) {
                 isThinking.set(false);
                 listener.onStatusChanged("listening", "skipped_empty_transcript");
+                listener.onDiagnosticLog(
+                        0,
+                        "LocalSTT:Skipped",
+                        "Cleaned Whisper transcript was empty (raw=\"" + sanitizePieceForLog(rawTranscript) + "\")"
+                );
                 return;
             }
 
+            listener.onDiagnosticLog(
+                    0,
+                    "LocalSTT:Committed",
+                    String.format(Locale.US, "Whisper transcript ready (%dms, rms=%.4f): \"%s\"", durationMs, rms, sanitizePieceForLog(cleanedTranscript))
+            );
             listener.onTranscriptCommitted(cleanedTranscript, durationMs, fromBargeIn);
         } catch (OutOfMemoryError oom) {
             isThinking.set(false);
@@ -1090,12 +1373,21 @@ public class LocalVoiceEngine {
     }
 
     public void setSpeakingState(boolean speaking, int turnId) {
+        setSpeakingState(speaking, turnId, null);
+    }
+
+    public void setSpeakingState(boolean speaking, int turnId, Boolean thinking) {
         if (turnId > 0 && speaking) {
             activeTurnId.set(turnId);
         }
         this.isSpeaking.set(speaking);
         if (speaking) {
             this.isThinking.set(false);
+        } else if (thinking != null && !thinking) {
+            this.isThinking.set(false);
+            if (sessionActive.get()) {
+                listener.onStatusChanged("listening", "turn_ready");
+            }
         }
     }
 

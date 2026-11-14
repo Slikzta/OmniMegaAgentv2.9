@@ -1805,6 +1805,7 @@ export interface SierraLocalVoicePluginInterface {
     ok: boolean;
     cachedTokens?: number;
   }>;
+  ensureMicrophonePermission?(): Promise<{ granted: boolean; reason?: string }>;
   startLocalSession(options: {
     silenceTimeoutMs: number;
     minUtteranceMs: number;
@@ -1825,7 +1826,7 @@ export interface SierraLocalVoicePluginInterface {
   }>;
   stopLocalSession(): Promise<{ ok: boolean }>;
   interruptTurn(): Promise<{ ok: boolean }>;
-  setSpeakingState(options: { speaking: boolean; turnId?: number }): Promise<{ ok: boolean }>;
+  setSpeakingState(options: { speaking: boolean; turnId?: number; thinking?: boolean }): Promise<{ ok: boolean }>;
   generateLocalReply(options: {
     turnId: number;
     prompt: string;
@@ -1916,6 +1917,9 @@ export function getSierraLocalVoicePlugin(): SierraLocalVoicePluginInterface {
     async invalidateKvCache() {
       return { ok: true, cachedTokens: 0 };
     },
+    async ensureMicrophonePermission() {
+      return { granted: true };
+    },
     async startLocalSession() {
       return { ok: false, reason: 'Local audio pipeline requires the Android app runtime.' };
     },
@@ -1960,4 +1964,28 @@ export function getSierraLocalVoicePlugin(): SierraLocalVoicePluginInterface {
       return { remove: async () => {} };
     },
   };
+}
+
+export async function ensureNativeLocalMicPermission(
+  plugin: Pick<SierraLocalVoicePluginInterface, 'ensureMicrophonePermission'>,
+  isNativePlatform: boolean = Capacitor.isNativePlatform(),
+): Promise<{ granted: boolean; reason?: string }> {
+  if (!isNativePlatform) {
+    return { granted: true };
+  }
+  if (typeof plugin.ensureMicrophonePermission !== 'function') {
+    return { granted: true };
+  }
+  try {
+    const res = await plugin.ensureMicrophonePermission();
+    return {
+      granted: Boolean(res?.granted),
+      reason: res?.reason,
+    };
+  } catch (err: any) {
+    return {
+      granted: false,
+      reason: err?.message || String(err) || 'Failed to verify microphone permission.',
+    };
+  }
 }

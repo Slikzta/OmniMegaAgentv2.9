@@ -1,5 +1,6 @@
 package com.sierra.omniagent;
 
+import android.Manifest;
 import android.app.ActivityManager;
 import android.content.Context;
 import android.content.Intent;
@@ -15,10 +16,13 @@ import android.util.Log;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 
 import org.json.JSONObject;
 
@@ -36,7 +40,15 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-@CapacitorPlugin(name = "SierraLocalVoice")
+@CapacitorPlugin(
+        name = "SierraLocalVoice",
+        permissions = {
+                @Permission(
+                        alias = "microphone",
+                        strings = { Manifest.permission.RECORD_AUDIO }
+                )
+        }
+)
 public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineEventListener {
     private static final String TAG = "SierraLocalVoicePlugin";
     private static final String MODELS_DIR_NAME = "local_voice_models";
@@ -545,58 +557,111 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
     }
 
     @PluginMethod
-    public void startLocalSession(PluginCall call) {
-        int silenceTimeoutMs = call.getInt("silenceTimeoutMs", 600);
-        int minUtteranceMs = call.getInt("minUtteranceMs", 300);
-        int preRollMs = call.getInt("preRollMs", 300);
-        int bargeInSustainedMs = call.getInt("bargeInSustainedMs", 250);
-        float bargeInThreshold = call.getFloat("bargeInThreshold", 0.55f);
-        float bargeInSpeakerBoost = call.getFloat("bargeInSpeakerBoost", 0.20f);
-        String ttsEngine = call.getString("ttsEngine", "android_tts");
-        String chatTemplate = call.getString("chatTemplate", "llama3");
-        String systemPrefix = call.getString("systemPrefix", "");
-        String cacheKey = call.getString("cacheKey", "");
-
-        try {
-            // Start Foreground Service so local inference & mic capture survive screen-off
-            Intent serviceIntent = new Intent(getContext(), SierraVoiceForegroundService.class);
-            serviceIntent.setAction(SierraVoiceForegroundService.ACTION_START_LIVE);
-            serviceIntent.putExtra("start_native_audio", false);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                getContext().startForegroundService(serviceIntent);
-            } else {
-                getContext().startService(serviceIntent);
-            }
-
-            engine.updateRuntimeConfig(
-                    silenceTimeoutMs,
-                    minUtteranceMs,
-                    preRollMs,
-                    bargeInSustainedMs,
-                    bargeInThreshold,
-                    bargeInSpeakerBoost,
-                    ttsEngine,
-                    chatTemplate
-            );
-            if (systemPrefix != null && !systemPrefix.isEmpty()) {
-                engine.warmSystemPrefixIfNeeded(systemPrefix, cacheKey);
-            }
-            engine.startSession();
-            localSessionRunning = true;
-
+    public void ensureMicrophonePermission(PluginCall call) {
+        if (getPermissionState("microphone") == PermissionState.GRANTED) {
+            onDiagnosticLog(0, "LocalAudio:Permission", "RECORD_AUDIO permission already granted");
             JSObject res = new JSObject();
-            res.put("ok", true);
-            res.put("activeTtsEngine", engine.getActiveTtsEngine());
-            res.put("inferenceThreads", engine.getInferenceThreads());
+            res.put("granted", true);
             call.resolve(res);
-        } catch (Exception e) {
-            String msg = e.getMessage() != null ? e.getMessage() : e.toString();
-            onError("StartSession", msg, false);
+            return;
+        }
+        onDiagnosticLog(0, "LocalAudio:Permission", "Requesting Android RECORD_AUDIO runtime permission...");
+        requestPermissionForAlias("microphone", call, "handleEnsureMicPermissionResult");
+    }
+
+    @PermissionCallback
+    private void handleEnsureMicPermissionResult(PluginCall call) {
+        boolean granted = getPermissionState("microphone") == PermissionState.GRANTED;
+        onDiagnosticLog(0, "LocalAudio:Permission", "RECORD_AUDIO runtime permission result: granted=" + granted);
+        JSObject res = new JSObject();
+        res.put("granted", granted);
+        if (!granted) {
+            res.put("reason", "Microphone (RECORD_AUDIO) permission denied by user.");
+        }
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void startLocalSession(PluginCall call) {
+        if (getPermissionState("microphone") != PermissionState.GRANTED) {
+            onDiagnosticLog(0, "LocalAudio:Permission", "RECORD_AUDIO missing in startLocalSession; requesting permission...");
+            requestPermissionForAlias("microphone", call, "handleStartSessionMicPermissionResult");
+            return;
+        }
+        beginLocalSessionInternal(call);
+    }
+
+    @PermissionCallback
+    private void handleStartSessionMicPermissionResult(PluginCall call) {
+        if (getPermissionState("microphone") != PermissionState.GRANTED) {
+            String msg = "Microphone (RECORD_AUDIO) permission was denied. Grant microphone access in Android Settings to use voice.";
+            onDiagnosticLog(0, "LocalAudio:PermissionDenied", msg);
+            onError("AudioRecord", msg, false);
             JSObject err = new JSObject();
             err.put("ok", false);
             err.put("reason", msg);
             call.resolve(err);
+            return;
         }
+        onDiagnosticLog(0, "LocalAudio:Permission", "RECORD_AUDIO granted; starting local audio session");
+        beginLocalSessionInternal(call);
+    }
+
+    private void beginLocalSessionInternal(PluginCall call) {
+        final int silenceTimeoutMs = call.getInt("silenceTimeoutMs", 600);
+        final int minUtteranceMs = call.getInt("minUtteranceMs", 300);
+        final int preRollMs = call.getInt("preRollMs", 300);
+        final int bargeInSustainedMs = call.getInt("bargeInSustainedMs", 250);
+        final float bargeInThreshold = call.getFloat("bargeInThreshold", 0.55f);
+        final float bargeInSpeakerBoost = call.getFloat("bargeInSpeakerBoost", 0.20f);
+        final String ttsEngine = call.getString("ttsEngine", "android_tts");
+        final String chatTemplate = call.getString("chatTemplate", "llama3");
+        final String systemPrefix = call.getString("systemPrefix", "");
+        final String cacheKey = call.getString("cacheKey", "");
+
+        downloadExecutor.submit(() -> {
+            try {
+                // Start Foreground Service so local inference & mic capture survive screen-off
+                Intent serviceIntent = new Intent(getContext(), SierraVoiceForegroundService.class);
+                serviceIntent.setAction(SierraVoiceForegroundService.ACTION_START_LIVE);
+                serviceIntent.putExtra("start_native_audio", false);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    getContext().startForegroundService(serviceIntent);
+                } else {
+                    getContext().startService(serviceIntent);
+                }
+
+                engine.updateRuntimeConfig(
+                        silenceTimeoutMs,
+                        minUtteranceMs,
+                        preRollMs,
+                        bargeInSustainedMs,
+                        bargeInThreshold,
+                        bargeInSpeakerBoost,
+                        ttsEngine,
+                        chatTemplate
+                );
+                if (systemPrefix != null && !systemPrefix.isEmpty()) {
+                    engine.warmSystemPrefixIfNeeded(systemPrefix, cacheKey);
+                }
+                engine.startSession();
+                localSessionRunning = true;
+
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put("activeTtsEngine", engine.getActiveTtsEngine());
+                res.put("inferenceThreads", engine.getInferenceThreads());
+                call.resolve(res);
+            } catch (Exception e) {
+                localSessionRunning = false;
+                String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+                onError("StartSession", msg, false);
+                JSObject err = new JSObject();
+                err.put("ok", false);
+                err.put("reason", msg);
+                call.resolve(err);
+            }
+        });
     }
 
     @PluginMethod
@@ -691,8 +756,9 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
     public void setSpeakingState(PluginCall call) {
         boolean speaking = Boolean.TRUE.equals(call.getBoolean("speaking", false));
         int turnId = call.getInt("turnId", 0);
+        Boolean thinking = call.getBoolean("thinking");
         if (engine != null) {
-            engine.setSpeakingState(speaking, turnId);
+            engine.setSpeakingState(speaking, turnId, thinking);
         }
         JSObject res = new JSObject();
         res.put("ok", true);

@@ -6123,6 +6123,77 @@ test("Consolidated Pass: OpenRouter Mature-Mode Rule, 700-1000 Token Cloud Live 
     1,
     `"[Memory] Saved summary #N" must be logged only once for duplicate saves, got ${savedSummaryLogs.length}`
   );
+});
+
+test("Functional Fix Regression: OpenRouter Live Mic Permission, Diagnostics & PopState Chat Stability", async () => {
+  const fsMod = await import("node:fs");
+  const { ensureNativeLocalMicPermission } = await import("../src/lib/localVoiceEngine");
+  const { resolvePopStateTabTarget } = await import("../src/components/Layout");
+
+  // Bug 1a: ensureNativeLocalMicPermission checks native plugin & handles denial cleanly
+  let permCalls = 0;
+  const deniedPerm = await ensureNativeLocalMicPermission(
+    {
+      ensureMicrophonePermission: async () => {
+        permCalls++;
+        return { granted: false, reason: "RECORD_AUDIO denied" };
+      },
+    },
+    true
+  );
+  assert.strictEqual(permCalls, 1);
+  assert.strictEqual(deniedPerm.granted, false);
+  assert.strictEqual(deniedPerm.reason, "RECORD_AUDIO denied");
+
+  const grantedPerm = await ensureNativeLocalMicPermission(
+    {
+      ensureMicrophonePermission: async () => ({ granted: true }),
+    },
+    true
+  );
+  assert.strictEqual(grantedPerm.granted, true);
+
+  const webPerm = await ensureNativeLocalMicPermission(
+    {
+      ensureMicrophonePermission: async () => {
+        throw new Error("should not be called on web");
+      },
+    },
+    false
+  );
+  assert.strictEqual(webPerm.granted, true);
+
+  // Bug 1b: Native Android plugin & engine fixes + full stage diagnostics
+  const pluginJava = fsMod.readFileSync("android/app/src/main/java/com/sierra/omniagent/LocalVoicePlugin.java", "utf8");
+  const engineJava = fsMod.readFileSync("android/app/src/main/java/com/sierra/omniagent/LocalVoiceEngine.java", "utf8");
+  const liveTsx = fsMod.readFileSync("src/components/LiveVoice.tsx", "utf8");
+
+  assert.ok(pluginJava.includes("Manifest.permission.RECORD_AUDIO"), "LocalVoicePlugin must declare RECORD_AUDIO permission");
+  assert.ok(pluginJava.includes("ensureMicrophonePermission"), "LocalVoicePlugin must expose ensureMicrophonePermission");
+  assert.ok(pluginJava.includes("handleStartSessionMicPermissionResult"), "LocalVoicePlugin must handle runtime mic permission callback");
+  assert.ok(engineJava.includes("pendingAudioInitLatch"), "LocalVoiceEngine.startSession must wait for AudioRecord init");
+  assert.ok(engineJava.includes("idleVadThreshold"), "LocalVoiceEngine must separate idleVadThreshold from bargeInThreshold");
+  assert.ok(engineJava.includes("LocalAudio:CaptureStart") && engineJava.includes("LocalAudio:Heartbeat"), "LocalVoiceEngine must emit mic capture diagnostics");
+  assert.ok(engineJava.includes("LocalVAD:Init") && engineJava.includes("LocalVAD:OnnxFallback"), "LocalVoiceEngine must log Silero VAD ONNX status/fallbacks");
+  assert.ok(engineJava.includes("LocalSTT:WhisperStart") && engineJava.includes("LocalSTT:Skipped"), "LocalVoiceEngine must log Whisper STT stages");
+  assert.ok(liveTsx.includes("OpenRouterLive:NativeStatus") && liveTsx.includes("OpenRouterLive:VAD"), "LiveVoice openrouter path must log native status & VAD events");
+  assert.ok(liveTsx.includes("thinking: false"), "LiveVoice openrouter path must clear native isThinking when a turn finishes or errors without speaking");
+
+  // Bug 2: Spurious popstate events must never kick active Chat tab back to home
+  assert.strictEqual(resolvePopStateTabTarget("chat", null), null, "null popstate must be ignored on Chat");
+  assert.strictEqual(resolvePopStateTabTarget("chat", undefined), null, "undefined popstate must be ignored on Chat");
+  assert.strictEqual(resolvePopStateTabTarget("chat", { tab: "home" }), null, "foreign state without omniTab must be ignored");
+  assert.strictEqual(resolvePopStateTabTarget("chat", { omniTab: "chat" }), null, "matching omniTab must not trigger tab switch");
+  assert.strictEqual(resolvePopStateTabTarget("chat", { omniTab: "unknown_tab" }), null, "invalid omniTab must be ignored");
+  assert.strictEqual(resolvePopStateTabTarget("chat", { omniTab: "home" }), "home", "explicit valid omniTab history pop must navigate");
+
+  const layoutTsx = fsMod.readFileSync("src/components/Layout.tsx", "utf8");
+  const appTsx = fsMod.readFileSync("src/App.tsx", "utf8");
+  const chatTsx = fsMod.readFileSync("src/components/ChatInterface.tsx", "utf8");
+
+  assert.ok(layoutTsx.includes("Nav:PopState"), "Layout must log Nav:PopState diagnostics");
+  assert.ok(appTsx.includes("Nav:TabChange"), "App must log Nav:TabChange diagnostics");
+  assert.ok(chatTsx.includes("Chat:Mount") && chatTsx.includes("Chat:Unmount"), "ChatInterface must log mount/unmount lifecycle");
 
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {

@@ -113,6 +113,7 @@ import {
   formatLocalSystemPrefix,
   buildLocalConversationPrompt,
   getSierraLocalVoicePlugin,
+  ensureNativeLocalMicPermission,
   type LiveVoiceProviderId,
   type LocalVoiceStatus,
   type LocalTtsEngineId,
@@ -3071,6 +3072,10 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         localListenersRef.current.push(diagListener);
 
         setLocalVoiceStatus('loading_model');
+        addDebugLog(
+          'OpenRouterLive:Stage',
+          `Loading Whisper="${whisperSpec.filename}" + SileroVAD="${LOCAL_SILERO_VAD_MODEL.filename}" (sttOnly=true)...`,
+        );
         const loadRes = await plugin.loadModels({
           sttOnly: true,
           llmFilename: '',
@@ -3091,6 +3096,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           toast.error(errReason);
           return;
         }
+        addDebugLog('OpenRouterLive:Stage', 'Whisper STT + Silero VAD models loaded; initializing pipeline...');
 
         const stateMachine = new LocalVoiceTurnStateMachine(localCfg, {
           onStatusChange: (st, reason) => {
@@ -3108,7 +3114,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             }
             void stopTtsServiceSpeaking('barge_in');
             stopPlayback();
-            void plugin.setSpeakingState({ speaking: false, turnId: 0 }).catch(() => {});
+            void plugin.setSpeakingState({ speaking: false, thinking: false, turnId: 0 }).catch(() => {});
             void plugin.interruptTurn().catch(() => {});
           },
           cancelLlmGeneration: () => {
@@ -3168,7 +3174,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             addDebugLog('OpenRouterLive:SentenceDone', `[Turn #${turnId} Sentence #${idx}] finished`);
           },
           onQueueDrained: (turnId) => {
-            void plugin.setSpeakingState({ speaking: false, turnId }).catch(() => {});
+            void plugin.setSpeakingState({ speaking: false, thinking: false, turnId }).catch(() => {});
             stateMachine.completeAssistantTurn(turnId);
           },
         });
@@ -3177,6 +3183,10 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         const statusListener = await plugin.addListener('localVoiceStatus', (evt) => {
           if (evt?.status) {
             const st = evt.status as LocalVoiceStatus;
+            addDebugLog(
+              'OpenRouterLive:NativeStatus',
+              `Native status="${st}"${evt.stage ? ` stage="${evt.stage}"` : ''} detail="${evt.detail || ''}"`,
+            );
             if (st === 'interrupted') {
               stateMachine.handleNativeBargeIn(evt.interruptedTurnId, evt.sustainedMs, evt.threshold);
               return;
@@ -3191,6 +3201,13 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             setIsSpeaking(st === 'speaking');
             isSpeakingRef.current = st === 'speaking';
           }
+        });
+
+        const vadListener = await plugin.addListener('localVadEvent', (evt) => {
+          addDebugLog(
+            'OpenRouterLive:VAD',
+            `phase=${evt?.phase || 'unknown'} prob=${Number(evt?.probability || 0).toFixed(3)} isSpeech=${Boolean(evt?.isSpeech)}`,
+          );
         });
 
         const transcriptListener = await plugin.addListener('localTranscriptCommitted', async (evt) => {
@@ -3232,6 +3249,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
           let firstAudioTimeMs = 0;
           const turnStartTime = Date.now();
+          let queuedAnySentence = false;
 
           const turnRes = await streamOpenRouterLiveTurn({
             turnId,
@@ -3252,6 +3270,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
               if (stateMachine.isTurnCancelled(turnId) || ttsQueue.isTurnCancelled(turnId)) {
                 return;
               }
+              queuedAnySentence = true;
               if (idx === 0 && firstAudioTimeMs === 0) {
                 firstAudioTimeMs = Date.now() - turnStartTime;
               }
@@ -3265,6 +3284,9 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
 
           if (!turnRes.ok) {
             const realErr = turnRes.errorText || 'OpenRouter request failed';
+            addDebugLog('OpenRouterLive:TurnError', `[Turn #${turnId}] ${realErr}`);
+            void plugin.setSpeakingState({ speaking: false, thinking: false, turnId }).catch(() => {});
+            stateMachine.completeAssistantTurn(turnId);
             setOpenRouterModelError(realErr);
             setConnectionError(realErr);
             setLocalVoiceStatus('error');
@@ -3277,6 +3299,12 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           const actualAnsweredModel = turnRes.answeredModel || turnRes.model;
           if (actualAnsweredModel) {
             setLastAnsweredLiveModel(actualAnsweredModel);
+          }
+
+          if (!queuedAnySentence || !turnRes.replyText?.trim()) {
+            addDebugLog('OpenRouterLive:EmptyReply', `[Turn #${turnId}] Model returned no spoken sentences; resuming listening.`);
+            void plugin.setSpeakingState({ speaking: false, thinking: false, turnId }).catch(() => {});
+            stateMachine.completeAssistantTurn(turnId);
           }
 
           if (turnRes.replyText && !turnRes.interrupted && !stateMachine.isTurnCancelled(turnId)) {
@@ -3293,8 +3321,24 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           }
         });
 
-        localListenersRef.current.push(statusListener, transcriptListener);
+        localListenersRef.current.push(statusListener, vadListener, transcriptListener);
 
+        const micPerm = await ensureNativeLocalMicPermission(plugin, Capacitor.isNativePlatform());
+        addDebugLog(
+          'OpenRouterLive:MicPermission',
+          `Microphone permission check: granted=${micPerm.granted}${micPerm.reason ? ` (${micPerm.reason})` : ''}`,
+        );
+        if (!micPerm.granted) {
+          setLocalVoiceStatus('error');
+          const permMsg =
+            micPerm.reason || 'Microphone permission is required for OpenRouter Live voice. Allow mic access and try again.';
+          setConnectionError(permMsg);
+          setIsConnecting(false);
+          toast.error(permMsg);
+          return;
+        }
+
+        addDebugLog('OpenRouterLive:Stage', 'Starting native 16kHz AudioRecord + SileroVAD + Whisper session...');
         const startRes = await plugin.startLocalSession({
           silenceTimeoutMs: localCfg.silenceTimeoutMs,
           minUtteranceMs: localCfg.minUtteranceMs,
@@ -3757,7 +3801,13 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           }
         });
 
-        localListenersRef.current.push(statusListener, transcriptListener);
+        const localVadListener = await plugin.addListener('localVadEvent', (evt) => {
+          addDebugLog(
+            'LocalVoice:VAD',
+            `phase=${evt?.phase || 'unknown'} prob=${Number(evt?.probability || 0).toFixed(3)} isSpeech=${Boolean(evt?.isSpeech)}`,
+          );
+        });
+        localListenersRef.current.push(statusListener, localVadListener, transcriptListener);
 
         const customDirectives =
           (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
@@ -3772,6 +3822,21 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           compactSys.systemPrompt,
           llmSpec.chatTemplate || 'llama3',
         );
+
+        const micPerm = await ensureNativeLocalMicPermission(plugin, Capacitor.isNativePlatform());
+        addDebugLog(
+          'LocalVoice:MicPermission',
+          `Microphone permission check: granted=${micPerm.granted}${micPerm.reason ? ` (${micPerm.reason})` : ''}`,
+        );
+        if (!micPerm.granted) {
+          setLocalVoiceStatus('error');
+          const permMsg =
+            micPerm.reason || 'Microphone permission is required for Local Voice. Allow mic access and try again.';
+          setConnectionError(permMsg);
+          setIsConnecting(false);
+          toast.error(permMsg);
+          return;
+        }
 
         const startRes = await plugin.startLocalSession({
           silenceTimeoutMs: localCfg.silenceTimeoutMs,
