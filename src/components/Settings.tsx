@@ -77,6 +77,7 @@ import {
   migrateVoiceConfigs,
   getOpenRouterApiKey,
   setOpenRouterApiKey,
+  normalizeOpenRouterApiKey,
   OPENROUTER_TTS_MODEL,
   getConversationSummaries,
   MAX_CONVERSATION_SUMMARIES,
@@ -351,13 +352,18 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
   const [showOpenRouterKey, setShowOpenRouterKey] = useState<boolean>(false);
 
   const handleSaveOpenRouterKey = async () => {
-    setOpenRouterApiKey(openRouterKey);
+    const cleaned = setOpenRouterApiKey(openRouterKey);
+    setOpenRouterKey(cleaned);
     await saveProviderConfig({
       providerId: 'openrouter',
-      apiKey: openRouterKey.trim() || undefined,
+      apiKey: cleaned || undefined,
     });
     await loadConfig(selectedProviderId);
-    toast.success("OpenRouter API key saved (single source of truth for Live, Chat & TTS)!");
+    toast.success(
+      cleaned
+        ? `OpenRouter API key saved (ending in …${cleaned.slice(-4)})!`
+        : 'OpenRouter API key cleared.'
+    );
   };
 
   // Persona, Live Voice, and Text Chat Voice (TTS) controls state
@@ -408,9 +414,17 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     const onEmailAccountsUpdated = () => {
       setEmailAccounts(getConnectedEmailAccounts());
     };
+    const onOpenRouterKeyUpdated = () => {
+      setOpenRouterKey(getOpenRouterApiKey());
+    };
+    const onOpenRouterSettingsUpdated = () => {
+      setOpenRouterSettingsState(getOpenRouterModelSettings());
+    };
     window.addEventListener('sierra_live_model_updated', onLiveModelUpdated as EventListener);
     window.addEventListener('sierra_device_capabilities_updated', onDeviceCapsUpdated as EventListener);
     window.addEventListener('sierra_email_accounts_updated', onEmailAccountsUpdated as EventListener);
+    window.addEventListener('sierra_openrouter_key_updated', onOpenRouterKeyUpdated as EventListener);
+    window.addEventListener('sierra_openrouter_settings_updated', onOpenRouterSettingsUpdated as EventListener);
 
     let oauthListenerHandle: { remove: () => Promise<void> } | null = null;
     const emailPlugin = getSierraEmailPlugin();
@@ -465,6 +479,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
       window.removeEventListener('sierra_live_model_updated', onLiveModelUpdated as EventListener);
       window.removeEventListener('sierra_device_capabilities_updated', onDeviceCapsUpdated as EventListener);
       window.removeEventListener('sierra_email_accounts_updated', onEmailAccountsUpdated as EventListener);
+      window.removeEventListener('sierra_openrouter_key_updated', onOpenRouterKeyUpdated as EventListener);
+      window.removeEventListener('sierra_openrouter_settings_updated', onOpenRouterSettingsUpdated as EventListener);
       if (oauthListenerHandle) {
         oauthListenerHandle.remove().catch(() => {});
       }
@@ -619,25 +635,32 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     if (!config || !selectedProviderId) return;
     const provider = config.providers[selectedProviderId];
     if (provider) {
-      const meta = PROVIDER_METADATA[selectedProviderId];
-      const isPreset = meta?.models.some((m) => m.id === provider.selectedModel);
-
-      if (isPreset) {
-        setFormModel(provider.selectedModel);
-        setCustomModelInput(provider.customModel || '');
-      } else if (provider.selectedModel && provider.selectedModel !== 'custom-model' && provider.selectedModel !== 'custom-ollama') {
-        // Saved model is a custom model ID
-        setFormModel(
-          selectedProviderId === 'custom' ? 'custom-model' :
-          selectedProviderId === 'ollama' ? 'custom-ollama' :
-          'custom-model'
-        );
-        setCustomModelInput(provider.selectedModel);
+      if (selectedProviderId === 'openrouter') {
+        const latestOr = getOpenRouterModelSettings();
+        setFormModel(latestOr.selectedModel || OPENROUTER_DEFAULT_PAID_MODEL);
+        setCustomModelInput(latestOr.customModelSlug || '');
       } else {
-        setFormModel(meta?.models[0]?.id || '');
-        setCustomModelInput(provider.customModel || '');
+        const meta = PROVIDER_METADATA[selectedProviderId];
+        const isPreset = meta?.models.some((m) => m.id === provider.selectedModel);
+
+        if (isPreset) {
+          setFormModel(provider.selectedModel);
+          setCustomModelInput(provider.customModel || '');
+        } else if (provider.selectedModel && provider.selectedModel !== 'custom-model' && provider.selectedModel !== 'custom-ollama') {
+          // Saved model is a custom model ID
+          setFormModel(
+            selectedProviderId === 'custom' ? 'custom-model' :
+            selectedProviderId === 'ollama' ? 'custom-ollama' :
+            'custom-model'
+          );
+          setCustomModelInput(provider.selectedModel);
+        } else {
+          setFormModel(meta?.models[0]?.id || '');
+          setCustomModelInput(provider.customModel || '');
+        }
       }
 
+      const meta = PROVIDER_METADATA[selectedProviderId];
       setFormUrl(provider.baseUrl || meta?.defaultUrl || '');
       if (selectedProviderId === 'gemini') {
         setThinkingLevel(provider.thinkingLevel ? parseThinkingLevel(provider.thinkingLevel) : getGeminiThinkingLevel());
@@ -721,12 +744,21 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
         }
       }
 
+      const effectiveOrInputKey =
+        selectedProviderId === 'openrouter'
+          ? normalizeOpenRouterApiKey(formKey.trim() || openRouterKey)
+          : '';
+      if (selectedProviderId === 'openrouter' && effectiveOrInputKey && effectiveOrInputKey !== getOpenRouterApiKey()) {
+        const cleanedOr = setOpenRouterApiKey(effectiveOrInputKey);
+        setOpenRouterKey(cleanedOr);
+      }
+
       await saveProviderConfig({
         activeProvider: setAsActive ? selectedProviderId : undefined,
         providerId: selectedProviderId,
-        apiKey: formKey.trim() || undefined,
+        apiKey: (selectedProviderId === 'openrouter' ? effectiveOrInputKey : formKey.trim()) || undefined,
         model: modelToUse || undefined,
-        customModel: trimmedCustom || undefined,
+        customModel: selectedProviderId === 'openrouter' ? trimmedCustom : trimmedCustom || undefined,
         baseUrl: formUrl.trim() || undefined,
         thinkingLevel: isExtendedThinking ? thinkingLevel : undefined,
       });
@@ -749,108 +781,113 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
   const activeProvider = config?.providers[config.activeProvider];
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-[#0A0E14] overflow-y-auto">
-      {/* Top Header */}
-      <div
-        className="px-4 sm:px-6 md:px-8 pb-5 border-b border-[#C8CDD3]/15 bg-[#0A0E14]/90 backdrop-blur-xl sticky top-0 z-10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
-        style={{ paddingTop: 'max(20px, env(safe-area-inset-top))' }}
-      >
-        <div>
-          <div className="flex items-center gap-3">
-            <div
-              className="w-11 h-11 rounded-xl flex items-center justify-center border"
-              style={{
-                backgroundColor: `rgba(${accentRgb}, 0.14)`,
-                borderColor: `rgba(${accentRgb}, 0.4)`,
-                color: accentHex,
-                boxShadow: `0 0 18px rgba(${accentRgb}, 0.18)`,
-              }}
-            >
-              <SettingsIcon className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-xl md:text-2xl font-display font-bold tracking-tight text-white flex items-center gap-2">
-                System &amp; AI Settings
-              </h1>
-              <p className="text-xs text-[#C8CDD3]/70 mt-0.5">
-                Configure API keys, persona &amp; voice, assistant appearance, integrations, and diagnostics.
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {/* Current Active Provider Status Badge */}
-        {config && (
-          <div className="flex items-center gap-3 sci-card bg-[#0F1520]/90 border border-[#C8CDD3]/15 rounded-xl px-4 py-2.5">
-            <div
-              className="w-2.5 h-2.5 rounded-full animate-pulse"
-              style={{ backgroundColor: accentHex, boxShadow: `0 0 8px ${accentHex}` }}
-            />
-            <div className="text-left">
-              <div className="text-[10px] uppercase font-bold text-[#C8CDD3]/60 tracking-wider">Active Engine</div>
-              <div className="text-xs font-semibold text-white">
-                {activeProvider?.name || 'Google Gemini'} •{' '}
-                <span style={{ color: accentHex }}>{activeProvider?.selectedModel}</span>
+    <div className="flex-1 flex flex-col h-full min-h-0 bg-[#0A0E14] overflow-hidden">
+      {/* Stationary Top Header + Section Nav (Isolated from Scroll Pane so content never scrolls over header) */}
+      <div className="shrink-0 relative z-30 bg-[#0A0E14] border-b border-[#C8CDD3]/15 shadow-[0_8px_24px_rgba(0,0,0,0.45)]">
+        {/* Top Header */}
+        <div
+          className="px-4 sm:px-6 md:px-8 pb-4 border-b border-[#C8CDD3]/10 bg-[#0A0E14] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
+          style={{ paddingTop: 'max(20px, env(safe-area-inset-top))' }}
+        >
+          <div>
+            <div className="flex items-center gap-3">
+              <div
+                className="w-11 h-11 rounded-xl flex items-center justify-center border"
+                style={{
+                  backgroundColor: `rgba(${accentRgb}, 0.14)`,
+                  borderColor: `rgba(${accentRgb}, 0.4)`,
+                  color: accentHex,
+                  boxShadow: `0 0 18px rgba(${accentRgb}, 0.18)`,
+                }}
+              >
+                <SettingsIcon className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-xl md:text-2xl font-display font-bold tracking-tight text-white flex items-center gap-2">
+                  System &amp; AI Settings
+                </h1>
+                <p className="text-xs text-[#C8CDD3]/70 mt-0.5">
+                  Configure API keys, persona &amp; voice, assistant appearance, integrations, and diagnostics.
+                </p>
               </div>
             </div>
-            {onNavigateToChat && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={onNavigateToChat}
-                className="min-h-[48px] text-xs ml-2 text-[#C8CDD3] hover:text-white rounded-xl px-3"
-              >
-                Chat <ArrowRight className="w-3.5 h-3.5 ml-1" />
-              </Button>
-            )}
           </div>
-        )}
+
+          {/* Current Active Provider Status Badge */}
+          {config && (
+            <div className="flex items-center gap-3 sci-card bg-[#0F1520]/90 border border-[#C8CDD3]/15 rounded-xl px-4 py-2.5">
+              <div
+                className="w-2.5 h-2.5 rounded-full animate-pulse"
+                style={{ backgroundColor: accentHex, boxShadow: `0 0 8px ${accentHex}` }}
+              />
+              <div className="text-left">
+                <div className="text-[10px] uppercase font-bold text-[#C8CDD3]/60 tracking-wider">Active Engine</div>
+                <div className="text-xs font-semibold text-white">
+                  {activeProvider?.name || 'Google Gemini'} •{' '}
+                  <span style={{ color: accentHex }}>{activeProvider?.selectedModel}</span>
+                </div>
+              </div>
+              {onNavigateToChat && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={onNavigateToChat}
+                  className="min-h-[48px] text-xs ml-2 text-[#C8CDD3] hover:text-white rounded-xl px-3"
+                >
+                  Chat <ArrowRight className="w-3.5 h-3.5 ml-1" />
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Unified Reorganized 5-Section Navigation Bar */}
+        <div
+          data-testid="settings-section-nav"
+          className="px-4 sm:px-6 md:px-8 pt-2.5 pb-2.5 flex items-center gap-2 overflow-x-auto bg-[#0A0E14]"
+        >
+          {([
+            { id: 'keys' as const, label: '1. Account / API Keys', isActive: activeSection === 'keys' },
+            {
+              id: 'persona' as const,
+              label: '2. Persona & Voice',
+              isActive: activeSection === 'persona' || activeSection === 'live' || activeSection === 'chat',
+            },
+            { id: 'appearance' as const, label: '3. Appearance', isActive: activeSection === 'appearance' },
+            { id: 'integrations' as const, label: '4. Integrations', isActive: activeSection === 'integrations' },
+            { id: 'advanced' as const, label: '5. Advanced / Debug', isActive: activeSection === 'advanced' },
+          ]).map((sec) => (
+            <button
+              key={sec.id}
+              type="button"
+              data-testid={`settings-nav-${sec.id}`}
+              onClick={() => jumpToSection(sec.id)}
+              style={
+                sec.isActive
+                  ? {
+                      backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                      borderColor: `rgba(${accentRgb}, 0.45)`,
+                      color: accentHex,
+                      boxShadow: `0 0 14px rgba(${accentRgb}, 0.18)`,
+                    }
+                  : undefined
+              }
+              className={cn(
+                "min-h-[48px] px-4 py-2 text-xs font-display font-bold uppercase tracking-wider rounded-xl border transition-all whitespace-nowrap shrink-0",
+                sec.isActive
+                  ? ""
+                  : "text-[#C8CDD3]/75 hover:text-white hover:bg-[#131A26] border-transparent"
+              )}
+            >
+              {sec.label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {/* Unified Reorganized 5-Section Navigation Bar */}
-      <div
-        data-testid="settings-section-nav"
-        className="px-4 sm:px-6 md:px-8 pt-3 pb-3 border-b border-[#C8CDD3]/12 flex items-center gap-2 overflow-x-auto bg-[#0A0E14]/95 sticky top-[88px] z-10 backdrop-blur-md"
-      >
-        {([
-          { id: 'keys' as const, label: '1. Account / API Keys', isActive: activeSection === 'keys' },
-          {
-            id: 'persona' as const,
-            label: '2. Persona & Voice',
-            isActive: activeSection === 'persona' || activeSection === 'live' || activeSection === 'chat',
-          },
-          { id: 'appearance' as const, label: '3. Appearance', isActive: activeSection === 'appearance' },
-          { id: 'integrations' as const, label: '4. Integrations', isActive: activeSection === 'integrations' },
-          { id: 'advanced' as const, label: '5. Advanced / Debug', isActive: activeSection === 'advanced' },
-        ]).map((sec) => (
-          <button
-            key={sec.id}
-            type="button"
-            data-testid={`settings-nav-${sec.id}`}
-            onClick={() => jumpToSection(sec.id)}
-            style={
-              sec.isActive
-                ? {
-                    backgroundColor: `rgba(${accentRgb}, 0.16)`,
-                    borderColor: `rgba(${accentRgb}, 0.45)`,
-                    color: accentHex,
-                    boxShadow: `0 0 14px rgba(${accentRgb}, 0.18)`,
-                  }
-                : undefined
-            }
-            className={cn(
-              "min-h-[48px] px-4 py-2 text-xs font-display font-bold uppercase tracking-wider rounded-xl border transition-all whitespace-nowrap shrink-0",
-              sec.isActive
-                ? ""
-                : "text-[#C8CDD3]/75 hover:text-white hover:bg-[#131A26] border-transparent"
-            )}
-          >
-            {sec.label}
-          </button>
-        ))}
-      </div>
-
-      <div className="p-4 sm:p-6 md:p-8 max-w-6xl w-full mx-auto flex flex-col gap-10" data-tick={voiceSettingsTick}>
+      {/* Dedicated Scrollable Body Pane */}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+        <div className="p-4 sm:p-6 md:p-8 max-w-6xl w-full mx-auto flex flex-col gap-10 pb-24" data-tick={voiceSettingsTick}>
         {isLoading ? (
           <div className="flex flex-col items-center justify-center p-16 gap-3 text-[#C8CDD3]/65">
             <Loader2 className="w-8 h-8 animate-spin" style={{ color: accentHex }} />
@@ -864,7 +901,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             <section
               id="settings-section-live"
               data-testid="settings-section-live"
-              className="order-2 space-y-6 scroll-mt-40"
+              className="order-2 space-y-6 scroll-mt-4"
             >
               <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
                 <div>
@@ -946,13 +983,17 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         data-testid="settings-openrouter-live-model-select"
                         value={openRouterSettings.selectedModel}
                         onChange={(e) => {
+                          const nextSlug = e.target.value;
                           const updated = saveOpenRouterModelSettings({
-                            selectedModel: e.target.value,
+                            selectedModel: nextSlug,
+                            customSlug: '',
+                            customModelSlug: '',
+                            tryFreeFirst: nextSlug.endsWith(':free') ? false : openRouterSettings.tryFreeFirst,
                           });
                           setOpenRouterSettingsState(updated);
-                          toast.success(`OpenRouter Live model set to ${e.target.value}`);
+                          toast.success(`OpenRouter Live model set to ${nextSlug}`);
                         }}
-                        className="w-full bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl h-10 px-3 text-xs"
+                        className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 px-3 text-xs"
                       >
                         <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
                           Dolphin Mistral 24B Venice (Paid Default)
@@ -963,7 +1004,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           </option>
                         ))}
                       </select>
-                      <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-[#C8CDD3]/80 cursor-pointer">
                         <input
                           type="checkbox"
                           data-testid="settings-openrouter-live-try-free-toggle"
@@ -975,7 +1016,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                             });
                             setOpenRouterSettingsState(updated);
                           }}
-                          className="rounded border-zinc-700 bg-zinc-900 text-purple-500 disabled:opacity-50"
+                          className="rounded border-[#C8CDD3]/30 bg-[#0A0E14] accent-cyan-400 disabled:opacity-50"
                         />
                         <span>
                           {contentMode === 'mature'
@@ -986,7 +1027,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     </div>
                   ) : (
                     <div className="flex items-end">
-                      <p className="text-xs text-zinc-400">
+                      <p className="text-xs text-[#C8CDD3]/70">
                         Local on-phone LLM &amp; Whisper STT models are managed in the Local Voice card below.
                       </p>
                     </div>
@@ -995,10 +1036,10 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
 
                 {/* Thinking Level (Exclusively for Gemini 3.8 Live Extended Thinking) */}
                 {isGeminiLiveExtendedThinkingModel(liveVoiceCustomModel.trim() || liveVoiceModel || customModelInput.trim() || formModel) && (
-                  <div className="space-y-2 pt-2 border-t border-zinc-800/80">
+                  <div className="space-y-2 pt-2 border-t border-[#C8CDD3]/15">
                     <label
                       htmlFor="thinking-level-select"
-                      className="text-xs font-bold text-zinc-400 uppercase tracking-wider block"
+                      className="text-xs font-bold text-[#C8CDD3]/75 uppercase tracking-wider block"
                     >
                       Thinking Level (Extended Thinking)
                     </label>
@@ -1012,7 +1053,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         setThinkingLevel(validated);
                         setGeminiThinkingLevel(validated);
                       }}
-                      className="w-full bg-zinc-900 border border-zinc-800 text-white rounded-xl h-10 px-3 text-xs focus:outline-none focus:ring-2 focus:ring-purple-500/40"
+                      className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
                     >
                       <option value="LOW">LOW</option>
                       <option value="MEDIUM">MEDIUM</option>
@@ -1022,20 +1063,20 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                 )}
 
                 {/* Live Voice & Audio Output Mode */}
-                <div className="pt-4 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-4">
+                <div className="pt-4 border-t border-[#C8CDD3]/15 flex flex-wrap items-center justify-between gap-4">
                   <div>
-                    <div className="text-xs font-semibold text-zinc-200">Live Voice, Accent &amp; Tone</div>
+                    <div className="text-xs font-semibold text-slate-200">Live Voice, Accent &amp; Tone</div>
                     {(() => {
                       const liveCfg = getLiveVoiceConfig();
                       return (
                         <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                          <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-indigo-300 font-semibold">
+                          <span className="px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/20 text-cyan-300 font-semibold">
                             Voice: {liveCfg.voiceId}
                           </span>
-                          <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                          <span className="px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15 text-[#C8CDD3]">
                             Accent: {liveCfg.accent || 'Default (Neutral)'}
                           </span>
-                          <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                          <span className="px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15 text-[#C8CDD3]">
                             Tone: {liveCfg.tone || 'Natural'}
                           </span>
                         </div>
@@ -1043,15 +1084,20 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     })()}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <div className="flex items-center gap-1 p-1 bg-zinc-950 border border-zinc-800 rounded-xl">
+                    <div className="flex items-center gap-1 p-1 bg-[#0A0E14] border border-[#C8CDD3]/20 rounded-xl">
                       <button
                         type="button"
                         onClick={() => handleSaveAudioOutputMode('speaker')}
-                        className={cn(
-                          "px-3 py-1 text-xs font-medium rounded-lg transition-all",
+                        style={
                           audioOutputMode === 'speaker'
-                            ? "bg-purple-600 text-white shadow-sm"
-                            : "text-zinc-400 hover:text-white"
+                            ? { backgroundColor: accentHex, color: '#05080D' }
+                            : undefined
+                        }
+                        className={cn(
+                          "min-h-[40px] px-3 py-1 text-xs font-bold rounded-lg transition-all",
+                          audioOutputMode === 'speaker'
+                            ? "shadow-sm"
+                            : "text-[#C8CDD3]/75 hover:text-white"
                         )}
                       >
                         Speaker
@@ -1059,11 +1105,16 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       <button
                         type="button"
                         onClick={() => handleSaveAudioOutputMode('headphones')}
-                        className={cn(
-                          "px-3 py-1 text-xs font-medium rounded-lg transition-all",
+                        style={
                           audioOutputMode === 'headphones'
-                            ? "bg-purple-600 text-white shadow-sm"
-                            : "text-zinc-400 hover:text-white"
+                            ? { backgroundColor: accentHex, color: '#05080D' }
+                            : undefined
+                        }
+                        className={cn(
+                          "min-h-[40px] px-3 py-1 text-xs font-bold rounded-lg transition-all",
+                          audioOutputMode === 'headphones'
+                            ? "shadow-sm"
+                            : "text-[#C8CDD3]/75 hover:text-white"
                         )}
                       >
                         Headphones
@@ -1071,7 +1122,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     </div>
                     <Button
                       onClick={() => setActiveModalMode('live-voice')}
-                      className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                      style={{ backgroundColor: accentHex, color: '#05080D' }}
+                      className="min-h-[44px] font-bold text-xs px-4 py-2 rounded-xl hover:opacity-90"
                     >
                       Live Voice Settings
                     </Button>
@@ -1079,8 +1131,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                 </div>
 
                 {/* Barge-In Sensitivity */}
-                <div className="pt-4 border-t border-zinc-800/80 space-y-2">
-                  <div className="text-xs font-semibold text-zinc-200">Barge-In Sensitivity (Mic RMS Gate)</div>
+                <div className="pt-4 border-t border-[#C8CDD3]/15 space-y-2">
+                  <div className="text-xs font-semibold text-slate-200">Barge-In Sensitivity (Mic RMS Gate)</div>
                   <div className="grid grid-cols-3 gap-2">
                     {(['low', 'medium', 'high'] as const).map((sens) => (
                       <button
@@ -1092,11 +1144,21 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                             localStorage.setItem('sierra_bargein_sensitivity', sens);
                           }
                         }}
-                        className={cn(
-                          "py-1.5 rounded-xl text-xs font-semibold uppercase tracking-wider border transition-all",
+                        style={
                           bargeInSensitivity === sens
-                            ? "bg-purple-600/30 border-purple-500 text-purple-200"
-                            : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                            ? {
+                                backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                                borderColor: accentHex,
+                                color: accentHex,
+                                boxShadow: `0 0 12px rgba(${accentRgb}, 0.16)`,
+                              }
+                            : undefined
+                        }
+                        className={cn(
+                          "min-h-[44px] py-1.5 rounded-xl text-xs font-semibold uppercase tracking-wider border transition-all",
+                          bargeInSensitivity === sens
+                            ? ""
+                            : "bg-[#0A0E14] border-[#C8CDD3]/15 text-[#C8CDD3]/75 hover:text-white"
                         )}
                       >
                         {sens === 'low' ? 'Low (0.025)' : sens === 'medium' ? 'Med (0.015)' : 'High (0.008)'}
@@ -1116,7 +1178,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             <section
               id="settings-section-chat"
               data-testid="settings-section-chat"
-              className="order-2 space-y-6 scroll-mt-40"
+              className="order-2 space-y-6 scroll-mt-4"
             >
               <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
                 <div>
@@ -1162,12 +1224,16 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           onChange={(e) => {
                             const nextSlug = e.target.value;
                             setFormModel(nextSlug);
+                            setCustomModelInput('');
                             const updated = saveOpenRouterModelSettings({
                               selectedModel: nextSlug,
+                              customSlug: '',
+                              customModelSlug: '',
+                              tryFreeFirst: nextSlug.endsWith(':free') ? false : openRouterSettings.tryFreeFirst,
                             });
                             setOpenRouterSettingsState(updated);
                           }}
-                          className="w-full bg-zinc-950 border border-zinc-800 text-white rounded-xl h-10 px-3 text-xs"
+                          className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs"
                         >
                           <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
                             Dolphin Mistral 24B Venice (Paid Default)
@@ -1185,7 +1251,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                             </option>
                           ))}
                         </select>
-                        <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-[#C8CDD3]/80 cursor-pointer">
                           <input
                             type="checkbox"
                             data-testid="settings-openrouter-chat-try-free-toggle"
@@ -1197,7 +1263,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                               });
                               setOpenRouterSettingsState(updated);
                             }}
-                            className="rounded border-zinc-700 bg-zinc-900 text-purple-500 disabled:opacity-50"
+                            className="rounded border-[#C8CDD3]/30 bg-[#0A0E14] accent-cyan-400 disabled:opacity-50"
                           />
                           <span>
                             {contentMode === 'mature'
@@ -1208,10 +1274,10 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       </div>
                     ) : (
                       <Select value={formModel} onValueChange={setFormModel}>
-                        <SelectTrigger className="w-full bg-zinc-950 border-zinc-800 text-white rounded-xl h-10 text-xs">
+                        <SelectTrigger className="w-full bg-[#0A0E14] border-[#C8CDD3]/20 text-white rounded-xl h-10 text-xs">
                           <SelectValue placeholder="Select model" />
                         </SelectTrigger>
-                        <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                        <SelectContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100">
                           {metadata?.models.map((m) => {
                             const supportsTools =
                               selectedProviderId !== 'gemini' || doesModelSupportFunctionCalling(m.id, 'gemini');
@@ -1227,12 +1293,12 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-zinc-800/80">
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#C8CDD3]/15">
                   <Button
                     variant="outline"
                     onClick={() => handleSaveAndActivate(false)}
                     disabled={isSaving}
-                    className="border-zinc-700 hover:bg-zinc-800 text-zinc-300 h-9 px-4 rounded-xl text-xs"
+                    className="min-h-[44px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-[#C8CDD3] hover:text-white px-4 rounded-xl text-xs"
                   >
                     Save Configuration
                   </Button>
@@ -1240,7 +1306,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     data-testid="settings-set-active-chat-provider-btn"
                     onClick={() => handleSaveAndActivate(true)}
                     disabled={isSaving}
-                    className="bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-semibold h-9 px-4 rounded-xl text-xs gap-1.5"
+                    style={{ backgroundColor: accentHex, color: '#05080D' }}
+                    className="min-h-[44px] font-bold px-4 rounded-xl text-xs gap-1.5 hover:opacity-90"
                   >
                     {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
                     Set as Active Chat Provider
@@ -1248,11 +1315,11 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                 </div>
 
                 {/* Text Chat Voice Controls (No duplicate OpenRouter API Key input here!) */}
-                <div className="pt-4 border-t border-zinc-800 space-y-4">
+                <div className="pt-4 border-t border-[#C8CDD3]/15 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
-                      <div className="text-sm font-bold text-white flex items-center gap-2">
-                        <Volume2 className="w-4 h-4 text-indigo-400" />
+                      <div className="text-sm font-display font-bold text-white flex items-center gap-2">
+                        <Volume2 className="w-4 h-4" style={{ color: accentHex }} />
                         Text Chat Voice
                       </div>
                       {(() => {
@@ -1260,10 +1327,10 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         const vEntry = OPEN_VOICE_POOL.find((v) => v.id === chatCfg.voiceId);
                         return (
                           <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                            <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-indigo-300 font-semibold">
+                            <span className="px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/20 text-cyan-300 font-semibold">
                               Provider: {chatCfg.provider === 'openrouter' ? 'OpenRouter Voice (HeyGen)' : 'Native Device TTS'}
                             </span>
-                            <span className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-300">
+                            <span className="px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15 text-[#C8CDD3]">
                               Voice: {vEntry?.name || chatCfg.voiceId}
                             </span>
                           </div>
@@ -1283,16 +1350,26 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           }
                           toast.success(next ? 'Text chat spoken replies enabled' : 'Text chat spoken replies muted');
                         }}
+                        style={
+                          chatSpeechEnabled
+                            ? {
+                                backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                                borderColor: accentHex,
+                                color: accentHex,
+                              }
+                            : undefined
+                        }
                         className={cn(
-                          'text-xs h-8 px-3 rounded-lg',
-                          chatSpeechEnabled ? 'bg-indigo-600 hover:bg-indigo-500 text-white' : 'border-zinc-700 text-zinc-300'
+                          'min-h-[44px] text-xs px-3.5 rounded-xl border',
+                          chatSpeechEnabled ? '' : 'border-[#C8CDD3]/20 text-[#C8CDD3]'
                         )}
                       >
                         {chatSpeechEnabled ? 'Spoken Replies: ON' : 'Spoken Replies: OFF'}
                       </Button>
                       <Button
                         onClick={() => setActiveModalMode('chat-voice')}
-                        className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold h-8 px-3.5 rounded-lg"
+                        style={{ backgroundColor: accentHex, color: '#05080D' }}
+                        className="min-h-[44px] font-bold text-xs px-3.5 rounded-xl hover:opacity-90"
                       >
                         Chat Voice Settings
                       </Button>
@@ -1300,10 +1377,10 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div className="space-y-1.5 bg-zinc-950/60 p-3 rounded-xl border border-zinc-800">
+                    <div className="space-y-1.5 bg-[#0A0E14]/80 p-3 rounded-xl border border-[#C8CDD3]/15">
                       <div className="flex justify-between text-xs">
-                        <span className="font-medium text-zinc-300">Pitch (Native TTS)</span>
-                        <span className="font-mono text-indigo-400">{ttsPitch.toFixed(2)}x</span>
+                        <span className="font-medium text-[#C8CDD3]">Pitch (Native TTS)</span>
+                        <span className="font-mono text-cyan-300">{ttsPitch.toFixed(2)}x</span>
                       </div>
                       <input
                         type="range"
@@ -1316,13 +1393,13 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           setTtsPitchState(val);
                           setTtsPitch(val);
                         }}
-                        className="w-full accent-indigo-500 cursor-pointer"
+                        className="w-full accent-cyan-400 cursor-pointer"
                       />
                     </div>
-                    <div className="space-y-1.5 bg-zinc-950/60 p-3 rounded-xl border border-zinc-800">
+                    <div className="space-y-1.5 bg-[#0A0E14]/80 p-3 rounded-xl border border-[#C8CDD3]/15">
                       <div className="flex justify-between text-xs">
-                        <span className="font-medium text-zinc-300">Speed / Rate (Native TTS Fallback Only)</span>
-                        <span className="font-mono text-indigo-400">{ttsRate.toFixed(2)}x</span>
+                        <span className="font-medium text-[#C8CDD3]">Speed / Rate (Native TTS Fallback Only)</span>
+                        <span className="font-mono text-cyan-300">{ttsRate.toFixed(2)}x</span>
                       </div>
                       <input
                         type="range"
@@ -1335,7 +1412,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           setTtsRateState(val);
                           setTtsRate(val);
                         }}
-                        className="w-full accent-indigo-500 cursor-pointer"
+                        className="w-full accent-cyan-400 cursor-pointer"
                       />
                     </div>
                   </div>
@@ -1349,7 +1426,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             <section
               id="settings-section-persona"
               data-testid="settings-section-persona"
-              className="order-2 space-y-6 scroll-mt-40"
+              className="order-2 space-y-6 scroll-mt-4"
             >
               <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
                 <div>
@@ -1364,22 +1441,23 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
               </div>
 
               <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 sm:p-6 space-y-6">
-                <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-zinc-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-[#C8CDD3]/15">
                   <div>
-                    <CardTitle className="text-base font-bold text-white flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-purple-400" />
+                    <CardTitle className="text-base font-display font-bold text-white flex items-center gap-2">
+                      <Sparkles className="w-4 h-4" style={{ color: accentHex }} />
                       Companion Identity &amp; Persona
                     </CardTitle>
-                    <div className="mt-2 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-zinc-300">
+                    <div className="mt-2 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0A0E14] border border-[#C8CDD3]/20 text-xs text-[#C8CDD3]">
                       <span>{IDENTITIES[getActiveIdentity()]?.avatar}</span>
-                      <span className="font-bold text-indigo-300">{IDENTITIES[getActiveIdentity()]?.name}</span>
-                      <span className="text-zinc-500">•</span>
-                      <span className="font-semibold text-purple-300">{UNIFIED_PERSONAS[getActivePersonaId()]?.name}</span>
+                      <span className="font-bold text-white">{IDENTITIES[getActiveIdentity()]?.name}</span>
+                      <span className="text-[#C8CDD3]/40">•</span>
+                      <span className="font-semibold text-cyan-300">{UNIFIED_PERSONAS[getActivePersonaId()]?.name}</span>
                     </div>
                   </div>
                   <Button
                     onClick={() => setActiveModalMode('persona')}
-                    className="bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold px-4 py-2 rounded-xl"
+                    style={{ backgroundColor: accentHex, color: '#05080D' }}
+                    className="min-h-[44px] font-bold text-xs px-4 py-2 rounded-xl hover:opacity-90"
                   >
                     Manage Persona
                   </Button>
@@ -1392,19 +1470,19 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     className={cn(
                       "p-4 rounded-2xl border cursor-pointer transition-all space-y-2",
                       contentMode === 'sfw'
-                        ? "bg-emerald-950/20 border-emerald-500/50 shadow-lg ring-1 ring-emerald-500/20"
-                        : "bg-zinc-900/50 border-zinc-800 hover:border-zinc-700"
+                        ? "bg-cyan-500/12 border-cyan-400/50 shadow-lg ring-1 ring-cyan-400/20"
+                        : "bg-[#0A0E14]/70 border-[#C8CDD3]/15 hover:border-[#C8CDD3]/30"
                     )}
                   >
                     <div className="flex items-center justify-between">
-                      <h4 className="font-bold text-sm text-white">SFW Mode</h4>
+                      <h4 className="font-display font-bold text-sm text-white">SFW Mode</h4>
                       {contentMode === 'sfw' && (
-                        <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                        <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-400/35">
                           Active Mode
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-zinc-300 leading-relaxed">
+                    <p className="text-xs text-[#C8CDD3]/80 leading-relaxed">
                       Natural, intelligent everyday conversation, coding, science, philosophy, and creative writing.
                     </p>
                   </div>
@@ -1415,40 +1493,41 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       "p-4 rounded-2xl border cursor-pointer transition-all space-y-2",
                       contentMode === 'mature'
                         ? "bg-rose-950/25 border-rose-500/50 shadow-lg ring-1 ring-rose-500/20"
-                        : "bg-zinc-900/50 border-zinc-800 hover:border-zinc-700"
+                        : "bg-[#0A0E14]/70 border-[#C8CDD3]/15 hover:border-[#C8CDD3]/30"
                     )}
                   >
                     <div className="flex items-center justify-between">
-                      <h4 className="font-bold text-sm text-white">Mature / Adult Mode (18+)</h4>
+                      <h4 className="font-display font-bold text-sm text-white">Mature / Adult Mode (18+)</h4>
                       {contentMode === 'mature' && (
                         <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
                           Active Mode
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-zinc-300 leading-relaxed">
+                    <p className="text-xs text-[#C8CDD3]/80 leading-relaxed">
                       Adult-oriented discussions, flirtation, emotional intimacy, and consensual creative roleplay. Free models are not auto-picked in 18+ mode.
                     </p>
                   </div>
                 </div>
 
                 {/* Custom Directives */}
-                <div className="space-y-2 pt-2 border-t border-zinc-800/80">
-                  <label className="text-xs font-bold text-zinc-300 uppercase tracking-wider flex items-center gap-1.5">
-                    <MessageCircle className="w-3.5 h-3.5 text-purple-400" />
+                <div className="space-y-2 pt-2 border-t border-[#C8CDD3]/15">
+                  <label className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider flex items-center gap-1.5">
+                    <MessageCircle className="w-3.5 h-3.5" style={{ color: accentHex }} />
                     Custom Directives &amp; Boundaries for Sierra
                   </label>
                   <textarea
                     value={customDirectives}
                     onChange={(e) => setCustomDirectives(e.target.value)}
                     placeholder="Add custom preferences, nicknames, intimacy pacing, or specific topics..."
-                    className="w-full bg-zinc-950 border border-zinc-800 text-white rounded-xl p-3 text-xs focus:ring-1 focus:ring-purple-500 focus:outline-none min-h-[80px] resize-y font-sans"
+                    className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-xl p-3 text-xs focus:ring-1 focus:ring-cyan-400 focus:outline-none min-h-[80px] resize-y font-sans"
                   />
                   <div className="flex justify-end">
                     <Button
                       size="sm"
                       onClick={handleSaveCustomDirectives}
-                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs h-8 px-4 rounded-lg"
+                      style={{ backgroundColor: accentHex, color: '#05080D' }}
+                      className="min-h-[44px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
                     >
                       Save Custom Directives
                     </Button>
@@ -1456,20 +1535,20 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                 </div>
 
                 {/* Multi-Provider & Model Compatibility Matrix */}
-                <div className="pt-2 border-t border-zinc-800/80 space-y-2">
-                  <h3 className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                <div className="pt-2 border-t border-[#C8CDD3]/15 space-y-2">
+                  <h3 className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider">
                     Multi-Provider &amp; Model Compatibility Matrix
                   </h3>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                     {Object.entries(PROVIDER_CONTENT_CAPABILITIES).map(([pId, cap]) => (
-                      <div key={pId} className="p-3 rounded-xl bg-zinc-950 border border-zinc-800/80 space-y-1">
+                      <div key={pId} className="p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 space-y-1">
                         <div className="flex items-center justify-between">
                           <span className="font-semibold text-xs text-white capitalize">{pId}</span>
-                          <span className="text-[9px] font-bold px-2 py-0.5 rounded-full border border-zinc-700 text-zinc-300">
+                          <span className="text-[9px] font-bold px-2 py-0.5 rounded-full border border-[#C8CDD3]/20 text-[#C8CDD3]">
                             {cap.matureBadge}
                           </span>
                         </div>
-                        <p className="text-[10.5px] text-zinc-400 leading-snug">{cap.notes}</p>
+                        <p className="text-[10.5px] text-[#C8CDD3]/70 leading-snug">{cap.notes}</p>
                       </div>
                     ))}
                   </div>
@@ -1483,7 +1562,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             <section
               id="settings-section-keys"
               data-testid="settings-section-keys"
-              className="order-1 space-y-6 scroll-mt-40"
+              className="order-1 space-y-6 scroll-mt-4"
             >
               <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
                 <div>
@@ -1499,23 +1578,23 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
 
               <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 sm:p-6 space-y-5">
                 {/* Unified OpenRouter Key (Single field for Live, Chat, and HeyGen TTS) */}
-                <div className="space-y-2 bg-zinc-950/70 p-4 rounded-xl border border-zinc-800">
-                  <div className="flex items-center justify-between">
+                <div className="space-y-2 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
+                  <div className="flex items-center justify-between gap-2">
                     <div>
-                      <span className="text-xs font-bold text-zinc-200 uppercase tracking-wider flex items-center gap-1.5">
-                        <Key className="w-3.5 h-3.5 text-purple-400" />
+                      <span className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                        <Key className="w-3.5 h-3.5" style={{ color: accentHex }} />
                         OpenRouter API Key (Shared by OpenRouter Live, Chat &amp; HeyGen Voice)
                       </span>
-                      <p className="text-[10.5px] text-zinc-400 mt-0.5">
+                      <p className="text-[10.5px] text-[#C8CDD3]/70 mt-0.5">
                         Stored once and shared across OpenRouter Live, OpenRouter Chat, and HeyGen TTS ({OPENROUTER_TTS_MODEL}).
                       </p>
                     </div>
                     {openRouterKey || config?.providers?.openrouter?.hasKey ? (
-                      <span className="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full flex items-center gap-1 font-medium">
+                      <span className="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full flex items-center gap-1 font-medium shrink-0">
                         <Check className="w-3 h-3" /> Key Configured
                       </span>
                     ) : (
-                      <span className="text-[10px] text-zinc-500">Not set</span>
+                      <span className="text-[10px] text-[#C8CDD3]/50 shrink-0">Not set</span>
                     )}
                   </div>
                   <div className="flex gap-2">
@@ -1526,12 +1605,12 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         value={openRouterKey}
                         onChange={(e) => setOpenRouterKey(e.target.value)}
                         placeholder="sk-or-v1-... (shared across Live, Chat & HeyGen TTS)"
-                        className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 pr-10 font-mono text-xs"
+                        className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-11 pr-10 font-mono text-xs"
                       />
                       <button
                         type="button"
                         onClick={() => setShowOpenRouterKey(!showOpenRouterKey)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300"
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3]/50 hover:text-white"
                       >
                         {showOpenRouterKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
@@ -1540,7 +1619,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       size="sm"
                       data-testid="settings-save-openrouter-key-btn"
                       onClick={() => void handleSaveOpenRouterKey()}
-                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs h-10 px-4 rounded-xl"
+                      style={{ backgroundColor: accentHex, color: '#05080D' }}
+                      className="min-h-[44px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
                     >
                       Save Key
                     </Button>
@@ -1548,16 +1628,16 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                 </div>
 
                 {/* Provider-Specific Key & Endpoint Configuration */}
-                <div className="space-y-4 bg-zinc-950/70 p-4 rounded-xl border border-zinc-800">
+                <div className="space-y-4 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                    <label className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider">
                       Configure Provider Credentials &amp; Endpoint
                     </label>
                     <select
                       data-testid="settings-keys-provider-select"
                       value={selectedProviderId}
                       onChange={(e) => setSelectedProviderId(e.target.value)}
-                      className="bg-zinc-900 border border-zinc-800 text-white rounded-lg h-8 px-2.5 text-xs"
+                      className="bg-[#0F1520] border border-[#C8CDD3]/20 text-white rounded-lg h-9 px-2.5 text-xs"
                     >
                       {Object.entries(PROVIDER_METADATA).map(([id, meta]) => (
                         <option key={id} value={id}>
@@ -1571,7 +1651,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   {selectedProviderId !== 'openrouter' && (
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
-                        <label className="text-[11px] font-bold text-zinc-400 uppercase tracking-wider">
+                        <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
                           {metadata?.name} API Key {metadata?.needsKey ? '(Required)' : '(Optional)'}
                         </label>
                         {currentProvider?.hasKey && (
@@ -1591,12 +1671,12 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                               ? '•••••••••••••••••••••••• (Leave blank to keep saved key)'
                               : `Enter ${metadata?.name || ''} API key...`
                           }
-                          className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 pr-10 font-mono text-xs"
+                          className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-11 pr-10 font-mono text-xs"
                         />
                         <button
                           type="button"
                           onClick={() => setShowKey(!showKey)}
-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300"
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3]/50 hover:text-white"
                         >
                           {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                         </button>
@@ -1608,13 +1688,13 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   {(liveProvider === 'gemini' || selectedProviderId === 'gemini') && (
                     <div className="space-y-1.5" data-testid="settings-gemini-ws-url-field">
                       <div className="flex items-center justify-between">
-                        <label className="text-[11px] font-bold text-zinc-400 uppercase tracking-wider">
+                        <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
                           Gemini Live WebSocket Endpoint URL
                         </label>
                         <button
                           type="button"
                           onClick={() => setLiveVoiceWsUrl(DEFAULT_LIVE_WEBSOCKET_URL)}
-                          className="text-[10px] text-purple-400 hover:underline"
+                          className="text-[10px] text-cyan-400 hover:underline"
                         >
                           Reset to default
                         </button>
@@ -1623,7 +1703,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         value={liveVoiceWsUrl}
                         onChange={(e) => setLiveVoiceWsUrl(e.target.value)}
                         placeholder={DEFAULT_LIVE_WEBSOCKET_URL}
-                        className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 font-mono text-xs"
+                        className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 font-mono text-xs"
                       />
                     </div>
                   )}
@@ -1636,13 +1716,13 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     metadata?.defaultUrl && (
                       <div className="space-y-1.5" data-testid="settings-provider-base-url-field">
                         <div className="flex items-center justify-between">
-                          <label className="text-[11px] font-bold text-zinc-400 uppercase tracking-wider">
+                          <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
                             {metadata.name} API Base URL / Endpoint
                           </label>
                           <button
                             type="button"
                             onClick={() => setFormUrl(metadata.defaultUrl || '')}
-                            className="text-[10px] text-purple-400 hover:underline"
+                            className="text-[10px] text-cyan-400 hover:underline"
                           >
                             Reset to default
                           </button>
@@ -1651,7 +1731,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           value={formUrl}
                           onChange={(e) => setFormUrl(e.target.value)}
                           placeholder={metadata.urlPlaceholder}
-                          className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 font-mono text-xs"
+                          className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 font-mono text-xs"
                         />
                       </div>
                     )}
@@ -1679,15 +1759,16 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       variant="outline"
                       onClick={handleTestConnection}
                       disabled={isTesting}
-                      className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 h-9 px-3.5 rounded-xl gap-1.5 text-xs"
+                      className="min-h-[44px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 px-3.5 rounded-xl gap-1.5 text-xs"
                     >
-                      {isTesting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Radio className="w-3.5 h-3.5 text-purple-400" />}
+                      {isTesting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Radio className="w-3.5 h-3.5 text-cyan-400" />}
                       Test Connection
                     </Button>
                     <Button
                       onClick={() => handleSaveAndActivate(false)}
                       disabled={isSaving}
-                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs h-9 px-4 rounded-xl"
+                      style={{ backgroundColor: accentHex, color: '#05080D' }}
+                      className="min-h-[44px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
                     >
                       Save Key &amp; Endpoint
                     </Button>
@@ -1702,7 +1783,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             <section
               id="settings-section-appearance"
               data-testid="settings-section-appearance"
-              className="order-3 space-y-6 scroll-mt-40"
+              className="order-3 space-y-6 scroll-mt-4"
             >
               <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2 flex-wrap gap-3">
                 <div>
@@ -1829,7 +1910,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             <section
               id="settings-section-advanced"
               data-testid="settings-section-advanced"
-              className="order-5 space-y-6 scroll-mt-40"
+              className="order-5 space-y-6 scroll-mt-4"
             >
               <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
                 <div>
@@ -1845,12 +1926,12 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
 
               {/* Manual Model Overrides & Custom Slugs Card */}
               <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 sm:p-6 space-y-4">
-                <CardTitle className="text-sm font-bold text-white uppercase tracking-wider">
+                <CardTitle className="text-sm font-display font-bold text-white uppercase tracking-wider">
                   Manual Model Overrides &amp; Custom Slugs
                 </CardTitle>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                    <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
                       OpenRouter Custom Model Slug
                     </label>
                     <Input
@@ -1859,15 +1940,16 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       value={openRouterSettings.customModelSlug}
                       onChange={(e) => {
                         const updated = saveOpenRouterModelSettings({
+                          customSlug: e.target.value,
                           customModelSlug: e.target.value,
                         });
                         setOpenRouterSettingsState(updated);
                       }}
-                      className="bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-9 text-xs font-mono"
+                      className="bg-[#0A0E14] border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 text-xs font-mono"
                     />
                   </div>
                   <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                    <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
                       Gemini Live Custom Model Override
                     </label>
                     <Input
@@ -1879,11 +1961,11 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         setLiveVoiceCustomModelState(val);
                         setStoredLiveCustomModel(val);
                       }}
-                      className="bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-9 text-xs font-mono"
+                      className="bg-[#0A0E14] border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 text-xs font-mono"
                     />
                   </div>
                   <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
+                    <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
                       Chat Provider Custom Model ID
                     </label>
                     <Input
@@ -1891,21 +1973,21 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       placeholder="Optional custom model ID"
                       value={customModelInput}
                       onChange={(e) => setCustomModelInput(e.target.value)}
-                      className="bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-9 text-xs font-mono"
+                      className="bg-[#0A0E14] border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 text-xs font-mono"
                     />
                   </div>
                 </div>
               </Card>
 
               {/* Local On-Device Memory & Backup (JSON Export / Import) */}
-              <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6">
+              <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h4 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                      <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+                    <h4 className="text-xs font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                      <Sparkles className="w-3.5 h-3.5" style={{ color: accentHex }} />
                       Local On-Device Memory &amp; Backup (JSON)
                     </h4>
-                    <p className="text-[11px] text-zinc-400 mt-1">
+                    <p className="text-[11px] text-[#C8CDD3]/70 mt-1">
                       Per-conversation summaries ({summariesCount}/{MAX_CONVERSATION_SUMMARIES} stored) and chat history are kept on-device.
                     </p>
                   </div>
@@ -1921,18 +2003,18 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       size="sm"
                       variant="outline"
                       onClick={handleExportBackup}
-                      className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-9 px-3.5 rounded-xl gap-1.5"
+                      className="min-h-[44px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs px-3.5 rounded-xl gap-1.5"
                     >
-                      <Download className="w-3.5 h-3.5 text-purple-400" />
+                      <Download className="w-3.5 h-3.5 text-cyan-400" />
                       Export Backup
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
                       onClick={() => backupFileInputRef.current?.click()}
-                      className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-9 px-3.5 rounded-xl gap-1.5"
+                      className="min-h-[44px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs px-3.5 rounded-xl gap-1.5"
                     >
-                      <Upload className="w-3.5 h-3.5 text-emerald-400" />
+                      <Upload className="w-3.5 h-3.5 text-cyan-400" />
                       Import Backup
                     </Button>
                   </div>
@@ -1940,14 +2022,14 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
               </Card>
 
             {/* 4. Background Live Voice Section (Part 1 - Opt-in, Default OFF) */}
-            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5">
+            <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                    <Smartphone className="w-5 h-5 text-emerald-400" />
+                  <CardTitle className="text-lg font-display font-bold text-white flex items-center gap-2">
+                    <Smartphone className="w-5 h-5 text-cyan-400" />
                     Keep Live voice running in the background
                   </CardTitle>
-                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
                     Keep talking with Sierra or Tyler while you switch tabs, open other Android apps, or turn off your screen. Uses an Android foreground service with an ongoing &quot;Sierra Live is active&quot; notification and Stop button.
                   </CardDescription>
                 </div>
@@ -1955,11 +2037,16 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   data-testid="toggle-background-live-btn"
                   onClick={handleToggleBackgroundLive}
                   variant={bgLiveEnabled ? 'default' : 'outline'}
-                  className={cn(
-                    'text-xs font-semibold px-4 py-2 rounded-xl h-9',
+                  style={
                     bgLiveEnabled
-                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                      : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                      ? { backgroundColor: accentHex, color: '#05080D' }
+                      : undefined
+                  }
+                  className={cn(
+                    'min-h-[44px] text-xs font-bold px-4 py-2 rounded-xl',
+                    bgLiveEnabled
+                      ? 'hover:opacity-90'
+                      : 'border-[#C8CDD3]/25 text-[#C8CDD3] hover:bg-[#151E2E]'
                   )}
                 >
                   {bgLiveEnabled ? 'Background Live: ON' : 'Background Live: OFF (Default)'}
@@ -1997,15 +2084,15 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             </Card>
 
             {/* 5. Wake Word Section (Part 2 - Opt-in, Default OFF) */}
-            <Card className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5">
+            <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
+                  <CardTitle className="text-lg font-display font-bold text-white flex items-center gap-2">
                     <Zap className="w-5 h-5 text-amber-400" />
                     Wake word
                   </CardTitle>
-                  <CardDescription className="text-xs text-zinc-400 mt-1">
-                    Lightweight on-device wake word listener inside the foreground service (&quot;Listening for wake word&quot;). Audio is processed locally and never leaves your phone until the wake word is detected. Only one identity listener runs at a time (currently <strong className="text-indigo-300">{getActiveIdentity() === 'tyler' ? 'Tyler' : 'Sierra'}</strong>).
+                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
+                    Lightweight on-device wake word listener inside the foreground service (&quot;Listening for wake word&quot;). Audio is processed locally and never leaves your phone until the wake word is detected. Only one identity listener runs at a time (currently <strong className="text-cyan-300">{getActiveIdentity() === 'tyler' ? 'Tyler' : 'Sierra'}</strong>).
                   </CardDescription>
                 </div>
                 <div className="flex items-center gap-2">
@@ -2028,7 +2115,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       'text-xs font-semibold px-4 py-2 rounded-xl h-9',
                       wakeWordEnabled
                         ? 'bg-amber-600 hover:bg-amber-500 text-white'
-                        : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                        : 'border-[#C8CDD3]/25 text-[#C8CDD3] hover:bg-[#151E2E]'
                     )}
                   >
                     {wakeWordEnabled ? 'Wake Word: ON' : 'Wake Word: OFF (Default)'}
@@ -2037,8 +2124,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
               </div>
 
               {/* Engine Selection */}
-              <div className="space-y-2 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
-                <label className="text-xs font-bold text-zinc-300 uppercase tracking-wider block">
+              <div className="space-y-2 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
+                <label className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider block">
                   Wake Word Engine
                 </label>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-2">
@@ -2058,17 +2145,17 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     className={cn(
                       'p-3.5 rounded-xl border cursor-pointer transition-all',
                       wakeWordEngine === 'porcupine'
-                        ? 'bg-indigo-950/30 border-indigo-500/50 text-white'
-                        : 'bg-zinc-900/50 border-zinc-800 text-zinc-400 hover:border-zinc-700'
+                        ? 'bg-cyan-500/12 border-cyan-400/50 text-white'
+                        : 'bg-[#0F1520]/80 border-[#C8CDD3]/15 text-[#C8CDD3]/75 hover:border-[#C8CDD3]/30'
                     )}
                   >
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-white">Picovoice Porcupine (.ppn)</span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-400/35 font-semibold">
                         Default • Low Battery
                       </span>
                     </div>
-                    <p className="text-[11px] text-zinc-400 mt-1">
+                    <p className="text-[11px] text-[#C8CDD3]/70 mt-1">
                       Dedicated on-device neural wake-word engine using your Picovoice AccessKey and custom &quot;Sierra&quot; or &quot;Tyler&quot; .ppn keyword models.
                     </p>
                   </div>
@@ -2085,7 +2172,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       'p-3.5 rounded-xl border cursor-pointer transition-all',
                       wakeWordEngine === 'speech_recognizer'
                         ? 'bg-amber-950/30 border-amber-500/50 text-white'
-                        : 'bg-zinc-900/50 border-zinc-800 text-zinc-400 hover:border-zinc-700'
+                        : 'bg-[#0F1520]/80 border-[#C8CDD3]/15 text-[#C8CDD3]/75 hover:border-[#C8CDD3]/30'
                     )}
                   >
                     <div className="flex items-center justify-between">
@@ -2094,7 +2181,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         experimental, uses more battery
                       </span>
                     </div>
-                    <p className="text-[11px] text-zinc-400 mt-1">
+                    <p className="text-[11px] text-[#C8CDD3]/70 mt-1">
                       Matches &quot;Sierra&quot; / &quot;Hey Sierra&quot; or &quot;Tyler&quot; / &quot;Hey Tyler&quot; without a .ppn file. Experimental, uses more battery.
                     </p>
                   </div>
@@ -2103,11 +2190,11 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
 
               {/* Picovoice Porcupine Configuration (AccessKey + .ppn per Identity) */}
               {wakeWordEngine === 'porcupine' && (
-                <div className="space-y-4 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
+                <div className="space-y-4 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
-                      <label className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
-                        <Key className="w-3.5 h-3.5 text-indigo-400" />
+                      <label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                        <Key className="w-3.5 h-3.5 text-cyan-400" />
                         Picovoice AccessKey (Stored Locally, Never Logged)
                       </label>
                       {porcupineKey.trim() ? (
@@ -2127,12 +2214,12 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           value={porcupineKey}
                           onChange={(e) => setPorcupineKeyState(e.target.value)}
                           placeholder="Paste your Picovoice Console AccessKey..."
-                          className="bg-zinc-900 border-zinc-800 text-white rounded-xl h-10 pr-10 font-mono text-xs"
+                          className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 pr-10 font-mono text-xs"
                         />
                         <button
                           type="button"
                           onClick={() => setShowPorcupineKey(!showPorcupineKey)}
-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300"
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3]/50 hover:text-white"
                         >
                           {showPorcupineKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                         </button>
@@ -2143,7 +2230,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           setPicovoiceAccessKey(porcupineKey);
                           toast.success('Picovoice AccessKey saved locally on device.');
                         }}
-                        className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs h-10 px-4 rounded-xl"
+                        style={{ backgroundColor: accentHex, color: '#05080D' }}
+                        className="min-h-[40px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
                       >
                         Save AccessKey
                       </Button>
@@ -2151,17 +2239,17 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   </div>
 
                   {/* Per-identity .ppn keyword file imports */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-zinc-800/80">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[#C8CDD3]/15">
                     {/* Sierra .ppn */}
-                    <div className="p-3 rounded-xl bg-zinc-900/70 border border-zinc-800 flex items-center justify-between gap-2">
+                    <div className="p-3 rounded-xl bg-[#0F1520]/80 border border-[#C8CDD3]/15 flex items-center justify-between gap-2">
                       <div className="min-w-0">
                         <div className="text-xs font-bold text-white flex items-center gap-1.5">
                           <span>✨ Sierra Keyword (.ppn)</span>
                           {getActiveIdentity() === 'sierra' && (
-                            <span className="text-[9px] px-1.5 py-0.2 bg-indigo-500/20 text-indigo-300 rounded">Active Identity</span>
+                            <span className="text-[9px] px-1.5 py-0.2 bg-cyan-500/20 text-cyan-300 rounded">Active Identity</span>
                           )}
                         </div>
-                        <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                        <div className="text-[11px] text-[#C8CDD3]/70 truncate mt-0.5">
                           {sierraPpnFile ? `Loaded: ${sierraPpnFile.fileName}` : 'No .ppn file imported'}
                         </div>
                       </div>
@@ -2176,23 +2264,23 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         size="sm"
                         variant="outline"
                         onClick={() => sierraPpnInputRef.current?.click()}
-                        className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-8 px-3 rounded-lg shrink-0"
+                        className="border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs h-8 px-3 rounded-lg shrink-0"
                       >
-                        <Upload className="w-3 h-3 mr-1.5 text-indigo-400" />
+                        <Upload className="w-3 h-3 mr-1.5 text-cyan-400" />
                         Import .ppn
                       </Button>
                     </div>
 
                     {/* Tyler .ppn */}
-                    <div className="p-3 rounded-xl bg-zinc-900/70 border border-zinc-800 flex items-center justify-between gap-2">
+                    <div className="p-3 rounded-xl bg-[#0F1520]/80 border border-[#C8CDD3]/15 flex items-center justify-between gap-2">
                       <div className="min-w-0">
                         <div className="text-xs font-bold text-white flex items-center gap-1.5">
                           <span>⚡ Tyler Keyword (.ppn)</span>
                           {getActiveIdentity() === 'tyler' && (
-                            <span className="text-[9px] px-1.5 py-0.2 bg-indigo-500/20 text-indigo-300 rounded">Active Identity</span>
+                            <span className="text-[9px] px-1.5 py-0.2 bg-cyan-500/20 text-cyan-300 rounded">Active Identity</span>
                           )}
                         </div>
-                        <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                        <div className="text-[11px] text-[#C8CDD3]/70 truncate mt-0.5">
                           {tylerPpnFile ? `Loaded: ${tylerPpnFile.fileName}` : 'No .ppn file imported'}
                         </div>
                       </div>
@@ -2207,9 +2295,9 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         size="sm"
                         variant="outline"
                         onClick={() => tylerPpnInputRef.current?.click()}
-                        className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-8 px-3 rounded-lg shrink-0"
+                        className="border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs h-8 px-3 rounded-lg shrink-0"
                       >
-                        <Upload className="w-3 h-3 mr-1.5 text-indigo-400" />
+                        <Upload className="w-3 h-3 mr-1.5 text-cyan-400" />
                         Import .ppn
                       </Button>
                     </div>
@@ -2373,7 +2461,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             <section
               id="settings-section-integrations"
               data-testid="settings-section-integrations"
-              className="order-4 space-y-6 scroll-mt-40"
+              className="order-4 space-y-6 scroll-mt-4"
             >
               <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
                 <div>
@@ -2397,7 +2485,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     <Cpu className="w-5 h-5" style={{ color: accentHex }} />
                     Default Android Assistant
                   </CardTitle>
-                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
                     Launch Sierra or Tyler hands-free with your phone&apos;s system assistant gesture (long-press power button or corner swipe). Opens the Live tab and immediately starts a Live voice session with your saved identity, persona, and voice.
                   </CardDescription>
                 </div>
@@ -2409,7 +2497,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         'text-[10px] px-2.5 py-1 rounded-full border font-semibold',
                         defaultAssistantStatus.isDefault
                           ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                          : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                          : 'bg-[#0A0E14] text-[#C8CDD3]/70 border-[#C8CDD3]/20'
                       )}
                     >
                       {defaultAssistantStatus.isDefault
@@ -2430,11 +2518,16 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           : 'Android Assistant mode disabled.'
                       );
                     }}
-                    className={cn(
-                      'text-xs font-semibold px-3.5 py-2 rounded-xl h-9',
+                    style={
                       assistantModeEnabled
-                        ? 'bg-purple-600 hover:bg-purple-500 text-white'
-                        : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                        ? { backgroundColor: accentHex, color: '#05080D' }
+                        : undefined
+                    }
+                    className={cn(
+                      'min-h-[44px] text-xs font-bold px-3.5 py-2 rounded-xl',
+                      assistantModeEnabled
+                        ? 'hover:opacity-90'
+                        : 'border-[#C8CDD3]/25 text-[#C8CDD3] hover:bg-[#151E2E]'
                     )}
                   >
                     {assistantModeEnabled ? 'Assistant Mode: ON' : 'Assistant Mode: OFF'}
@@ -2442,12 +2535,12 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                 </div>
               </div>
 
-              <div className="p-4 rounded-xl bg-zinc-950/60 border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="p-4 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1 max-w-xl">
-                  <div className="text-xs font-semibold text-zinc-200">
+                  <div className="text-xs font-semibold text-slate-200">
                     Choose OmniAgent / Sierra in Android System Settings
                   </div>
-                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                  <p className="text-[11px] text-[#C8CDD3]/70 leading-relaxed">
                     Tap the button to open Android&apos;s <strong>Default digital assistant app</strong> screen, then select <strong>OmniAgent</strong>. Once selected, holding the power button or swiping from the bottom corner will launch Sierra Live immediately.
                   </p>
                 </div>
@@ -2470,7 +2563,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       toast.error(`Could not open Android Assistant settings: ${err?.message || 'Unknown error'}`);
                     }
                   }}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold h-9 px-4 rounded-xl shrink-0"
+                  style={{ backgroundColor: accentHex, color: '#05080D' }}
+                  className="min-h-[44px] font-bold text-xs px-4 rounded-xl shrink-0 hover:opacity-90"
                 >
                   Set Sierra as default assistant
                 </Button>
@@ -2480,15 +2574,15 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             {/* 6B. Android Device Control & Permissions Section (Tasks 3 & 4) */}
             <Card
               data-testid="device-control-settings-card"
-              className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5"
+              className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6 space-y-5"
             >
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                    <Smartphone className="w-5 h-5 text-indigo-400" />
+                  <CardTitle className="text-lg font-display font-bold text-white flex items-center gap-2">
+                    <Smartphone className="w-5 h-5 text-cyan-400" />
                     Android Device Control &amp; Permissions
                   </CardTitle>
-                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
                     Control which phone actions Sierra and Tyler are allowed to run via voice or chat tools. Actions marked <strong className="text-amber-300">Confirmation Required</strong> always read back the details and wait for you to say yes before executing.
                   </CardDescription>
                 </div>
@@ -2500,30 +2594,30 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     setDevicePerms(updated);
                     toast.success('Device permission statuses refreshed');
                   }}
-                  className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-8 px-3 rounded-xl"
+                  className="border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs h-9 px-3 rounded-xl"
                 >
                   <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> Refresh Status
                 </Button>
               </div>
 
               {/* Single Toggle: "Let Sierra read my messages and call log" (on by default once permissions are granted) */}
-              <div className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="p-4 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1 max-w-xl">
-                  <div className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
                     <span>Let Sierra read my messages and call log</span>
                     <span
                       className={cn(
                         'text-[10px] px-2 py-0.5 rounded-full border font-medium',
                         deviceCaps.readMessagesAndCallLogEnabled
-                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                          : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                          ? 'bg-cyan-500/15 text-cyan-300 border-cyan-400/35'
+                          : 'bg-[#0F1520] text-[#C8CDD3]/70 border-[#C8CDD3]/20'
                       )}
                     >
                       {deviceCaps.readMessagesAndCallLogEnabled ? 'ON (Default)' : 'OFF'}
                     </span>
                   </div>
-                  <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    Allows Sierra to read your incoming SMS messages (<code className="text-zinc-300">read_messages</code>) and recent phone call history (<code className="text-zinc-300">read_call_log</code>) aloud when you ask. Switch this off at any time without revoking Android system permissions.
+                  <p className="text-[11px] text-[#C8CDD3]/70 leading-relaxed">
+                    Allows Sierra to read your incoming SMS messages (<code className="text-cyan-300">read_messages</code>) and recent phone call history (<code className="text-cyan-300">read_call_log</code>) aloud when you ask. Switch this off at any time without revoking Android system permissions.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -2541,11 +2635,16 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           : 'Turned off reading messages and call log.'
                       );
                     }}
-                    className={cn(
-                      'text-xs font-semibold h-8 px-3 rounded-xl',
+                    style={
                       deviceCaps.readMessagesAndCallLogEnabled
-                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                        : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                        ? { backgroundColor: accentHex, color: '#05080D' }
+                        : undefined
+                    }
+                    className={cn(
+                      'min-h-[40px] text-xs font-bold px-3.5 rounded-xl',
+                      deviceCaps.readMessagesAndCallLogEnabled
+                        ? 'hover:opacity-90'
+                        : 'border-[#C8CDD3]/25 text-[#C8CDD3] hover:bg-[#151E2E]'
                     )}
                   >
                     {deviceCaps.readMessagesAndCallLogEnabled ? 'Enabled (ON)' : 'Disabled (OFF)'}
@@ -2630,7 +2729,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                               setDevicePerms(nextPerms);
                               toast.info(`Updated ${permItem.label} permission status`);
                             }}
-                            className="border-indigo-500/40 bg-indigo-950/30 hover:bg-indigo-900/40 text-indigo-200 text-[10px] h-7 px-2.5 rounded-lg shrink-0"
+                            className="border-cyan-400/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 text-[10px] h-8 px-3 rounded-lg shrink-0"
                           >
                             Request
                           </Button>
@@ -2642,23 +2741,23 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
               </div>
 
               {/* Optional Direct SMS Toggle (off by default) */}
-              <div className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="p-4 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1 max-w-xl">
-                  <div className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
                     <span>Direct SMS Sending (SEND_SMS Permission)</span>
                     <span
                       className={cn(
                         'text-[10px] px-2 py-0.5 rounded-full border font-medium',
                         deviceCaps.directSmsEnabled
                           ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                          : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                          : 'bg-[#0F1520] text-[#C8CDD3]/70 border-[#C8CDD3]/20'
                       )}
                     >
                       {deviceCaps.directSmsEnabled ? 'Direct SMS: ON' : 'Default: Pre-fill SMS App'}
                     </span>
                   </div>
-                  <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    By default, <code className="text-zinc-300">send_text</code> opens your default messaging app with the recipient and message pre-filled so you can press send yourself. Turn this on to allow sending SMS directly via Android <code className="text-zinc-300">SmsManager</code> after verbal confirmation.
+                  <p className="text-[11px] text-[#C8CDD3]/70 leading-relaxed">
+                    By default, <code className="text-cyan-300">send_text</code> opens your default messaging app with the recipient and message pre-filled so you can press send yourself. Turn this on to allow sending SMS directly via Android <code className="text-cyan-300">SmsManager</code> after verbal confirmation.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -2677,10 +2776,10 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       );
                     }}
                     className={cn(
-                      'text-xs font-semibold h-8 px-3 rounded-xl',
+                      'text-xs font-semibold h-9 px-3 rounded-xl',
                       deviceCaps.directSmsEnabled
                         ? 'bg-amber-600 hover:bg-amber-500 text-white'
-                        : 'border-zinc-700 text-zinc-300 hover:bg-zinc-800'
+                        : 'border-[#C8CDD3]/25 text-[#C8CDD3] hover:bg-[#151E2E]'
                     )}
                   >
                     {deviceCaps.directSmsEnabled ? 'Direct SMS: ON' : 'Direct SMS: OFF (Default)'}
@@ -2733,12 +2832,12 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     <div
                       key={cap.id}
                       data-testid={`device-capability-row-${cap.id}`}
-                      className="p-3.5 rounded-xl bg-zinc-950/60 border border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      className="p-3.5 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                     >
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-bold text-white">{cap.label}</span>
-                          <code className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-purple-300 font-mono">
+                          <code className="text-[10px] px-1.5 py-0.5 rounded bg-[#0F1520] border border-[#C8CDD3]/20 text-cyan-300 font-mono">
                             {cap.id}
                           </code>
                           {cap.requiresConfirmation ? (
@@ -2746,7 +2845,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                               Confirmation Required
                             </span>
                           ) : (
-                            <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700 font-medium">
+                            <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-[#0F1520] text-[#C8CDD3]/70 border border-[#C8CDD3]/20 font-medium">
                               No Confirmation Needed
                             </span>
                           )}
@@ -2761,8 +2860,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                             {permLabel}
                           </span>
                         </div>
-                        <p className="text-[11px] text-zinc-400 leading-relaxed">{cap.description}</p>
-                        <p className="text-[10px] text-zinc-500 leading-relaxed">
+                        <p className="text-[11px] text-[#C8CDD3]/70 leading-relaxed">{cap.description}</p>
+                        <p className="text-[10px] text-[#C8CDD3]/55 leading-relaxed">
                           <strong>Rationale:</strong> {cap.rationale}
                         </p>
                       </div>
@@ -2778,7 +2877,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                               setDevicePerms(nextPerms);
                               toast.info(`Updated permission status for ${cap.label}`);
                             }}
-                            className="border-indigo-500/40 bg-indigo-950/30 hover:bg-indigo-900/40 text-indigo-200 text-[11px] h-8 px-3 rounded-lg"
+                            className="border-cyan-400/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 text-[11px] h-9 px-3 rounded-lg"
                           >
                             {cap.requiredPermissionGroup === 'call_screening'
                               ? 'Grant Call Screening Role'
@@ -2795,11 +2894,16 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                             setDeviceCaps(updated);
                             toast.success(`${cap.label} ${next ? 'enabled' : 'disabled'}`);
                           }}
-                          className={cn(
-                            'text-[11px] font-semibold h-8 px-3 rounded-lg',
+                          style={
                             isEnabled
-                              ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                              : 'border-zinc-700 text-zinc-400 hover:bg-zinc-800'
+                              ? { backgroundColor: accentHex, color: '#05080D' }
+                              : undefined
+                          }
+                          className={cn(
+                            'text-[11px] font-bold h-9 px-3 rounded-lg',
+                            isEnabled
+                              ? 'hover:opacity-90'
+                              : 'border-[#C8CDD3]/25 text-[#C8CDD3]/70 hover:bg-[#151E2E]'
                           )}
                         >
                           {isEnabled ? 'Enabled' : 'Disabled'}
@@ -2814,15 +2918,15 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             {/* 6b. Unified Email Layer (Gmail, Outlook, Yahoo — Android Keystore Encrypted) */}
             <Card
               data-testid="email-accounts-settings-card"
-              className="bg-zinc-900/60 border-zinc-800 shadow-xl rounded-2xl p-6 space-y-5"
+              className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6 space-y-5"
             >
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <CardTitle className="text-lg font-bold text-white flex items-center gap-2">
-                    <Lock className="w-5 h-5 text-emerald-400" />
+                  <CardTitle className="text-lg font-display font-bold text-white flex items-center gap-2">
+                    <Lock className="w-5 h-5 text-cyan-400" />
                     Unified Email Layer (Gmail, Outlook, Yahoo)
                   </CardTitle>
-                  <CardDescription className="text-xs text-zinc-400 mt-1">
+                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
                     100% on-device email access across Gmail (REST OAuth), Outlook (Microsoft Graph OAuth), and Yahoo (SSL IMAP/SMTP App Password). OAuth tokens and Yahoo app passwords are stored strictly in Android Keystore encrypted storage—never in localStorage and never logged.
                   </CardDescription>
                 </div>
@@ -2830,20 +2934,20 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   size="sm"
                   variant="outline"
                   onClick={() => setShowEmailSetupGuides(!showEmailSetupGuides)}
-                  className="border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-200 h-8 rounded-xl"
+                  className="border-[#C8CDD3]/25 hover:bg-[#151E2E] text-xs text-slate-200 h-9 rounded-xl"
                 >
                   {showEmailSetupGuides ? 'Hide OAuth & Yahoo Setup Steps' : 'Show OAuth & Yahoo Setup Steps'}
                 </Button>
               </div>
 
               {showEmailSetupGuides && (
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 rounded-xl bg-zinc-950/90 border border-zinc-800 text-xs">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 rounded-xl bg-[#0A0E14] border border-[#C8CDD3]/15 text-xs">
                   {(['gmail', 'outlook', 'yahoo'] as const).map((prov) => {
                     const guide = EMAIL_PROVIDER_SETUP_GUIDES[prov];
                     return (
-                      <div key={prov} className="space-y-2 p-3 rounded-lg bg-zinc-900/70 border border-zinc-800">
-                        <div className="font-bold text-zinc-100">{guide.title}</div>
-                        <ul className="space-y-1 text-[11px] text-zinc-400 leading-relaxed">
+                      <div key={prov} className="space-y-2 p-3 rounded-lg bg-[#0F1520] border border-[#C8CDD3]/15">
+                        <div className="font-bold text-slate-100">{guide.title}</div>
+                        <ul className="space-y-1 text-[11px] text-[#C8CDD3]/70 leading-relaxed">
                           {guide.steps.map((step, idx) => (
                             <li key={idx}>{step}</li>
                           ))}
@@ -2856,11 +2960,11 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
 
               {/* Connected Email Accounts List */}
               <div className="space-y-2">
-                <div className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                <div className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider">
                   Connected Accounts ({emailAccounts.length})
                 </div>
                 {emailAccounts.length === 0 ? (
-                  <p className="text-xs text-zinc-500 bg-zinc-950/60 border border-zinc-800 rounded-xl p-3">
+                  <p className="text-xs text-[#C8CDD3]/60 bg-[#0A0E14]/80 border border-[#C8CDD3]/15 rounded-xl p-3">
                     No email accounts connected yet. Connect Gmail, Outlook, or Yahoo below.
                   </p>
                 ) : (
@@ -2868,10 +2972,10 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     {emailAccounts.map((acc) => (
                       <div
                         key={acc.id}
-                        className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-zinc-950/70 border border-zinc-800"
+                        className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15"
                       >
                         <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-400/35">
                             {acc.provider}
                           </span>
                           <span className="text-xs font-semibold text-white">{acc.displayName}</span>
@@ -3070,7 +3174,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         }
                         toast.info('Opened Google Sign-In — approve Gmail access to return to OmniAgent.');
                       }}
-                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold h-8 px-3.5 rounded-lg"
+                      className="min-h-[40px] font-bold text-xs px-3.5 rounded-lg hover:opacity-90"
+                      style={{ backgroundColor: accentHex, color: '#05080D' }}
                     >
                       Sign in with Google (Gmail)
                     </Button>
@@ -3092,7 +3197,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         });
                         window.open(url, '_blank', 'noopener,noreferrer');
                       }}
-                      className="border-purple-500/40 text-purple-200 hover:bg-purple-950/40 text-xs h-8 rounded-lg"
+                      className="border-cyan-400/40 text-cyan-200 hover:bg-cyan-500/15 text-xs h-9 rounded-lg"
                     >
                       Open {emailFormProvider === 'gmail' ? 'Google' : 'Microsoft'} OAuth URL
                     </Button>
@@ -3165,7 +3270,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       setEmailFormYahooAppPassword('');
                       toast.success(`Connected ${cleanEmail} (${emailFormProvider}) in Android Keystore!`);
                     }}
-                    className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold h-8 px-3.5 rounded-lg"
+                    className="bg-cyan-500 hover:bg-cyan-400 text-[#05080D] text-xs font-bold h-9 px-3.5 rounded-lg"
                   >
                     Save Account to Keystore
                   </Button>
@@ -3174,7 +3279,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
 
               {/* Email Actions Enable/Disable Toggles */}
               <div className="space-y-2">
-                <div className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                <div className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider">
                   Unified Email Actions (All Live &amp; Text Models)
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
@@ -3184,11 +3289,11 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     return (
                       <div
                         key={toolName}
-                        className="p-2.5 rounded-xl bg-zinc-950/60 border border-zinc-800 flex items-center justify-between gap-2"
+                        className="p-2.5 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex items-center justify-between gap-2"
                       >
                         <div>
                           <div className="text-xs font-mono font-semibold text-white">{toolName}</div>
-                          <div className="text-[10px] text-zinc-400">
+                          <div className="text-[10px] text-[#C8CDD3]/65">
                             {needsConfirm ? 'App Confirm Dialog' : 'No Confirm Needed'}
                           </div>
                         </div>
@@ -3200,9 +3305,14 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                             setEmailToolEnabled(toolName, next);
                             setEmailToolsEnabledState(getEmailToolsEnabledConfig());
                           }}
+                          style={
+                            enabled
+                              ? { backgroundColor: accentHex, color: '#05080D' }
+                              : undefined
+                          }
                           className={cn(
-                            'text-[10px] h-7 px-2.5 rounded-lg',
-                            enabled ? 'bg-emerald-600 text-white' : 'border-zinc-700 text-zinc-400'
+                            'text-[10px] font-bold h-8 px-2.5 rounded-lg',
+                            enabled ? 'hover:opacity-90' : 'border-[#C8CDD3]/25 text-[#C8CDD3]/70'
                           )}
                         >
                           {enabled ? 'ON' : 'OFF'}
@@ -3216,6 +3326,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             </section>
           </>
         )}
+        </div>
       </div>
 
       <PersonaVoiceModal

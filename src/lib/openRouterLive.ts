@@ -6,6 +6,7 @@ import {
   SUPPORTED_LIVE_LANGUAGES,
   getConversationSummaries,
   getOpenRouterApiKey,
+  resolveOpenRouterApiKeyWithSource,
 } from './persona';
 import { getContentMode } from './contentModeStore';
 import { syncNonSecretStateToNative } from '../config/models';
@@ -236,6 +237,13 @@ export function saveOpenRouterModelSettings(
       const serialized = JSON.stringify(updated);
       localStorage.setItem(STORAGE_KEY_OPENROUTER_MODEL_SETTINGS, serialized);
       void syncNonSecretStateToNative(STORAGE_KEY_OPENROUTER_MODEL_SETTINGS, serialized);
+    } catch {}
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(
+        new CustomEvent('sierra_openrouter_settings_updated', { detail: updated }),
+      );
     } catch {}
   }
   return updated;
@@ -597,7 +605,7 @@ export async function streamOpenRouterLiveTurn(
   params: OpenRouterLiveTurnParams,
 ): Promise<OpenRouterLiveTurnResult> {
   const fetchFn = params.fetchImpl || fetch;
-  const apiKey = getOpenRouterApiKey();
+  const { apiKey, source: keySource, last4: keyLast4 } = resolveOpenRouterApiKeyWithSource();
   const settings = getOpenRouterModelSettings();
   const effectiveContentMode: ContentMode = params.contentMode || getContentMode();
   const freePool =
@@ -715,6 +723,11 @@ export async function streamOpenRouterLiveTurn(
       errorText: noKeyMsg,
     };
   }
+
+  addDebugLog(
+    'OpenRouterLive:RequestKey',
+    `[Turn #${turnId}] model=${activeModel}, keySource=${keySource}, keyLast4=${keyLast4 || 'none'}`,
+  );
 
   const splitter = new LocalSentenceSplitter(25);
   let fullReply = '';
@@ -855,10 +868,13 @@ export async function streamOpenRouterLiveTurn(
     let usedFallback = false;
     let attempt = await runSingleModelAttempt(finalModel);
 
-    // Keep the 429/error fallback to the paid default without overwriting the user's saved model choice
+    // Keep the 429/error fallback to the paid default without overwriting the user's saved model choice.
+    // Skip model fallback on auth failures (401/403) so key errors surface immediately.
     if (
       !attempt.ok &&
       !abortSig?.aborted &&
+      attempt.status !== 401 &&
+      attempt.status !== 403 &&
       finalModel !== OPENROUTER_DEFAULT_PAID_MODEL
     ) {
       const errMsg = attempt.errorText || `Model ${finalModel} failed`;

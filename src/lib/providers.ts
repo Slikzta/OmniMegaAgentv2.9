@@ -9,6 +9,8 @@ import {
   validateThinkingLevel,
   getOpenRouterApiKey,
   setOpenRouterApiKey,
+  normalizeOpenRouterApiKey,
+  resolveOpenRouterApiKeyWithSource,
 } from './persona';
 import { addDebugLog } from './debugLogStore';
 import {
@@ -362,14 +364,14 @@ export function migrateSettingsStorageSingleSourceOfTruth(): void {
     let configChanged = false;
     let keysChanged = false;
 
-    // 1. Unify OpenRouter API key across sierra_openrouter_api_key, omni_providers_config.openrouter.apiKey, and omni_provider_keys.openrouter
-    const directOrKey = (localStorage.getItem('sierra_openrouter_api_key') || '').trim();
-    const configOrKey = (configMap.openrouter?.apiKey || '').trim();
-    const mapOrKey = (keysMap.openrouter || '').trim();
+    // 1. Unify and normalize OpenRouter API key across sierra_openrouter_api_key, omni_providers_config.openrouter.apiKey, and omni_provider_keys.openrouter
+    const directOrKey = normalizeOpenRouterApiKey(localStorage.getItem('sierra_openrouter_api_key'));
+    const configOrKey = normalizeOpenRouterApiKey(configMap.openrouter?.apiKey);
+    const mapOrKey = normalizeOpenRouterApiKey(keysMap.openrouter);
     const unifiedOrKey = directOrKey || configOrKey || mapOrKey;
 
     if (unifiedOrKey) {
-      if (directOrKey !== unifiedOrKey) {
+      if (localStorage.getItem('sierra_openrouter_api_key') !== unifiedOrKey) {
         localStorage.setItem('sierra_openrouter_api_key', unifiedOrKey);
       }
       if (!configMap.openrouter) configMap.openrouter = {};
@@ -469,10 +471,12 @@ export function getNativeStoredKeys(): Record<string, string> {
           }
         }
       }
-      // 3. Unify with sierra_openrouter_api_key
-      const directOrKey = (localStorage.getItem('sierra_openrouter_api_key') || '').trim();
-      if (directOrKey && !result.openrouter) {
+      // 3. Always give sierra_openrouter_api_key precedence for openrouter so stale cache never overrides a newly saved key
+      const directOrKey = normalizeOpenRouterApiKey(localStorage.getItem('sierra_openrouter_api_key'));
+      if (directOrKey) {
         result.openrouter = directOrKey;
+      } else if (result.openrouter) {
+        result.openrouter = normalizeOpenRouterApiKey(result.openrouter);
       }
     }
   } catch {}
@@ -482,20 +486,29 @@ export function getNativeStoredKeys(): Record<string, string> {
 function saveNativeStoredKey(providerId: string, apiKey: string) {
   try {
     if (typeof localStorage === 'undefined') return;
+    const effectiveVal = providerId === 'openrouter' ? normalizeOpenRouterApiKey(apiKey) : apiKey;
     // Persist to the same on-device storage key (STORAGE_KEY_CONFIG) as model selection
     const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
     const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
     if (!configMap[providerId]) configMap[providerId] = {};
-    configMap[providerId].apiKey = apiKey;
+    if (effectiveVal) {
+      configMap[providerId].apiKey = effectiveVal;
+    } else {
+      delete configMap[providerId].apiKey;
+    }
     localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(configMap));
 
     // Mirror to auxiliary keys storage for compatibility
     const rawKeys = localStorage.getItem(STORAGE_KEY_KEYS);
     const keysMap: Record<string, string> = rawKeys ? JSON.parse(rawKeys) : {};
-    keysMap[providerId] = apiKey;
+    if (effectiveVal) {
+      keysMap[providerId] = effectiveVal;
+    } else {
+      delete keysMap[providerId];
+    }
     localStorage.setItem(STORAGE_KEY_KEYS, JSON.stringify(keysMap));
     if (providerId === 'openrouter') {
-      setOpenRouterApiKey(apiKey);
+      setOpenRouterApiKey(effectiveVal);
     }
   } catch {}
 }
@@ -749,10 +762,17 @@ export function emitProviderChange() {
 
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (e) => {
-    if (e.key === STORAGE_KEY_ACTIVE || e.key === STORAGE_KEY_CONFIG) {
+    if (
+      e.key === STORAGE_KEY_ACTIVE ||
+      e.key === STORAGE_KEY_CONFIG ||
+      e.key === 'sierra_openrouter_api_key' ||
+      e.key === 'sierra_openrouter_model_settings_v1'
+    ) {
       emitProviderChange();
     }
   });
+  window.addEventListener('sierra_openrouter_key_updated', () => emitProviderChange());
+  window.addEventListener('sierra_openrouter_settings_updated', () => emitProviderChange());
 }
 
 export function useActiveProviderConfig() {
@@ -896,16 +916,25 @@ export async function saveProviderConfig(data: {
             setStoredTextModel(data.model);
           }
           if (data.providerId === 'openrouter') {
-            saveOpenRouterModelSettings({ selectedModel: data.model });
+            saveOpenRouterModelSettings({
+              selectedModel: data.model,
+              ...(data.customModel === undefined ? { customSlug: '', customModelSlug: '' } : {}),
+              ...(data.model.endsWith(':free') ? { tryFreeFirst: false } : {}),
+            });
           }
         }
         if (data.customModel !== undefined) {
-          configMap[data.providerId].customModel = data.customModel;
+          const trimmedCustom = data.customModel.trim();
+          if (trimmedCustom) {
+            configMap[data.providerId].customModel = trimmedCustom;
+          } else {
+            delete configMap[data.providerId].customModel;
+          }
           if (data.providerId === 'gemini') {
-            setStoredTextCustomModel(data.customModel);
+            setStoredTextCustomModel(trimmedCustom);
           }
           if (data.providerId === 'openrouter') {
-            saveOpenRouterModelSettings({ customModelSlug: data.customModel });
+            saveOpenRouterModelSettings({ customSlug: trimmedCustom, customModelSlug: trimmedCustom });
           }
         }
         if (data.baseUrl !== undefined) configMap[data.providerId].baseUrl = data.baseUrl;
@@ -918,10 +947,16 @@ export async function saveProviderConfig(data: {
         }
         // Save the API key to the exact same persistent on-device storage object as the other settings
         if (data.apiKey !== undefined && data.apiKey.trim() !== '') {
-          configMap[data.providerId].apiKey = data.apiKey.trim();
-          saveNativeStoredKey(data.providerId, data.apiKey.trim());
-          if (data.providerId === 'openrouter') {
-            setOpenRouterApiKey(data.apiKey.trim());
+          const cleanKey =
+            data.providerId === 'openrouter'
+              ? normalizeOpenRouterApiKey(data.apiKey)
+              : data.apiKey.trim();
+          if (cleanKey) {
+            configMap[data.providerId].apiKey = cleanKey;
+            saveNativeStoredKey(data.providerId, cleanKey);
+            if (data.providerId === 'openrouter') {
+              setOpenRouterApiKey(cleanKey);
+            }
           }
         }
         const serializedConfig = JSON.stringify(configMap);
@@ -1211,7 +1246,15 @@ export async function streamChat(
   // Direct client-side OpenRouter text chat (works on both native Android and web, reusing the existing OpenRouter key)
   if (effectiveProvider === 'openrouter') {
     const keys = getNativeStoredKeys();
-    const orKey = getOpenRouterApiKey() || keys.openrouter || '';
+    const resolvedOrKey = resolveOpenRouterApiKeyWithSource();
+    const fallbackStoreKey = keys.openrouter ? normalizeOpenRouterApiKey(keys.openrouter) : '';
+    const orKey = resolvedOrKey.apiKey || fallbackStoreKey;
+    const keySource = resolvedOrKey.apiKey
+      ? resolvedOrKey.source
+      : fallbackStoreKey
+        ? 'localStorage:getNativeStoredKeys.openrouter'
+        : 'none';
+    const keyLast4 = orKey ? orKey.slice(-4) : 'none';
     if (!orKey) {
       const keyErr = new Error('OpenRouter API key is missing. Paste your OpenRouter key in Settings.');
       addDebugLog('Chat:APIError', `[OpenRouter] ${keyErr.message}`);
@@ -1221,14 +1264,17 @@ export async function streamChat(
 
     const orSettings = getOpenRouterModelSettings();
     const effectiveMode = params.contentMode || getContentMode();
-    let targetModel = resolveEffectiveOpenRouterModel(orSettings, undefined, effectiveMode);
-    if (params.model && !isGeminiLiveModel(params.model)) {
-      if (effectiveMode === 'mature' && orSettings.tryFreeFirst && params.model.endsWith(':free')) {
-        targetModel = resolveEffectiveOpenRouterModel(orSettings, undefined, 'mature');
-      } else {
-        targetModel = params.model;
-      }
-    }
+    // Honor explicitly selected Chat model (including manually picked :free models in 18+/mature mode);
+    // only use resolveEffectiveOpenRouterModel when no non-Live model was supplied.
+    let targetModel =
+      params.model && !isGeminiLiveModel(params.model)
+        ? params.model.trim()
+        : resolveEffectiveOpenRouterModel(orSettings, undefined, effectiveMode);
+
+    addDebugLog(
+      'Chat:OpenRouterKey',
+      `model=${targetModel}, keySource=${keySource}, keyLast4=${keyLast4}`,
+    );
 
     const formattedMsgs: Array<{ role: string; content: string }> = [];
     if (params.systemInstruction) {
@@ -1272,8 +1318,13 @@ export async function streamChat(
           const parsedErr = parseOpenRouterErrorResponse(res.status, errBody, targetModel);
           addDebugLog('Chat:OpenRouterError', parsedErr);
 
-          // Automatic per-turn fallback to paid default without resetting the user's saved model choice
-          if (targetModel !== OPENROUTER_DEFAULT_PAID_MODEL) {
+          // Automatic per-turn fallback to paid default on transient/model errors without resetting user's saved choice.
+          // Never mask auth errors (401/403) with a second failing model call.
+          if (
+            targetModel !== OPENROUTER_DEFAULT_PAID_MODEL &&
+            res.status !== 401 &&
+            res.status !== 403
+          ) {
             addDebugLog(
               'Chat:OpenRouterFallback',
               `Model "${targetModel}" failed (${parsedErr}); falling back to paid default "${OPENROUTER_DEFAULT_PAID_MODEL}"`,

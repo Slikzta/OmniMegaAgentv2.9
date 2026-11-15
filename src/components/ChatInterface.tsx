@@ -250,8 +250,8 @@ function CopyButton({ text }: { text: string }) {
       className={cn(
         "h-8 px-3 gap-2 text-xs font-medium transition-all duration-200",
         copied 
-          ? "text-green-400 bg-green-400/10 border border-green-400/20" 
-          : "text-zinc-400 hover:text-zinc-200 bg-zinc-900/50 hover:bg-zinc-800 border border-zinc-800"
+          ? "text-cyan-300 bg-cyan-500/15 border border-cyan-400/35" 
+          : "text-[#C8CDD3]/75 hover:text-white bg-[#101620] hover:bg-[#161F2D] border border-[#C8CDD3]/20"
       )}
       onClick={handleCopy}
     >
@@ -345,7 +345,7 @@ function SpeakButton({ text }: { text: string }) {
       variant="ghost"
       className={cn(
         "h-7 px-2 text-[10px] font-bold uppercase tracking-widest gap-1.5 transition-colors",
-        isSpeaking ? "text-purple-400 bg-purple-400/10" : "text-zinc-500 hover:text-zinc-300"
+        isSpeaking ? "text-cyan-300 bg-cyan-500/15 border border-cyan-400/30 rounded-lg" : "text-[#C8CDD3]/60 hover:text-white"
       )}
       onClick={handleSpeak}
       title={isSpeaking ? "Stop Reading" : "Read Aloud"}
@@ -593,9 +593,24 @@ export default function ChatInterface({
   const hasShownLiveModelToastRef = useRef<boolean>(false);
 
   useEffect(() => {
+    const syncOrSettings = () => {
+      setOpenRouterSettings(getOpenRouterModelSettings());
+    };
+    window.addEventListener('sierra_openrouter_settings_updated', syncOrSettings);
+    window.addEventListener('omni_providers_updated', syncOrSettings);
+    window.addEventListener('storage', syncOrSettings);
+    return () => {
+      window.removeEventListener('sierra_openrouter_settings_updated', syncOrSettings);
+      window.removeEventListener('omni_providers_updated', syncOrSettings);
+      window.removeEventListener('storage', syncOrSettings);
+    };
+  }, []);
+
+  useEffect(() => {
     if (activeProvider === 'openrouter') {
+      const latestOrSettings = getOpenRouterModelSettings();
       const resolvedOrModel = resolveEffectiveOpenRouterModel(
-        openRouterSettings,
+        latestOrSettings,
         openRouterFreeModels,
         contentMode,
       );
@@ -615,7 +630,7 @@ export default function ChatInterface({
         setSelectedModelId(activeProviderModel);
       }
     }
-  }, [activeProviderModel, activeProvider, contentMode, openRouterSettings.selectedModel, openRouterSettings.customSlug, openRouterSettings.tryFreeFirst]);
+  }, [activeProviderModel, activeProvider, contentMode, openRouterSettings.selectedModel, openRouterSettings.customSlug, openRouterSettings.customModelSlug, openRouterSettings.tryFreeFirst]);
 
   const handleModelChange = (modelId: string) => {
     if (isGeminiLiveModel(modelId)) {
@@ -629,18 +644,20 @@ export default function ChatInterface({
       setActiveProviderModel(MODELS.CHAT_FLASH);
       return;
     }
-    setSelectedModelId(modelId);
-    setActiveProviderModel(modelId);
     if (activeProvider === 'openrouter') {
       // Manual selection of a model (including manual selection of a :free model) persists the user's choice
+      // and clears customSlug/tryFreeFirst BEFORE notifying provider listeners so the choice is never overwritten.
       const next = saveOpenRouterModelSettings({
         selectedModel: modelId,
         customSlug: '',
+        customModelSlug: '',
         tryFreeFirst: modelId.endsWith(':free') ? false : openRouterSettings.tryFreeFirst,
       });
       setOpenRouterSettings(next);
       setOpenRouterLastError(null);
     }
+    setSelectedModelId(modelId);
+    setActiveProviderModel(modelId);
   };
 
   const baseProviderModels = (providerModels.length > 0 ? providerModels : TEXT_MODELS).filter(
@@ -1312,7 +1329,9 @@ export default function ChatInterface({
       const effectiveInstruction = buildSierraSystemInstruction(selectedPersonaId, contentMode, customDirectives, undefined, companionIdentity, chatVoiceCfg.accent, chatVoiceCfg.tone);
       const effectiveChatModel =
         activeProvider === 'openrouter'
-          ? resolveEffectiveOpenRouterModel(openRouterSettings, openRouterFreeModels, contentMode)
+          ? (selectedModelId && !isGeminiLiveModel(selectedModelId)
+              ? selectedModelId.trim()
+              : resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), openRouterFreeModels, contentMode))
           : isGeminiLiveModel(selectedModelId)
             ? MODELS.CHAT_FLASH
             : selectedModelId || MODELS.CHAT_FLASH;
@@ -1707,7 +1726,7 @@ export default function ChatInterface({
                   <Button
                     size="icon"
                     variant="ghost"
-                    className="min-h-[48px] min-w-[48px] text-emerald-400 shrink-0"
+                    className="min-h-[48px] min-w-[48px] text-cyan-400 shrink-0"
                     onClick={handleRenameSession}
                   >
                     <Check className="w-4 h-4" />
@@ -1923,13 +1942,13 @@ export default function ChatInterface({
                             handleContentModeChange('sfw');
                           }}
                           className={cn(
-                            'min-h-[48px] px-3 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5',
+                            'min-h-[48px] px-3 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5 transition-all',
                             contentMode === 'sfw'
-                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              ? 'bg-cyan-500/15 text-cyan-300 border-cyan-400/45 shadow-[0_0_12px_rgba(0,229,255,0.14)]'
                               : 'bg-[#101620] text-[#C8CDD3]/70 border-[#C8CDD3]/15'
                           )}
                         >
-                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                          <ShieldCheck className={cn('w-3.5 h-3.5', contentMode === 'sfw' ? 'text-cyan-400' : 'text-[#C8CDD3]/60')} />
                           <span>SFW Mode</span>
                         </button>
                         <button
@@ -2053,7 +2072,7 @@ export default function ChatInterface({
                           className="flex items-center justify-between px-3 min-h-[48px] rounded-xl bg-[#101620] border border-[#C8CDD3]/15"
                         >
                           <div className="flex items-center gap-2 text-xs text-[#C8CDD3]">
-                            <MapPin className={cn('w-4 h-4', useMaps ? 'text-emerald-400' : 'text-[#C8CDD3]/50')} />
+                            <MapPin className={cn('w-4 h-4', useMaps ? 'text-cyan-400' : 'text-[#C8CDD3]/50')} />
                             <span>Maps (Chat Places)</span>
                           </div>
                           <Switch checked={useMaps} onCheckedChange={setUseMaps} />
@@ -2155,17 +2174,17 @@ export default function ChatInterface({
               animate={{ y: 0, opacity: 1 }}
               exit={{ y: 40, opacity: 0 }}
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-lg bg-zinc-900 border-t sm:border border-zinc-800 rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[85dvh] flex flex-col"
+              className="w-full max-w-lg bg-[#0F1520] border-t sm:border border-[#C8CDD3]/20 rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[85dvh] flex flex-col"
             >
-              <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between bg-zinc-900/95">
+              <div className="px-4 py-3 border-b border-[#C8CDD3]/15 flex items-center justify-between bg-[#0A0E14]/95">
                 <div className="flex items-center gap-2">
-                  <Settings className="w-4 h-4 text-purple-400" />
-                  <h3 className="text-sm font-semibold text-zinc-100">Model Generation Parameters</h3>
+                  <Settings className="w-4 h-4" style={{ color: accentHex }} />
+                  <h3 className="text-sm font-display font-semibold text-white">Model Generation Parameters</h3>
                 </div>
                 <button
                   type="button"
                   onClick={() => setIsParamsOpen(false)}
-                  className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[#C8CDD3]/75 hover:text-white hover:bg-[#151E2E] transition"
                   aria-label="Close parameters"
                 >
                   <X className="w-4 h-4" />
@@ -2175,16 +2194,23 @@ export default function ChatInterface({
               <div className="p-4 sm:p-5 space-y-5 overflow-y-auto">
                 {/* Response Speed Selector (Shown only when the selected model supports thinking/reasoning control) */}
                 {doesModelSupportResponseSpeed(selectedModelId, activeProvider) && (
-                  <div className="space-y-2 pb-4 border-b border-zinc-800">
+                  <div className="space-y-2 pb-4 border-b border-[#C8CDD3]/15">
                     <div className="flex items-center justify-between">
-                      <label className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                      <label className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider">
                         Response speed
                       </label>
-                      <span className="text-[11px] font-mono text-indigo-300 bg-indigo-500/10 border border-indigo-500/20 px-2 py-0.5 rounded capitalize">
+                      <span
+                        className="text-[11px] font-mono px-2 py-0.5 rounded border capitalize"
+                        style={{
+                          color: accentHex,
+                          backgroundColor: `rgba(${accentRgb}, 0.12)`,
+                          borderColor: `rgba(${accentRgb}, 0.3)`,
+                        }}
+                      >
                         {responseSpeed}
                       </span>
                     </div>
-                    <p className="text-[11px] text-zinc-400">
+                    <p className="text-[11px] text-[#C8CDD3]/70">
                       Controls how fast the model answers: Low is fastest (minimal thinking), Medium is balanced, High uses maximum reasoning depth.
                     </p>
                     <div className="grid grid-cols-3 gap-2 pt-1">
@@ -2195,11 +2221,20 @@ export default function ChatInterface({
                             key={lvl}
                             type="button"
                             onClick={() => handleResponseSpeedChange(lvl)}
-                            className={cn(
-                              "py-2 px-3 rounded-xl border text-xs font-semibold capitalize transition flex flex-col items-center gap-0.5",
+                            style={
                               active
-                                ? "bg-indigo-600/25 border-indigo-500 text-white shadow-sm"
-                                : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
+                                ? {
+                                    backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                                    borderColor: accentHex,
+                                    boxShadow: `0 0 12px rgba(${accentRgb}, 0.16)`,
+                                  }
+                                : undefined
+                            }
+                            className={cn(
+                              "min-h-[48px] py-2 px-3 rounded-xl border text-xs font-semibold capitalize transition flex flex-col items-center gap-0.5",
+                              active
+                                ? "text-white"
+                                : "bg-[#0A0E14] border-[#C8CDD3]/15 text-[#C8CDD3]/75 hover:text-white hover:border-[#C8CDD3]/30"
                             )}
                           >
                             <span>{lvl}</span>
@@ -2215,10 +2250,18 @@ export default function ChatInterface({
 
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
+                    <label className="text-xs font-bold text-[#C8CDD3]/80 uppercase tracking-wider">
                       Temperature
                     </label>
-                    <span className="text-xs font-mono text-purple-400 bg-purple-400/10 px-2 py-0.5 rounded">{temperature.toFixed(2)}</span>
+                    <span
+                      className="text-xs font-mono px-2 py-0.5 rounded"
+                      style={{
+                        color: accentHex,
+                        backgroundColor: `rgba(${accentRgb}, 0.12)`,
+                      }}
+                    >
+                      {temperature.toFixed(2)}
+                    </span>
                   </div>
                   <Slider 
                     value={[temperature]} 
@@ -2227,17 +2270,17 @@ export default function ChatInterface({
                     max={2} 
                     step={0.01} 
                   />
-                  <p className="text-[10px] text-zinc-500">
+                  <p className="text-[10px] text-[#C8CDD3]/60">
                     Controls randomness. Higher values make output more creative; lower values make it more focused.
                   </p>
                 </div>
 
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
+                    <label className="text-xs font-bold text-[#C8CDD3]/80 uppercase tracking-wider">
                       Top P
                     </label>
-                    <span className="text-xs font-mono text-blue-400 bg-blue-400/10 px-2 py-0.5 rounded">{topP.toFixed(2)}</span>
+                    <span className="text-xs font-mono text-cyan-300 bg-cyan-500/15 px-2 py-0.5 rounded">{topP.toFixed(2)}</span>
                   </div>
                   <Slider 
                     value={[topP]} 
@@ -2246,17 +2289,17 @@ export default function ChatInterface({
                     max={1} 
                     step={0.01} 
                   />
-                  <p className="text-[10px] text-zinc-500">
+                  <p className="text-[10px] text-[#C8CDD3]/60">
                     Nucleus sampling. Only considers tokens whose cumulative probability exceeds P.
                   </p>
                 </div>
 
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-bold text-zinc-400 uppercase tracking-wider">
+                    <label className="text-xs font-bold text-[#C8CDD3]/80 uppercase tracking-wider">
                       Top K
                     </label>
-                    <span className="text-xs font-mono text-green-400 bg-green-400/10 px-2 py-0.5 rounded">{topK}</span>
+                    <span className="text-xs font-mono text-[#C8CDD3] bg-[#C8CDD3]/10 border border-[#C8CDD3]/20 px-2 py-0.5 rounded">{topK}</span>
                   </div>
                   <Slider 
                     value={[topK]} 
@@ -2265,17 +2308,18 @@ export default function ChatInterface({
                     max={100} 
                     step={1} 
                   />
-                  <p className="text-[10px] text-zinc-500">
+                  <p className="text-[10px] text-[#C8CDD3]/60">
                     Limits the model to the top K most likely tokens at each step.
                   </p>
                 </div>
               </div>
 
-              <div className="px-4 py-3 border-t border-zinc-800 bg-zinc-900/95 flex justify-end">
+              <div className="px-4 py-3 border-t border-[#C8CDD3]/15 bg-[#0A0E14]/95 flex justify-end">
                 <Button
                   size="sm"
                   onClick={() => setIsParamsOpen(false)}
-                  className="bg-purple-600 hover:bg-purple-500 text-white text-xs rounded-xl px-5"
+                  style={{ backgroundColor: accentHex, color: '#05080D' }}
+                  className="min-h-[44px] font-bold text-xs rounded-xl px-5 hover:opacity-90"
                 >
                   Close
                 </Button>
@@ -2427,42 +2471,42 @@ export default function ChatInterface({
                       })}
                     </div>
                   )}
-                  <div className="prose prose-invert max-w-none text-sm leading-relaxed prose-p:leading-relaxed prose-pre:p-0 prose-headings:tracking-tight prose-a:text-purple-400 prose-strong:text-zinc-100">
+                  <div className="prose prose-invert max-w-none text-sm leading-relaxed prose-p:leading-relaxed prose-pre:p-0 prose-headings:tracking-tight prose-a:text-cyan-400 prose-strong:text-slate-100">
                     <ReactMarkdown
                       components={{
-                        h1: ({ children }) => <h1 className="text-xl font-bold mt-8 mb-4 text-white tracking-tight border-b border-zinc-800 pb-2">{children}</h1>,
-                        h2: ({ children }) => <h2 className="text-lg font-bold mt-6 mb-3 text-zinc-100 tracking-tight">{children}</h2>,
-                        h3: ({ children }) => <h3 className="text-base font-bold mt-5 mb-2 text-zinc-200 tracking-tight">{children}</h3>,
-                        p: ({ children }) => <p className="mb-4 text-zinc-300 leading-relaxed last:mb-0">{children}</p>,
-                        ul: ({ children }) => <ul className="list-disc pl-6 mb-4 space-y-2 text-zinc-300 marker:text-purple-500/50">{children}</ul>,
-                        ol: ({ children }) => <ol className="list-decimal pl-6 mb-4 space-y-2 text-zinc-300 marker:text-purple-500/50">{children}</ol>,
+                        h1: ({ children }) => <h1 className="text-xl font-bold mt-8 mb-4 text-white tracking-tight border-b border-[#C8CDD3]/15 pb-2">{children}</h1>,
+                        h2: ({ children }) => <h2 className="text-lg font-bold mt-6 mb-3 text-slate-100 tracking-tight">{children}</h2>,
+                        h3: ({ children }) => <h3 className="text-base font-bold mt-5 mb-2 text-slate-200 tracking-tight">{children}</h3>,
+                        p: ({ children }) => <p className="mb-4 text-slate-200/90 leading-relaxed last:mb-0">{children}</p>,
+                        ul: ({ children }) => <ul className="list-disc pl-6 mb-4 space-y-2 text-slate-200/90 marker:text-cyan-400/60">{children}</ul>,
+                        ol: ({ children }) => <ol className="list-decimal pl-6 mb-4 space-y-2 text-slate-200/90 marker:text-cyan-400/60">{children}</ol>,
                         li: ({ children }) => <li className="pl-1 leading-relaxed">{children}</li>,
-                        hr: () => <hr className="my-8 border-zinc-800" />,
+                        hr: () => <hr className="my-8 border-[#C8CDD3]/15" />,
                         a: ({ href, children }) => (
                           <a 
                             href={href} 
                             target="_blank" 
                             rel="noopener noreferrer" 
-                            className="text-purple-400 hover:text-purple-300 underline underline-offset-4 decoration-purple-500/30 transition-colors"
+                            className="text-cyan-400 hover:text-cyan-300 underline underline-offset-4 decoration-cyan-400/35 transition-colors"
                           >
                             {children}
                           </a>
                         ),
-                        strong: ({ children }) => <strong className="font-bold text-zinc-100">{children}</strong>,
-                        em: ({ children }) => <em className="italic text-zinc-400">{children}</em>,
+                        strong: ({ children }) => <strong className="font-bold text-slate-100">{children}</strong>,
+                        em: ({ children }) => <em className="italic text-[#C8CDD3]/80">{children}</em>,
                         table: ({ children }) => (
-                          <div className="my-6 overflow-x-auto rounded-xl border border-zinc-800 bg-zinc-950/50">
+                          <div className="my-6 overflow-x-auto rounded-xl border border-[#C8CDD3]/15 bg-[#0A0E14]/70">
                             <table className="w-full text-left border-collapse">
                               {children}
                             </table>
                           </div>
                         ),
-                        thead: ({ children }) => <thead className="bg-zinc-900/50 border-b border-zinc-800">{children}</thead>,
-                        th: ({ children }) => <th className="px-4 py-3 text-xs font-bold text-zinc-400 uppercase tracking-widest">{children}</th>,
-                        td: ({ children }) => <td className="px-4 py-3 text-sm text-zinc-300 border-t border-zinc-800/50">{children}</td>,
+                        thead: ({ children }) => <thead className="bg-[#101620] border-b border-[#C8CDD3]/15">{children}</thead>,
+                        th: ({ children }) => <th className="px-4 py-3 text-xs font-bold text-[#C8CDD3] uppercase tracking-widest">{children}</th>,
+                        td: ({ children }) => <td className="px-4 py-3 text-sm text-slate-200/90 border-t border-[#C8CDD3]/10">{children}</td>,
                         blockquote: ({ children }) => (
-                          <blockquote className="border-l-4 border-purple-500/30 pl-6 py-2 my-6 italic text-zinc-400 bg-purple-500/5 rounded-r-xl relative overflow-hidden">
-                            <div className="absolute top-0 left-0 w-1 h-full bg-purple-500/20" />
+                          <blockquote className="border-l-4 border-cyan-400/40 pl-6 py-2 my-6 italic text-[#C8CDD3]/85 bg-cyan-500/5 rounded-r-xl relative overflow-hidden">
+                            <div className="absolute top-0 left-0 w-1 h-full bg-cyan-400/25" />
                             {children}
                           </blockquote>
                         ),
@@ -2473,14 +2517,14 @@ export default function ChatInterface({
                           
                           return match ? (
                             <div className="relative group my-6">
-                              <div className="flex items-center justify-between px-4 py-2 bg-zinc-950 border-x border-t border-zinc-800 rounded-t-xl">
+                              <div className="flex items-center justify-between px-4 py-2 bg-[#0A0E14] border-x border-t border-[#C8CDD3]/20 rounded-t-xl">
                                 <div className="flex items-center gap-2">
                                   <div className="flex gap-1">
-                                    <div className="w-2.5 h-2.5 rounded-full bg-zinc-800" />
-                                    <div className="w-2.5 h-2.5 rounded-full bg-zinc-800" />
-                                    <div className="w-2.5 h-2.5 rounded-full bg-zinc-800" />
+                                    <div className="w-2.5 h-2.5 rounded-full bg-[#C8CDD3]/25" />
+                                    <div className="w-2.5 h-2.5 rounded-full bg-[#C8CDD3]/25" />
+                                    <div className="w-2.5 h-2.5 rounded-full bg-[#C8CDD3]/25" />
                                   </div>
-                                  <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest ml-2">{match[1]}</span>
+                                  <span className="text-[10px] font-bold text-[#C8CDD3]/65 uppercase tracking-widest ml-2">{match[1]}</span>
                                 </div>
                                 <CopyButton text={codeContent} />
                               </div>
@@ -2491,8 +2535,8 @@ export default function ChatInterface({
                                 customStyle={{
                                   margin: 0,
                                   borderRadius: '0 0 0.75rem 0.75rem',
-                                  background: '#09090b',
-                                  border: '1px solid #27272a',
+                                  background: '#0A0E14',
+                                  border: '1px solid rgba(200,205,211,0.2)',
                                   padding: '1.5rem',
                                   fontSize: '0.85rem',
                                   lineHeight: '1.6'
@@ -2502,7 +2546,7 @@ export default function ChatInterface({
                               </SyntaxHighlighter>
                             </div>
                           ) : (
-                            <code {...rest} className={cn("bg-zinc-800/50 border border-zinc-700/50 px-1.5 py-0.5 rounded text-purple-300 font-mono text-[0.8em]", className)}>
+                            <code {...rest} className={cn("bg-[#0A0E14]/80 border border-[#C8CDD3]/20 px-1.5 py-0.5 rounded text-cyan-300 font-mono text-[0.8em]", className)}>
                               {children}
                             </code>
                           );
@@ -2513,12 +2557,12 @@ export default function ChatInterface({
                     </ReactMarkdown>
                   </div>
                   
-                  <div className="flex items-center justify-between mt-4 pt-4 border-t border-zinc-800/30 opacity-0 group-hover/msg:opacity-100 transition-opacity">
+                  <div className="flex items-center justify-between mt-4 pt-4 border-t border-[#C8CDD3]/10 opacity-0 group-hover/msg:opacity-100 transition-opacity">
                     <div className="flex items-center gap-2">
                       <Button 
                         variant="ghost" 
                         size="sm" 
-                        className="h-7 px-2 text-[10px] font-bold text-zinc-500 uppercase tracking-widest hover:text-zinc-300 gap-1.5"
+                        className="h-7 px-2 text-[10px] font-bold text-[#C8CDD3]/60 uppercase tracking-widest hover:text-white gap-1.5"
                         onClick={() => {
                           navigator.clipboard.writeText(msg.content);
                           toast.success("Message copied to clipboard");
@@ -2531,7 +2575,7 @@ export default function ChatInterface({
                       <Button 
                         variant="ghost" 
                         size="sm" 
-                        className="h-7 px-2 text-[10px] font-bold text-zinc-500 uppercase tracking-widest hover:text-blue-400 gap-1.5 transition-colors"
+                        className="h-7 px-2 text-[10px] font-bold text-[#C8CDD3]/60 uppercase tracking-widest hover:text-cyan-400 gap-1.5 transition-colors"
                         onClick={() => openVideoModal(msg.content)}
                         title="Generate Video from this message"
                       >
@@ -2559,19 +2603,26 @@ export default function ChatInterface({
               animate={{ opacity: 1, y: 0 }}
               className="flex gap-4 max-w-[85%]"
             >
-              <div className="w-10 h-10 rounded-xl bg-purple-600/20 border border-purple-500/30 flex items-center justify-center shrink-0 shadow-[0_0_15px_rgba(168,85,247,0.2)]">
-                <Bot className="w-5 h-5 text-purple-400 animate-pulse" />
+              <div
+                className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border"
+                style={{
+                  backgroundColor: `rgba(${accentRgb}, 0.14)`,
+                  borderColor: `rgba(${accentRgb}, 0.4)`,
+                  boxShadow: `0 0 15px rgba(${accentRgb}, 0.22)`,
+                }}
+              >
+                <Bot className="w-5 h-5 animate-pulse" style={{ color: accentHex }} />
               </div>
               <div className="flex flex-col gap-1 flex-1 min-w-0">
                 <div className="flex items-center gap-2 px-1">
-                  <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest">OmniAgent</span>
-                  <span className="text-[10px] text-zinc-600 animate-pulse">
+                  <span className="text-[10px] font-bold text-[#C8CDD3]/70 uppercase tracking-widest">{IDENTITIES[companionIdentity]?.name || 'Sierra'}</span>
+                  <span className="text-[10px] text-[#C8CDD3]/55 animate-pulse">
                     {streamingContent ? "Responding..." : "Processing..."}
                   </span>
                 </div>
                 <div className={cn(
                   "space-y-2 p-5 rounded-2xl relative shadow-xl",
-                  streamingContent ? "bg-zinc-900 border border-zinc-800/50" : "bg-zinc-900/50 border border-zinc-800/30"
+                  streamingContent ? "bg-[#101620] border border-[#C8CDD3]/20" : "bg-[#101620]/70 border border-[#C8CDD3]/15"
                 )}>
                   {!streamingContent ? (
                     <div className="flex items-center gap-3">
@@ -2579,31 +2630,34 @@ export default function ChatInterface({
                         <motion.div 
                           animate={{ scale: [1, 1.2, 1] }} 
                           transition={{ repeat: Infinity, duration: 1, delay: 0 }}
-                          className="w-1.5 h-1.5 rounded-full bg-purple-500" 
+                          className="w-1.5 h-1.5 rounded-full"
+                          style={{ backgroundColor: accentHex }}
                         />
                         <motion.div 
                           animate={{ scale: [1, 1.2, 1] }} 
                           transition={{ repeat: Infinity, duration: 1, delay: 0.2 }}
-                          className="w-1.5 h-1.5 rounded-full bg-purple-500/60" 
+                          className="w-1.5 h-1.5 rounded-full opacity-60"
+                          style={{ backgroundColor: accentHex }}
                         />
                         <motion.div 
                           animate={{ scale: [1, 1.2, 1] }} 
                           transition={{ repeat: Infinity, duration: 1, delay: 0.4 }}
-                          className="w-1.5 h-1.5 rounded-full bg-purple-500/30" 
+                          className="w-1.5 h-1.5 rounded-full opacity-35"
+                          style={{ backgroundColor: accentHex }}
                         />
                       </div>
-                      <span className="text-sm text-zinc-400 font-medium">Synthesizing response...</span>
+                      <span className="text-sm text-[#C8CDD3]/80 font-medium">Synthesizing response...</span>
                     </div>
                   ) : (
-                    <div className="prose prose-invert max-w-none text-sm leading-relaxed prose-p:leading-relaxed prose-pre:p-0 prose-headings:tracking-tight prose-a:text-purple-400 prose-strong:text-zinc-100">
+                    <div className="prose prose-invert max-w-none text-sm leading-relaxed prose-p:leading-relaxed prose-pre:p-0 prose-headings:tracking-tight prose-a:text-cyan-400 prose-strong:text-slate-100">
                       <ReactMarkdown
                         components={{
-                          h1: ({ children }) => <h1 className="text-xl font-bold mt-8 mb-4 text-white tracking-tight border-b border-zinc-800 pb-2">{children}</h1>,
-                          h2: ({ children }) => <h2 className="text-lg font-bold mt-6 mb-3 text-zinc-100 tracking-tight">{children}</h2>,
-                          h3: ({ children }) => <h3 className="text-base font-bold mt-5 mb-2 text-zinc-200 tracking-tight">{children}</h3>,
-                          p: ({ children }) => <p className="mb-4 text-zinc-300 leading-relaxed last:mb-0">{children}</p>,
-                          ul: ({ children }) => <ul className="list-disc pl-6 mb-4 space-y-2 text-zinc-300 marker:text-purple-500/50">{children}</ul>,
-                          ol: ({ children }) => <ol className="list-decimal pl-6 mb-4 space-y-2 text-zinc-300 marker:text-purple-500/50">{children}</ol>,
+                          h1: ({ children }) => <h1 className="text-xl font-bold mt-8 mb-4 text-white tracking-tight border-b border-[#C8CDD3]/15 pb-2">{children}</h1>,
+                          h2: ({ children }) => <h2 className="text-lg font-bold mt-6 mb-3 text-slate-100 tracking-tight">{children}</h2>,
+                          h3: ({ children }) => <h3 className="text-base font-bold mt-5 mb-2 text-slate-200 tracking-tight">{children}</h3>,
+                          p: ({ children }) => <p className="mb-4 text-slate-200/90 leading-relaxed last:mb-0">{children}</p>,
+                          ul: ({ children }) => <ul className="list-disc pl-6 mb-4 space-y-2 text-slate-200/90 marker:text-cyan-400/60">{children}</ul>,
+                          ol: ({ children }) => <ol className="list-decimal pl-6 mb-4 space-y-2 text-slate-200/90 marker:text-cyan-400/60">{children}</ol>,
                           li: ({ children }) => <li className="pl-1 leading-relaxed">{children}</li>,
                           code(props) {
                             const { children, className, node, ...rest } = props;
@@ -2612,14 +2666,14 @@ export default function ChatInterface({
                             
                             return match ? (
                               <div className="relative group my-6">
-                                <div className="flex items-center justify-between px-4 py-2 bg-zinc-950 border-x border-t border-zinc-800 rounded-t-xl">
+                                <div className="flex items-center justify-between px-4 py-2 bg-[#0A0E14] border-x border-t border-[#C8CDD3]/20 rounded-t-xl">
                                   <div className="flex items-center gap-2">
                                     <div className="flex gap-1">
-                                      <div className="w-2.5 h-2.5 rounded-full bg-zinc-800" />
-                                      <div className="w-2.5 h-2.5 rounded-full bg-zinc-800" />
-                                      <div className="w-2.5 h-2.5 rounded-full bg-zinc-800" />
+                                      <div className="w-2.5 h-2.5 rounded-full bg-[#C8CDD3]/25" />
+                                      <div className="w-2.5 h-2.5 rounded-full bg-[#C8CDD3]/25" />
+                                      <div className="w-2.5 h-2.5 rounded-full bg-[#C8CDD3]/25" />
                                     </div>
-                                    <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest ml-2">{match[1]}</span>
+                                    <span className="text-[10px] font-bold text-[#C8CDD3]/65 uppercase tracking-widest ml-2">{match[1]}</span>
                                   </div>
                                 </div>
                                 <SyntaxHighlighter
@@ -2629,8 +2683,8 @@ export default function ChatInterface({
                                   customStyle={{
                                     margin: 0,
                                     borderRadius: '0 0 0.75rem 0.75rem',
-                                    background: '#09090b',
-                                    border: '1px solid #27272a',
+                                    background: '#0A0E14',
+                                    border: '1px solid rgba(200,205,211,0.2)',
                                     padding: '1.5rem',
                                     fontSize: '0.85rem',
                                     lineHeight: '1.6'
@@ -2640,7 +2694,7 @@ export default function ChatInterface({
                                 </SyntaxHighlighter>
                               </div>
                             ) : (
-                              <code {...rest} className={cn("bg-zinc-800/50 border border-zinc-700/50 px-1.5 py-0.5 rounded text-purple-300 font-mono text-[0.8em]", className)}>
+                              <code {...rest} className={cn("bg-[#0A0E14]/80 border border-[#C8CDD3]/20 px-1.5 py-0.5 rounded text-cyan-300 font-mono text-[0.8em]", className)}>
                                 {children}
                               </code>
                             );
@@ -2652,7 +2706,8 @@ export default function ChatInterface({
                       <motion.span 
                         animate={{ opacity: [0, 1, 0] }}
                         transition={{ repeat: Infinity, duration: 0.8 }}
-                        className="inline-block w-1.5 h-4 ml-1 bg-purple-500 align-middle"
+                        className="inline-block w-1.5 h-4 ml-1 align-middle"
+                        style={{ backgroundColor: accentHex }}
                       />
                     </div>
                   )}
@@ -2685,7 +2740,7 @@ export default function ChatInterface({
                       </div>
                     ) : isAudio ? (
                       <div className="w-full h-full flex items-center justify-center">
-                        <Mic className="w-6 h-6 text-emerald-400" />
+                        <Mic className="w-6 h-6 text-cyan-400" />
                       </div>
                     ) : (
                       <div className="w-full h-full flex items-center justify-center">
@@ -2826,42 +2881,42 @@ export default function ChatInterface({
 
       {/* Image Generation Modal */}
       <Dialog open={isImageModalOpen} onOpenChange={setIsImageModalOpen}>
-        <DialogContent className="bg-zinc-900 border-zinc-800 text-zinc-100 max-w-2xl">
+        <DialogContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100 max-w-2xl">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Sparkles className="w-5 h-5 text-purple-400" />
+            <DialogTitle className="flex items-center gap-2 font-display">
+              <Sparkles className="w-5 h-5" style={{ color: accentHex }} />
               Neural Image Synthesis
             </DialogTitle>
-            <DialogDescription className="text-zinc-400">
+            <DialogDescription className="text-[#C8CDD3]/70">
               Generate high-fidelity visual assets using the Creative Engine.
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 py-4">
             <div className="space-y-2">
-              <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Prompt</label>
+              <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Prompt</label>
               <textarea
                 value={imagePrompt}
                 onChange={(e) => setImagePrompt(e.target.value)}
                 placeholder="Describe the image you want to create..."
-                className="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-4 text-sm focus:ring-2 focus:ring-purple-500/50 transition-all min-h-[100px] resize-none"
+                className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 rounded-xl p-4 text-sm text-white focus:ring-2 focus:ring-cyan-500/40 focus:border-cyan-400/50 outline-none transition-all min-h-[100px] resize-none"
               />
             </div>
 
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
-                <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Model</label>
-                <div className="h-10 px-4 flex items-center bg-zinc-950 border border-zinc-800 rounded-xl text-sm text-zinc-300">
+                <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Model</label>
+                <div className="h-10 px-4 flex items-center bg-[#0A0E14] border border-[#C8CDD3]/20 rounded-xl text-sm text-[#C8CDD3]">
                   Imagen 3 Pro (Hyperrealistic)
                 </div>
               </div>
               <div className="space-y-2">
-                <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Format</label>
+                <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Format</label>
                 <Select value={imageFormat} onValueChange={setImageFormat}>
-                  <SelectTrigger className="bg-zinc-950 border-zinc-800 rounded-xl">
+                  <SelectTrigger className="bg-[#0A0E14] border-[#C8CDD3]/20 rounded-xl">
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                  <SelectContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100">
                     <SelectItem value="image/png">PNG</SelectItem>
                     <SelectItem value="image/jpeg">JPEG</SelectItem>
                   </SelectContent>
@@ -2871,23 +2926,23 @@ export default function ChatInterface({
 
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
-                <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Aspect Ratio</label>
+                <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Aspect Ratio</label>
                 <Select value={imageAspectRatio} onValueChange={setImageAspectRatio}>
-                  <SelectTrigger className="bg-zinc-950 border-zinc-800 rounded-xl">
+                  <SelectTrigger className="bg-[#0A0E14] border-[#C8CDD3]/20 rounded-xl">
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                  <SelectContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100">
                     {ASPECT_RATIOS.map(r => <SelectItem key={r} value={r}>{r}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>
               <div className="space-y-2">
-                <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Quality</label>
+                <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Quality</label>
                 <Select value={imageQuality} onValueChange={setImageQuality}>
-                  <SelectTrigger className="bg-zinc-950 border-zinc-800 rounded-xl">
+                  <SelectTrigger className="bg-[#0A0E14] border-[#C8CDD3]/20 rounded-xl">
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                  <SelectContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100">
                     {IMAGE_SIZES.map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}
                   </SelectContent>
                 </Select>
@@ -2895,12 +2950,12 @@ export default function ChatInterface({
             </div>
 
             <div className="space-y-2">
-              <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Person Generation</label>
+              <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Person Generation</label>
               <Select value={imagePersonGeneration} onValueChange={setImagePersonGeneration}>
-                <SelectTrigger className="bg-zinc-950 border-zinc-800 rounded-xl">
+                <SelectTrigger className="bg-[#0A0E14] border-[#C8CDD3]/20 rounded-xl">
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                <SelectContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100">
                   <SelectItem value="ALLOW_ADULT">Allow Adults</SelectItem>
                   <SelectItem value="DONT_ALLOW">Don't Allow</SelectItem>
                 </SelectContent>
@@ -2908,7 +2963,7 @@ export default function ChatInterface({
             </div>
 
             {generatedImageUrl && (
-              <div className="relative group rounded-2xl overflow-hidden border border-zinc-800 shadow-2xl mt-4">
+              <div className="relative group rounded-2xl overflow-hidden border border-[#C8CDD3]/20 shadow-2xl mt-4">
                 <img src={generatedImageUrl} alt="Generated" className="w-full h-auto" />
                 <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-4">
                   <Button variant="secondary" size="sm" className="gap-2" onClick={() => window.open(generatedImageUrl, '_blank')}>
@@ -2923,14 +2978,15 @@ export default function ChatInterface({
             <Button 
               variant="ghost" 
               onClick={() => setIsImageModalOpen(false)}
-              className="text-zinc-400 hover:text-zinc-100"
+              className="text-[#C8CDD3]/75 hover:text-white"
             >
               Cancel
             </Button>
             <Button 
               onClick={handleGenerateImage}
               disabled={!imagePrompt.trim() || isGeneratingImage}
-              className="bg-purple-600 hover:bg-purple-500 text-white rounded-xl gap-2 min-w-[120px]"
+              style={{ backgroundColor: accentHex, color: '#05080D' }}
+              className="min-h-[44px] font-bold rounded-xl gap-2 min-w-[120px] hover:opacity-90"
             >
               {isGeneratingImage ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -2945,64 +3001,64 @@ export default function ChatInterface({
 
       {/* Video Generation Modal */}
       <Dialog open={isVideoModalOpen} onOpenChange={setIsVideoModalOpen}>
-        <DialogContent className="bg-zinc-900 border-zinc-800 text-zinc-100 max-w-2xl">
+        <DialogContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100 max-w-2xl">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Sparkles className="w-5 h-5 text-blue-400" />
+            <DialogTitle className="flex items-center gap-2 font-display">
+              <Sparkles className="w-5 h-5" style={{ color: accentHex }} />
               Neural Video Synthesis
             </DialogTitle>
-            <DialogDescription className="text-zinc-400">
+            <DialogDescription className="text-[#C8CDD3]/70">
               Generate motion sequences using the Temporal Engine.
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 py-4">
             <div className="space-y-2">
-              <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Prompt</label>
+              <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Prompt</label>
               <textarea
                 value={videoPrompt}
                 onChange={(e) => setVideoPrompt(e.target.value)}
                 placeholder="Describe the video you want to create..."
-                className="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-4 text-sm focus:ring-2 focus:ring-blue-500/50 transition-all min-h-[100px] resize-none"
+                className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 rounded-xl p-4 text-sm text-white focus:ring-2 focus:ring-cyan-500/40 focus:border-cyan-400/50 outline-none transition-all min-h-[100px] resize-none"
               />
             </div>
 
             <div className="grid grid-cols-4 gap-4">
               <div className="space-y-2">
-                <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Model</label>
-                <div className="h-10 px-4 flex items-center bg-zinc-950 border border-zinc-800 rounded-xl text-sm text-zinc-300">
+                <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Model</label>
+                <div className="h-10 px-4 flex items-center bg-[#0A0E14] border border-[#C8CDD3]/20 rounded-xl text-sm text-[#C8CDD3]">
                   Veo Pro
                 </div>
               </div>
               <div className="space-y-2">
-                <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Aspect Ratio</label>
+                <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Aspect Ratio</label>
                 <Select value={videoAspectRatio} onValueChange={setVideoAspectRatio}>
-                  <SelectTrigger className="bg-zinc-950 border-zinc-800 rounded-xl">
+                  <SelectTrigger className="bg-[#0A0E14] border-[#C8CDD3]/20 rounded-xl">
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                  <SelectContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100">
                     {ASPECT_RATIOS.map(r => <SelectItem key={r} value={r}>{r}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>
               <div className="space-y-2">
-                <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">Resolution</label>
+                <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">Resolution</label>
                 <Select value={videoResolution} onValueChange={setVideoResolution}>
-                  <SelectTrigger className="bg-zinc-950 border-zinc-800 rounded-xl">
+                  <SelectTrigger className="bg-[#0A0E14] border-[#C8CDD3]/20 rounded-xl">
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                  <SelectContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100">
                     {VIDEO_RESOLUTIONS.map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>
               <div className="space-y-2">
-                <label className="text-xs font-bold text-zinc-500 uppercase tracking-widest">FPS</label>
+                <label className="text-xs font-bold text-[#C8CDD3]/65 uppercase tracking-widest">FPS</label>
                 <Select value={videoFps.toString()} onValueChange={(v) => setVideoFps(parseInt(v))}>
-                  <SelectTrigger className="bg-zinc-950 border-zinc-800 rounded-xl">
+                  <SelectTrigger className="bg-[#0A0E14] border-[#C8CDD3]/20 rounded-xl">
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
+                  <SelectContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100">
                     {VIDEO_FPS.map(f => <SelectItem key={f} value={f.toString()}>{f} FPS</SelectItem>)}
                   </SelectContent>
                 </Select>
@@ -3011,24 +3067,28 @@ export default function ChatInterface({
 
             {isGeneratingVideo && videoProgress !== null && (
               <div className="space-y-2 animate-in fade-in slide-in-from-top-2">
-                <div className="flex items-center justify-between text-[10px] font-bold text-zinc-500 uppercase tracking-widest">
+                <div className="flex items-center justify-between text-[10px] font-bold text-[#C8CDD3]/65 uppercase tracking-widest">
                   <span>Synthesizing Video Frames</span>
                   <span>{videoProgress}%</span>
                 </div>
-                <div className="h-1.5 w-full bg-zinc-900 rounded-full overflow-hidden border border-zinc-800">
+                <div className="h-1.5 w-full bg-[#0A0E14] rounded-full overflow-hidden border border-[#C8CDD3]/20">
                   <div 
-                    className="h-full bg-blue-500 transition-all duration-1000 ease-out shadow-[0_0_10px_rgba(59,130,246,0.5)]"
-                    style={{ width: `${videoProgress}%` }}
+                    className="h-full transition-all duration-1000 ease-out"
+                    style={{
+                      width: `${videoProgress}%`,
+                      backgroundColor: accentHex,
+                      boxShadow: `0 0 10px ${accentHex}`,
+                    }}
                   />
                 </div>
-                <p className="text-[10px] text-zinc-500 italic">
+                <p className="text-[10px] text-[#C8CDD3]/60 italic">
                   The Temporal Engine is processing your request. This typically takes 1-2 minutes.
                 </p>
               </div>
             )}
 
             {generatedVideoUrl && (
-              <div className="relative group rounded-2xl overflow-hidden border border-zinc-800 shadow-2xl mt-4">
+              <div className="relative group rounded-2xl overflow-hidden border border-[#C8CDD3]/20 shadow-2xl mt-4">
                 <video src={generatedVideoUrl} controls className="w-full h-auto" />
                 <div className="absolute top-4 right-4 opacity-0 group-hover:opacity-100 transition-opacity">
                   <Button variant="secondary" size="sm" className="gap-2" onClick={() => window.open(generatedVideoUrl, '_blank')}>
@@ -3043,14 +3103,15 @@ export default function ChatInterface({
             <Button 
               variant="ghost" 
               onClick={() => setIsVideoModalOpen(false)}
-              className="text-zinc-400 hover:text-zinc-100"
+              className="text-[#C8CDD3]/75 hover:text-white"
             >
               Cancel
             </Button>
             <Button 
               onClick={handleGenerateVideo}
               disabled={!videoPrompt.trim() || isGeneratingVideo}
-              className="bg-blue-600 hover:bg-blue-500 text-white rounded-xl gap-2 min-w-[120px]"
+              style={{ backgroundColor: accentHex, color: '#05080D' }}
+              className="min-h-[44px] font-bold rounded-xl gap-2 min-w-[120px] hover:opacity-90"
             >
               {isGeneratingVideo ? (
                 <Loader2 className="w-4 h-4 animate-spin" />

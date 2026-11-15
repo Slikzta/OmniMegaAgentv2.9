@@ -361,17 +361,17 @@ export function LocalVoiceSettingsCard({
       {/* Header */}
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-xl bg-purple-500/15 border border-purple-500/30 flex items-center justify-center shrink-0 text-purple-400">
+          <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-400/35 flex items-center justify-center shrink-0 text-cyan-400">
             <Cpu className="w-5 h-5" />
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-base font-bold text-white">Local (on-phone) Offline Voice</h3>
-              <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              <h3 className="text-base font-display font-bold text-white">Local (on-phone) Offline Voice</h3>
+              <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-400/35">
                 100% On-Device • Airplane Mode Ready
               </span>
             </div>
-            <p className="text-xs text-zinc-400 mt-1">
+            <p className="text-xs text-[#C8CDD3]/70 mt-1">
               Runs Silero VAD, Whisper.cpp STT, quantized GGUF LLMs, and Piper ONNX / Android TTS directly on your phone with zero cloud calls or API keys.
             </p>
           </div>
@@ -434,42 +434,42 @@ export function LocalVoiceSettingsCard({
       {/* Live Memory & Speed Readout */}
       <div
         data-testid="local-voice-telemetry-readout"
-        className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 rounded-xl bg-zinc-950/80 border border-zinc-800/80"
+        className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 rounded-xl bg-[#0A0E14]/90 border border-[#C8CDD3]/15"
       >
         <div>
-          <div className="text-[10px] text-zinc-500 uppercase font-semibold">RAM Usage / Free</div>
-          <div className="text-xs font-mono font-bold text-zinc-200">
+          <div className="text-[10px] text-[#C8CDD3]/60 uppercase font-semibold">RAM Usage / Free</div>
+          <div className="text-xs font-mono font-bold text-slate-200">
             {stats.usedRamMb} MB / {stats.availableRamMb} MB free
           </div>
         </div>
         <div>
-          <div className="text-[10px] text-zinc-500 uppercase font-semibold">LLM Speed</div>
-          <div className="text-xs font-mono font-bold text-purple-300">
+          <div className="text-[10px] text-[#C8CDD3]/60 uppercase font-semibold">LLM Speed</div>
+          <div className="text-xs font-mono font-bold text-cyan-300">
             {stats.tokensPerSec > 0 ? `${stats.tokensPerSec.toFixed(1)} tok/s` : '— tok/s'}
           </div>
         </div>
         <div>
-          <div className="text-[10px] text-zinc-500 uppercase font-semibold">Time to First Audio</div>
-          <div className="text-xs font-mono font-bold text-emerald-300">
+          <div className="text-[10px] text-[#C8CDD3]/60 uppercase font-semibold">Time to First Audio</div>
+          <div className="text-xs font-mono font-bold text-cyan-300">
             {stats.timeToFirstAudioMs > 0 ? `${stats.timeToFirstAudioMs} ms` : '— ms'}
           </div>
         </div>
         <div>
-          <div className="text-[10px] text-zinc-500 uppercase font-semibold">Free Storage</div>
-          <div className="text-xs font-mono font-bold text-zinc-200">{formatBytesHuman(freeStorageBytes)}</div>
+          <div className="text-[10px] text-[#C8CDD3]/60 uppercase font-semibold">Free Storage</div>
+          <div className="text-xs font-mono font-bold text-slate-200">{formatBytesHuman(freeStorageBytes)}</div>
         </div>
       </div>
 
       {/* Last Native Error & Memory Injection Toggle */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3 rounded-xl bg-zinc-950/70 border border-zinc-800/80">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15">
         <div data-testid="local-voice-last-native-error">
-          <div className="text-[10px] text-zinc-500 uppercase font-semibold mb-0.5">
+          <div className="text-[10px] text-[#C8CDD3]/60 uppercase font-semibold mb-0.5">
             Last Native Error {stats.inferenceThreads ? `(Threads: ${stats.inferenceThreads})` : ''}
           </div>
           <div
             className={cn(
               'text-xs font-mono break-all whitespace-pre-wrap',
-              stats.lastNativeError ? 'text-red-400 font-semibold' : 'text-zinc-400',
+              stats.lastNativeError ? 'text-red-400 font-semibold' : 'text-[#C8CDD3]/70',
             )}
           >
             {stats.lastNativeError && stats.lastNativeError.trim().length > 0
@@ -478,12 +478,12 @@ export function LocalVoiceSettingsCard({
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-2 sm:border-l sm:border-zinc-800 sm:pl-3">
+        <div className="flex items-center justify-between gap-2 sm:border-l sm:border-[#C8CDD3]/15 sm:pl-3">
           <div>
-            <div className="text-xs font-semibold text-zinc-200">
+            <div className="text-xs font-semibold text-slate-200">
               Inject Memory Summaries
             </div>
-            <div className="text-[10px] text-zinc-400">
+            <div className="text-[10px] text-[#C8CDD3]/65">
               Capped at 3 recent summaries &amp; 600 chars max for fast prompt eval
             </div>
           </div>
@@ -492,7 +492,7 @@ export function LocalVoiceSettingsCard({
             data-testid="local-voice-inject-memory-toggle"
             checked={settings.injectMemory !== false}
             onChange={(e) => handleUpdateSettings({ injectMemory: e.target.checked })}
-            className="w-4 h-4 accent-purple-500 rounded cursor-pointer shrink-0"
+            className="w-5 h-5 accent-cyan-400 rounded cursor-pointer shrink-0"
           />
         </div>
       </div>
@@ -590,11 +590,11 @@ export function LocalVoiceSettingsCard({
       )}
 
       {/* Silence Timeout & Barge-In Threshold Sliders */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-xl bg-zinc-950/60 border border-zinc-800/80">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15">
         <div>
-          <div className="flex items-center justify-between text-[10px] text-zinc-400 uppercase font-semibold mb-1">
+          <div className="flex items-center justify-between text-[10px] text-[#C8CDD3]/70 uppercase font-semibold mb-1">
             <span>Silence Timeout</span>
-            <span className="font-mono text-purple-300">{settings.silenceTimeoutMs} ms</span>
+            <span className="font-mono text-cyan-300">{settings.silenceTimeoutMs} ms</span>
           </div>
           <input
             type="range"
@@ -603,14 +603,14 @@ export function LocalVoiceSettingsCard({
             step={50}
             value={settings.silenceTimeoutMs}
             onChange={(e) => handleUpdateSettings({ silenceTimeoutMs: Number(e.target.value) })}
-            className="w-full accent-purple-500"
+            className="w-full accent-cyan-400"
           />
         </div>
 
         <div>
-          <div className="flex items-center justify-between text-[10px] text-zinc-400 uppercase font-semibold mb-1">
+          <div className="flex items-center justify-between text-[10px] text-[#C8CDD3]/70 uppercase font-semibold mb-1">
             <span>Barge-In Threshold</span>
-            <span className="font-mono text-purple-300">{settings.bargeInThreshold.toFixed(2)}</span>
+            <span className="font-mono text-cyan-300">{settings.bargeInThreshold.toFixed(2)}</span>
           </div>
           <input
             type="range"
@@ -619,14 +619,14 @@ export function LocalVoiceSettingsCard({
             step={0.05}
             value={settings.bargeInThreshold}
             onChange={(e) => handleUpdateSettings({ bargeInThreshold: Number(e.target.value) })}
-            className="w-full accent-purple-500"
+            className="w-full accent-cyan-400"
           />
         </div>
 
         <div>
-          <div className="flex items-center justify-between text-[10px] text-zinc-400 uppercase font-semibold mb-1">
+          <div className="flex items-center justify-between text-[10px] text-[#C8CDD3]/70 uppercase font-semibold mb-1">
             <span>Barge-In Sustained Speech</span>
-            <span className="font-mono text-purple-300">{settings.bargeInSustainedMs} ms</span>
+            <span className="font-mono text-cyan-300">{settings.bargeInSustainedMs} ms</span>
           </div>
           <input
             type="range"
@@ -635,7 +635,7 @@ export function LocalVoiceSettingsCard({
             step={20}
             value={settings.bargeInSustainedMs}
             onChange={(e) => handleUpdateSettings({ bargeInSustainedMs: Number(e.target.value) })}
-            className="w-full accent-purple-500"
+            className="w-full accent-cyan-400"
           />
         </div>
       </div>
@@ -721,7 +721,7 @@ export function LocalVoiceSettingsCard({
                         size="sm"
                         variant="outline"
                         onClick={() => downloadSingleSpec(spec)}
-                        className="border-purple-500/40 text-purple-200 text-[11px] h-7 px-2.5 rounded-lg"
+                        className="border-cyan-400/40 text-cyan-200 hover:bg-cyan-500/10 text-[11px] h-9 px-3 rounded-lg"
                       >
                         <Play className="w-3 h-3 mr-1" />
                         {row.state === 'paused' ? 'Resume' : 'Download'}
@@ -732,7 +732,7 @@ export function LocalVoiceSettingsCard({
                         size="sm"
                         variant="outline"
                         onClick={() => downloadSingleSpec(spec)}
-                        className="border-red-500/50 text-red-200 text-[11px] h-7 px-2.5 rounded-lg"
+                        className="border-red-500/50 text-red-200 text-[11px] h-9 px-3 rounded-lg"
                       >
                         <RefreshCw className="w-3 h-3 mr-1" /> Retry
                       </Button>
@@ -743,7 +743,7 @@ export function LocalVoiceSettingsCard({
                 {/* Progress Bar */}
                 {(row.state === 'downloading' || row.state === 'paused' || row.downloadedBytes > 0) && (
                   <div className="space-y-1">
-                    <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                    <div className="w-full h-1.5 bg-[#0A0E14] rounded-full overflow-hidden border border-[#C8CDD3]/15">
                       <div
                         className={cn(
                           'h-full transition-all duration-200',
@@ -751,7 +751,7 @@ export function LocalVoiceSettingsCard({
                             ? 'bg-emerald-500'
                             : row.state === 'error'
                               ? 'bg-red-500'
-                              : 'bg-purple-500',
+                              : 'bg-cyan-400',
                         )}
                         style={{ width: `${row.state === 'downloaded' ? 100 : pct}%` }}
                       />

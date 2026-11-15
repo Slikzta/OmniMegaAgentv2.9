@@ -1441,49 +1441,184 @@ export function setSelectedVoiceProvider(provider: SierraVoiceProvider) {
   addDebugLog('TTS:VoiceProvider', `Text chat voice provider set to: ${provider.toUpperCase()}`);
 }
 
-export function getOpenRouterApiKey(): string {
+export function normalizeOpenRouterApiKey(rawKey: string | null | undefined): string {
+  if (typeof rawKey !== 'string') return '';
+  let cleaned = rawKey.replace(/[\u200B-\u200D\uFEFF\r\n\t]/g, '').trim();
+  // Strip matching outer quotes if pasted from env/JSON
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  // Strip accidental "Bearer " prefix if pasted from curl/headers
+  cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+export interface OpenRouterKeyResolution {
+  apiKey: string;
+  source: string;
+  last4: string;
+}
+
+export function resolveOpenRouterApiKeyWithSource(): OpenRouterKeyResolution {
   if (typeof localStorage !== 'undefined') {
-    const saved = localStorage.getItem('sierra_openrouter_api_key');
-    if (saved && saved.trim()) return saved.trim();
+    const directSaved = normalizeOpenRouterApiKey(localStorage.getItem('sierra_openrouter_api_key'));
+    if (directSaved) {
+      return {
+        apiKey: directSaved,
+        source: 'localStorage:sierra_openrouter_api_key',
+        last4: directSaved.slice(-4),
+      };
+    }
+
     try {
       const providersRaw = localStorage.getItem('omni_providers_config');
       if (providersRaw) {
         const parsed = JSON.parse(providersRaw);
-        const customKey = parsed?.custom?.apiKey;
+        const openRouterConfigKey = normalizeOpenRouterApiKey(parsed?.openrouter?.apiKey);
+        if (openRouterConfigKey) {
+          return {
+            apiKey: openRouterConfigKey,
+            source: 'localStorage:omni_providers_config.openrouter',
+            last4: openRouterConfigKey.slice(-4),
+          };
+        }
+
+        const customKey = normalizeOpenRouterApiKey(parsed?.custom?.apiKey);
         const customUrl = String(parsed?.custom?.baseUrl || '').toLowerCase();
-        if (
-          typeof customKey === 'string' &&
-          customKey.trim() &&
-          (customKey.trim().startsWith('sk-or-') || customUrl.includes('openrouter.ai'))
-        ) {
-          return customKey.trim();
+        if (customKey && (customKey.startsWith('sk-or-') || customUrl.includes('openrouter.ai'))) {
+          return {
+            apiKey: customKey,
+            source: 'localStorage:omni_providers_config.custom',
+            last4: customKey.slice(-4),
+          };
+        }
+      }
+    } catch {}
+
+    try {
+      const keysRaw = localStorage.getItem('omni_provider_keys');
+      if (keysRaw) {
+        const parsedKeys = JSON.parse(keysRaw);
+        const mappedKey = normalizeOpenRouterApiKey(parsedKeys?.openrouter);
+        if (mappedKey) {
+          return {
+            apiKey: mappedKey,
+            source: 'localStorage:omni_provider_keys.openrouter',
+            last4: mappedKey.slice(-4),
+          };
         }
       }
     } catch {}
   }
+
   // Fall back to build-time environment variable from GitHub secret if present
   try {
     const procEnv = typeof process !== 'undefined' ? (process as any).env : undefined;
-    const procKey = procEnv?.OPENROUTER_API_KEY || procEnv?.VITE_OPENROUTER_API_KEY;
-    if (procKey && typeof procKey === 'string' && procKey.trim()) {
-      return procKey.trim();
+    const procKey = normalizeOpenRouterApiKey(procEnv?.OPENROUTER_API_KEY || procEnv?.VITE_OPENROUTER_API_KEY);
+    if (procKey) {
+      return {
+        apiKey: procKey,
+        source: 'env:process',
+        last4: procKey.slice(-4),
+      };
     }
   } catch {}
+
   try {
-    const envKey = (import.meta as any).env?.OPENROUTER_API_KEY || (import.meta as any).env?.VITE_OPENROUTER_API_KEY;
-    if (envKey && typeof envKey === 'string' && envKey.trim()) {
-      return envKey.trim();
+    const envKey = normalizeOpenRouterApiKey(
+      (import.meta as any).env?.OPENROUTER_API_KEY || (import.meta as any).env?.VITE_OPENROUTER_API_KEY,
+    );
+    if (envKey) {
+      return {
+        apiKey: envKey,
+        source: 'env:import_meta',
+        last4: envKey.slice(-4),
+      };
     }
   } catch {}
-  return '';
+
+  return { apiKey: '', source: 'none', last4: '' };
 }
 
-export function setOpenRouterApiKey(key: string) {
-  const trimmed = key.trim();
+export function getOpenRouterApiKey(): string {
+  return resolveOpenRouterApiKeyWithSource().apiKey;
+}
+
+export function setOpenRouterApiKey(key: string): string {
+  const cleaned = normalizeOpenRouterApiKey(key);
   if (typeof localStorage !== 'undefined') {
-    localStorage.setItem('sierra_openrouter_api_key', trimmed);
+    if (cleaned) {
+      localStorage.setItem('sierra_openrouter_api_key', cleaned);
+    } else {
+      localStorage.removeItem('sierra_openrouter_api_key');
+    }
+
+    // Keep omni_providers_config.openrouter (and any legacy OpenRouter key stored under custom) in sync
+    try {
+      const rawConfig = localStorage.getItem('omni_providers_config');
+      const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
+      if (!configMap.openrouter || typeof configMap.openrouter !== 'object') {
+        configMap.openrouter = {};
+      }
+      if (cleaned) {
+        configMap.openrouter.apiKey = cleaned;
+      } else {
+        delete configMap.openrouter.apiKey;
+      }
+
+      if (configMap.custom && typeof configMap.custom === 'object') {
+        const customKey = normalizeOpenRouterApiKey(configMap.custom.apiKey);
+        const customUrl = String(configMap.custom.baseUrl || '').toLowerCase();
+        if (customKey.startsWith('sk-or-') || customUrl.includes('openrouter.ai')) {
+          if (cleaned) {
+            configMap.custom.apiKey = cleaned;
+          } else {
+            delete configMap.custom.apiKey;
+          }
+        }
+      }
+
+      localStorage.setItem('omni_providers_config', JSON.stringify(configMap));
+    } catch {}
+
+    try {
+      const rawKeys = localStorage.getItem('omni_provider_keys');
+      const keysMap: Record<string, string> = rawKeys ? JSON.parse(rawKeys) : {};
+      if (cleaned) {
+        keysMap.openrouter = cleaned;
+      } else {
+        delete keysMap.openrouter;
+      }
+      localStorage.setItem('omni_provider_keys', JSON.stringify(keysMap));
+    } catch {}
   }
-  addDebugLog('TTS:OpenRouter', `OpenRouter API key updated in local storage`);
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(
+        new CustomEvent('sierra_openrouter_key_updated', {
+          detail: { hasKey: Boolean(cleaned), last4: cleaned.slice(-4) },
+        }),
+      );
+    } catch {}
+  }
+
+  addDebugLog(
+    'TTS:OpenRouter',
+    cleaned
+      ? `OpenRouter API key updated across all local stores (last4=${cleaned.slice(-4)})`
+      : 'OpenRouter API key cleared across all local stores',
+  );
+  return cleaned;
 }
 
 // Text Chat TTS Settings (Pitch & Speed)

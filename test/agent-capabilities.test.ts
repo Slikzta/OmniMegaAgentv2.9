@@ -6201,6 +6201,316 @@ test("Functional Fix Regression: OpenRouter Live Mic Permission, Diagnostics & P
   }, 250).unref();
 });
 
+test("Combined Fix Regression: OpenRouter Key Sync/401 Fail-Fast, Chat Free Model Selection & Settings Scroll Header", async () => {
+  const fsMod = await import("node:fs");
+  const {
+    normalizeOpenRouterApiKey,
+    resolveOpenRouterApiKeyWithSource,
+    setOpenRouterApiKey,
+    getOpenRouterApiKey,
+  } = await import("../src/lib/persona");
+  const {
+    streamOpenRouterLiveTurn,
+    saveOpenRouterModelSettings,
+    getOpenRouterModelSettings,
+    OPENROUTER_DEFAULT_PAID_MODEL,
+  } = await import("../src/lib/openRouterLive");
+  const {
+    streamChat,
+    getNativeStoredKeys,
+  } = await import("../src/lib/providers");
+  const { clearDebugLogs, getDebugLogs } = await import("../src/lib/debugLogStore");
+
+  // 1. Key normalization strips whitespace, quotes, zero-width chars, and Bearer prefix
+  assert.strictEqual(
+    normalizeOpenRouterApiKey('  "Bearer sk-or-v1-fresh-key-9876"\n'),
+    "sk-or-v1-fresh-key-9876"
+  );
+
+  // Seed stale keys in every OpenRouter key location
+  localStorage.clear();
+  localStorage.setItem("sierra_openrouter_api_key", "sk-or-v1-old-stale-1111");
+  localStorage.setItem(
+    "omni_providers_config",
+    JSON.stringify({
+      openrouter: { apiKey: "sk-or-v1-old-stale-2222", selectedModel: "meta-llama/llama-3.3-70b-instruct:free" },
+      custom: { baseUrl: "https://openrouter.ai/api/v1", apiKey: "sk-or-v1-old-stale-3333" },
+    })
+  );
+  localStorage.setItem(
+    "omni_provider_keys",
+    JSON.stringify({ openrouter: "sk-or-v1-old-stale-4444" })
+  );
+
+  // Saving a dirty new key must normalize and overwrite ALL stale stores atomically
+  const savedKey = setOpenRouterApiKey('  "Bearer sk-or-v1-fresh-key-9876"  ');
+  assert.strictEqual(savedKey, "sk-or-v1-fresh-key-9876");
+  assert.strictEqual(getOpenRouterApiKey(), "sk-or-v1-fresh-key-9876");
+
+  const resolution = resolveOpenRouterApiKeyWithSource();
+  assert.strictEqual(resolution.apiKey, "sk-or-v1-fresh-key-9876");
+  assert.strictEqual(resolution.last4, "9876");
+  assert.strictEqual(resolution.source, "localStorage:sierra_openrouter_api_key");
+
+  assert.strictEqual(getNativeStoredKeys().openrouter, "sk-or-v1-fresh-key-9876");
+  const syncedCfg = JSON.parse(localStorage.getItem("omni_providers_config") || "{}");
+  assert.strictEqual(syncedCfg.openrouter.apiKey, "sk-or-v1-fresh-key-9876");
+  assert.strictEqual(syncedCfg.custom.apiKey, "sk-or-v1-fresh-key-9876");
+  const syncedKeyMap = JSON.parse(localStorage.getItem("omni_provider_keys") || "{}");
+  assert.strictEqual(syncedKeyMap.openrouter, "sk-or-v1-fresh-key-9876");
+
+  // Also test precedence if sierra_openrouter_api_key is updated independently of a stale omni_providers_config
+  localStorage.setItem(
+    "omni_providers_config",
+    JSON.stringify({ openrouter: { apiKey: "sk-or-v1-very-old-0000" } })
+  );
+  localStorage.setItem("sierra_openrouter_api_key", "sk-or-v1-newer-direct-5555");
+  assert.strictEqual(getNativeStoredKeys().openrouter, "sk-or-v1-newer-direct-5555");
+  assert.strictEqual(resolveOpenRouterApiKeyWithSource().last4, "5555");
+
+  // Restore clean fresh key for request tests
+  setOpenRouterApiKey("sk-or-v1-fresh-key-9876");
+
+  const originalFetch = globalThis.fetch;
+  try {
+    // 2. Live & Chat send exact normalized key, log keySource+last4 (never full key), and fail fast on 401
+    clearDebugLogs();
+    const liveAuthHeaders: string[] = [];
+    const liveModelsTried: string[] = [];
+    saveOpenRouterModelSettings({
+      selectedModel: "meta-llama/llama-3.3-70b-instruct:free",
+      customSlug: "",
+      customModelSlug: "",
+      tryFreeFirst: false,
+    });
+
+    globalThis.fetch = (async (_url: any, init?: RequestInit) => {
+      const headers = (init?.headers || {}) as Record<string, string>;
+      liveAuthHeaders.push(headers.Authorization || headers.authorization || "");
+      const body = JSON.parse(String(init?.body || "{}"));
+      liveModelsTried.push(body.model);
+      return new Response(
+        JSON.stringify({ error: { message: "User not found.", code: 401 } }),
+        { status: 401, headers: { "Content-Type": "application/json" } }
+      );
+    }) as any;
+
+    const live401 = await streamOpenRouterLiveTurn({
+      userUtterance: "Hello",
+      history: [],
+      identity: "sierra",
+      personaId: "confident",
+      contentMode: "mature",
+    });
+
+    assert.strictEqual(live401.ok, false);
+    assert.deepStrictEqual(liveAuthHeaders, ["Bearer sk-or-v1-fresh-key-9876"]);
+    assert.deepStrictEqual(
+      liveModelsTried,
+      ["meta-llama/llama-3.3-70b-instruct:free"],
+      "Live must NOT silently retry paid Dolphin 24B on HTTP 401 auth failure"
+    );
+    const liveKeyLogs = getDebugLogs().filter((l) => l.stage === "OpenRouterLive:RequestKey");
+    assert.strictEqual(liveKeyLogs.length, 1);
+    assert.ok(liveKeyLogs[0].detail.includes("keySource=localStorage:sierra_openrouter_api_key"));
+    assert.ok(liveKeyLogs[0].detail.includes("keyLast4=9876"));
+    assert.strictEqual(
+      getDebugLogs().some((l) => l.detail.includes("sk-or-v1-fresh-key-9876")),
+      false,
+      "Full OpenRouter API key must NEVER appear in debug logs"
+    );
+
+    // 3. Chat with :free model in mature mode + tryFreeFirst=true sends exact :free model (no preemptive fallback)
+    clearDebugLogs();
+    const chatRequests: Array<{ auth: string; model: string }> = [];
+    globalThis.fetch = (async (_url: any, init?: RequestInit) => {
+      const headers = (init?.headers || {}) as Record<string, string>;
+      const body = JSON.parse(String(init?.body || "{}"));
+      chatRequests.push({
+        auth: headers.Authorization || headers.authorization || "",
+        model: body.model,
+      });
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"Free model response ok."}}]}\n\n')
+          );
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }) as any;
+
+    // Even if tryFreeFirst is accidentally still true in storage and contentMode is mature,
+    // explicitly selected Chat :free model must be sent untouched
+    saveOpenRouterModelSettings({
+      selectedModel: "meta-llama/llama-3.3-70b-instruct:free",
+      customSlug: "",
+      customModelSlug: "",
+      tryFreeFirst: true,
+    });
+
+    let chatOutput = "";
+    let chatMeta: any = null;
+    await new Promise<void>((resolve, reject) => {
+      streamChat(
+        {
+          provider: "openrouter",
+          model: "meta-llama/llama-3.3-70b-instruct:free",
+          contentMode: "mature",
+          messages: [{ role: "user", content: "Hi there" }],
+        },
+        {
+          onChunk: (chunk) => {
+            chatOutput += chunk;
+          },
+          onMetadata: (meta) => {
+            chatMeta = meta;
+          },
+          onDone: () => resolve(),
+          onError: (err) => reject(err),
+        }
+      );
+    });
+
+    assert.strictEqual(chatOutput, "Free model response ok.");
+    assert.strictEqual(chatMeta?.answeredModel, "meta-llama/llama-3.3-70b-instruct:free");
+    assert.strictEqual(chatMeta?.usedFallbackModel, false);
+    assert.deepStrictEqual(chatRequests, [
+      {
+        auth: "Bearer sk-or-v1-fresh-key-9876",
+        model: "meta-llama/llama-3.3-70b-instruct:free",
+      },
+    ]);
+    const chatKeyLogs = getDebugLogs().filter((l) => l.stage === "Chat:OpenRouterKey");
+    assert.strictEqual(chatKeyLogs.length, 1);
+    assert.ok(chatKeyLogs[0].detail.includes("keySource=localStorage:sierra_openrouter_api_key"));
+    assert.ok(chatKeyLogs[0].detail.includes("keyLast4=9876"));
+    assert.strictEqual(
+      getDebugLogs().some((l) => l.detail.includes("sk-or-v1-fresh-key-9876")),
+      false,
+      "Full OpenRouter API key must NEVER appear in Chat debug logs"
+    );
+
+    // 4. Chat fails fast on 401 (does NOT retry paid Dolphin)
+    const chat401Models: string[] = [];
+    globalThis.fetch = (async (_url: any, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || "{}"));
+      chat401Models.push(body.model);
+      return new Response(
+        JSON.stringify({ error: { message: "User not found.", code: 401 } }),
+        { status: 401, headers: { "Content-Type": "application/json" } }
+      );
+    }) as any;
+
+    let captured401Error: Error | null = null;
+    await new Promise<void>((resolve) => {
+      streamChat(
+        {
+          provider: "openrouter",
+          model: "meta-llama/llama-3.3-70b-instruct:free",
+          contentMode: "mature",
+          messages: [{ role: "user", content: "Test 401" }],
+        },
+        {
+          onChunk: () => {},
+          onDone: () => resolve(),
+          onError: (err) => {
+            captured401Error = err;
+            resolve();
+          },
+        }
+      );
+    });
+    assert.ok(captured401Error && (captured401Error as Error).message.includes("401"));
+    assert.deepStrictEqual(
+      chat401Models,
+      ["meta-llama/llama-3.3-70b-instruct:free"],
+      "Chat must NOT silently retry paid Dolphin 24B on HTTP 401 auth failure"
+    );
+
+    // 5. Chat DOES fall back to paid Dolphin 24B on actual 429 API error without wiping persisted :free choice
+    const chat429Models: string[] = [];
+    globalThis.fetch = (async (_url: any, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || "{}"));
+      chat429Models.push(body.model);
+      if (body.model === "meta-llama/llama-3.3-70b-instruct:free") {
+        return new Response(
+          JSON.stringify({ error: { message: "Provider returned rate limit", code: 429 } }),
+          { status: 429, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"Fallback paid ok."}}]}\n\n')
+          );
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }) as any;
+
+    let fallbackMeta: any = null;
+    await new Promise<void>((resolve, reject) => {
+      streamChat(
+        {
+          provider: "openrouter",
+          model: "meta-llama/llama-3.3-70b-instruct:free",
+          contentMode: "mature",
+          messages: [{ role: "user", content: "Test 429 fallback" }],
+        },
+        {
+          onChunk: () => {},
+          onMetadata: (meta) => {
+            fallbackMeta = meta;
+          },
+          onDone: () => resolve(),
+          onError: (err) => reject(err),
+        }
+      );
+    });
+    assert.deepStrictEqual(chat429Models, [
+      "meta-llama/llama-3.3-70b-instruct:free",
+      OPENROUTER_DEFAULT_PAID_MODEL,
+    ]);
+    assert.strictEqual(fallbackMeta?.answeredModel, OPENROUTER_DEFAULT_PAID_MODEL);
+    assert.strictEqual(fallbackMeta?.usedFallbackModel, true);
+    assert.strictEqual(
+      getOpenRouterModelSettings().selectedModel,
+      "meta-llama/llama-3.3-70b-instruct:free",
+      "Persisted :free selection must stay intact after transient 429 fallback"
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 6. Settings scroll-overlap layout check
+  const settingsSrc = fsMod.readFileSync("src/components/Settings.tsx", "utf8");
+  assert.ok(
+    settingsSrc.includes("flex-1 flex flex-col h-full min-h-0 bg-[#0A0E14] overflow-hidden"),
+    "Settings root must use non-scrolling flex container with overflow-hidden"
+  );
+  assert.ok(
+    settingsSrc.includes("shrink-0 relative z-30 bg-[#0A0E14]"),
+    "Settings top header & nav must be isolated in shrink-0 container outside scroll pane"
+  );
+  assert.strictEqual(
+    settingsSrc.includes("sticky top-[88px]"),
+    false,
+    "Settings must NOT use brittle sticky top-[88px] that allows content overlap"
+  );
+
+  // Allow node:test reporter to flush after all sequential tests complete
+  setTimeout(() => {
+    process.exit(0);
+  }, 250).unref();
+});
+
 function capturedSmsUnreadFlag(args: any): boolean {
   return Boolean(args?.unreadOnly);
 }
