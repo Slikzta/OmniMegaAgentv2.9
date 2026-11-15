@@ -3,8 +3,6 @@ import { auth, db, useSafeAuthState } from '../lib/firebase';
 import { collection, addDoc, query, orderBy, onSnapshot, serverTimestamp, doc, updateDoc, deleteDoc, getDocs, getDoc, setDoc } from 'firebase/firestore';
 import { MODELS } from '../lib/gemini';
 import {
-  TEXT_MODELS,
-  DEFAULT_TEXT_MODEL,
   doesModelSupportMapsGrounding,
   logQuotaOrRateLimitError,
   getEffectiveTextModel,
@@ -14,7 +12,6 @@ import {
   generateMediaImage,
   generateMediaVideo,
   useActiveProviderConfig,
-  saveProviderConfig,
   getResponseSpeed,
   setResponseSpeed,
   doesModelSupportResponseSpeed,
@@ -24,19 +21,10 @@ import {
   isGeminiQuotaExhaustedError,
   isOllamaUnreachableFetchError,
   formatOllamaConnectionError,
-  type ProviderId,
   type ResponseSpeedLevel,
 } from '../lib/providers';
-import {
-  OPENROUTER_DEFAULT_PAID_MODEL,
-  fetchOpenRouterFreeModels,
-  getOpenRouterModelSettings,
-  saveOpenRouterModelSettings,
-  resolveEffectiveOpenRouterModel,
-  fallbackToOpenRouterPaidDefault,
-  formatOpenRouterFreeModelLabel,
-  type OpenRouterModelDescriptor,
-} from '../lib/openRouterLive';
+import { OPENROUTER_DEFAULT_PAID_MODEL } from '../lib/openRouterLive';
+import { formatShortModelDisplayName } from '../lib/settingsStore';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
@@ -550,138 +538,37 @@ export default function ChatInterface({
     }
   };
   
-  // Shared Provider and Model Store (Synchronized with Settings)
+  // Single Source of Truth Provider and Model Store (Synchronized with Settings)
   const {
     activeProvider,
     selectedModel: activeProviderModel,
     providerMeta: activeProviderMeta,
-    models: providerModels,
     setProvider: setActiveChatProvider,
-    setModel: setActiveProviderModel,
   } = useActiveProviderConfig();
 
-  const [openRouterSettings, setOpenRouterSettings] = useState(() => getOpenRouterModelSettings());
-  const [openRouterFreeModels, setOpenRouterFreeModels] = useState<OpenRouterModelDescriptor[]>([]);
-  const [openRouterLastError, setOpenRouterLastError] = useState<string | null>(null);
   const [lastAnsweredModel, setLastAnsweredModel] = useState<string | null>(null);
   const [geminiQuotaExhausted, setGeminiQuotaExhausted] = useState<boolean>(false);
 
-  // Sierra Content Mode State (Shared Store: SFW vs. Mature / Adult 18+, persisted under 'sierra_content_mode')
-  const [contentMode, setContentMode] = useContentMode();
+  // Sierra Content Mode State (Unified Settings Store: SFW vs. Mature / Adult 18+)
+  const [contentMode] = useContentMode();
 
-  useEffect(() => {
+  const selectedModelId = React.useMemo(() => {
     if (activeProvider === 'openrouter') {
-      fetchOpenRouterFreeModels()
-        .then((freeList) => setOpenRouterFreeModels(freeList))
-        .catch(() => {});
+      return activeProviderModel && !isGeminiLiveModel(activeProviderModel)
+        ? activeProviderModel.trim()
+        : OPENROUTER_DEFAULT_PAID_MODEL;
     }
-  }, [activeProvider]);
-
-  const resolveSafeChatModel = (candidateModel?: string, prov: string = activeProvider): string => {
-    if (prov === 'openrouter') {
-      return resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), openRouterFreeModels, contentMode);
-    }
-    if (!candidateModel || isGeminiLiveModel(candidateModel)) {
+    if (!activeProviderModel || isGeminiLiveModel(activeProviderModel)) {
       return MODELS.CHAT_FLASH;
     }
-    return candidateModel;
-  };
-
-  const [selectedModelId, setSelectedModelId] = useState<string>(() =>
-    resolveSafeChatModel(activeProviderModel, activeProvider),
-  );
-  const hasShownLiveModelToastRef = useRef<boolean>(false);
+    return activeProviderModel;
+  }, [activeProvider, activeProviderModel]);
 
   useEffect(() => {
-    const syncOrSettings = () => {
-      setOpenRouterSettings(getOpenRouterModelSettings());
-    };
-    window.addEventListener('sierra_openrouter_settings_updated', syncOrSettings);
-    window.addEventListener('omni_providers_updated', syncOrSettings);
-    window.addEventListener('storage', syncOrSettings);
-    return () => {
-      window.removeEventListener('sierra_openrouter_settings_updated', syncOrSettings);
-      window.removeEventListener('omni_providers_updated', syncOrSettings);
-      window.removeEventListener('storage', syncOrSettings);
-    };
-  }, []);
+    setLastAnsweredModel(null);
+    setGeminiQuotaExhausted(false);
+  }, [activeProvider, activeProviderModel]);
 
-  useEffect(() => {
-    if (activeProvider === 'openrouter') {
-      const latestOrSettings = getOpenRouterModelSettings();
-      const resolvedOrModel = resolveEffectiveOpenRouterModel(
-        latestOrSettings,
-        openRouterFreeModels,
-        contentMode,
-      );
-      setSelectedModelId(resolvedOrModel);
-      return;
-    }
-    if (activeProviderModel) {
-      if (isGeminiLiveModel(activeProviderModel)) {
-        setSelectedModelId(MODELS.CHAT_FLASH);
-        if (!hasShownLiveModelToastRef.current) {
-          hasShownLiveModelToastRef.current = true;
-          toast.info(`"${activeProviderModel}" is a Live Voice model. Text chat automatically uses ${MODELS.CHAT_FLASH}.`, {
-            duration: 5000,
-          });
-        }
-      } else {
-        setSelectedModelId(activeProviderModel);
-      }
-    }
-  }, [activeProviderModel, activeProvider, contentMode, openRouterSettings.selectedModel, openRouterSettings.customSlug, openRouterSettings.customModelSlug, openRouterSettings.tryFreeFirst]);
-
-  const handleModelChange = (modelId: string) => {
-    if (isGeminiLiveModel(modelId)) {
-      if (!hasShownLiveModelToastRef.current) {
-        hasShownLiveModelToastRef.current = true;
-        toast.info(`"${modelId}" is a Live Voice model. Switching text chat to ${MODELS.CHAT_FLASH}.`, {
-          duration: 5000,
-        });
-      }
-      setSelectedModelId(MODELS.CHAT_FLASH);
-      setActiveProviderModel(MODELS.CHAT_FLASH);
-      return;
-    }
-    if (activeProvider === 'openrouter') {
-      // Manual selection of a model (including manual selection of a :free model) persists the user's choice
-      // and clears customSlug/tryFreeFirst BEFORE notifying provider listeners so the choice is never overwritten.
-      const next = saveOpenRouterModelSettings({
-        selectedModel: modelId,
-        customSlug: '',
-        customModelSlug: '',
-        tryFreeFirst: modelId.endsWith(':free') ? false : openRouterSettings.tryFreeFirst,
-      });
-      setOpenRouterSettings(next);
-      setOpenRouterLastError(null);
-    }
-    setSelectedModelId(modelId);
-    setActiveProviderModel(modelId);
-  };
-
-  const baseProviderModels = (providerModels.length > 0 ? providerModels : TEXT_MODELS).filter(
-    (m) => !isGeminiLiveModel(m.id)
-  );
-  const availableChatModels = React.useMemo(() => {
-    if (activeProvider !== 'openrouter') return baseProviderModels;
-    const merged = baseProviderModels.map((m) =>
-      m.id.endsWith(':free') ? { ...m, name: formatOpenRouterFreeModelLabel(m.name) } : m,
-    );
-    const seen = new Set(merged.map((m) => m.id));
-    for (const fm of openRouterFreeModels) {
-      if (!seen.has(fm.id)) {
-        seen.add(fm.id);
-        merged.push({ id: fm.id, name: formatOpenRouterFreeModelLabel(fm.name) });
-      }
-    }
-    const customSlug = openRouterSettings.customSlug.trim();
-    if (customSlug && !seen.has(customSlug)) {
-      seen.add(customSlug);
-      merged.unshift({ id: customSlug, name: `${customSlug} (Custom Override)` });
-    }
-    return merged;
-  }, [activeProvider, baseProviderModels, openRouterFreeModels, openRouterSettings.customSlug]);
   const [sessions, setSessions] = useState<{ id: string; title: string; timestamp: any }[]>([]);
 
   useEffect(() => {
@@ -691,18 +578,6 @@ export default function ChatInterface({
     setChatTone(cfg.tone || 'Default');
     logSessionStartSummary('Chat', companionIdentity, selectedPersonaId, contentMode, cfg.voiceId);
   }, [sessionId, companionIdentity, selectedPersonaId, contentMode]);
-
-  const handleContentModeChange = (mode: ContentMode) => {
-    setContentMode(mode);
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('sierra_content_mode', mode);
-    }
-    toast.success(
-      mode === 'mature'
-        ? "Mature / Adult Mode (18+) activated: Intimacy, flirtation & adult roleplay enabled."
-        : "SFW Mode activated: Everyday conversational companionship."
-    );
-  };
 
   // Model Parameters
   const [temperature, setTemperature] = useState(0.7);
@@ -1327,18 +1202,7 @@ export default function ChatInterface({
       const customDirectives = typeof localStorage !== 'undefined' ? localStorage.getItem('sierra_custom_directives') || undefined : undefined;
       const chatVoiceCfg = getChatVoiceConfig(selectedPersonaId as any, companionIdentity);
       const effectiveInstruction = buildSierraSystemInstruction(selectedPersonaId, contentMode, customDirectives, undefined, companionIdentity, chatVoiceCfg.accent, chatVoiceCfg.tone);
-      const effectiveChatModel =
-        activeProvider === 'openrouter'
-          ? (selectedModelId && !isGeminiLiveModel(selectedModelId)
-              ? selectedModelId.trim()
-              : resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), openRouterFreeModels, contentMode))
-          : isGeminiLiveModel(selectedModelId)
-            ? MODELS.CHAT_FLASH
-            : selectedModelId || MODELS.CHAT_FLASH;
-      if (isGeminiLiveModel(selectedModelId)) {
-        toast.warning(`Live voice models cannot be used in text chat. Sending with ${MODELS.CHAT_FLASH}.`);
-        setSelectedModelId(MODELS.CHAT_FLASH);
-      }
+      const effectiveChatModel = selectedModelId;
       setGeminiQuotaExhausted(false);
       let fullContent = "";
       setStreamingContent("");
@@ -1406,9 +1270,6 @@ export default function ChatInterface({
               }
             },
             onDone: () => {
-              if (activeProvider === 'openrouter') {
-                setOpenRouterLastError(null);
-              }
               resolve();
             },
             onError: (err) => reject(err),
@@ -1476,14 +1337,12 @@ export default function ChatInterface({
           : isGemini429 && !rawErrMsg.toLowerCase().includes('gemini quota exhausted')
             ? `${GEMINI_QUOTA_EXHAUSTED_MESSAGE}: ${rawErrMsg}`
             : rawErrMsg;
-      const errModel = getEffectiveTextModel(selectedModelId);
+      const errModel =
+        activeProvider === 'openrouter' ? selectedModelId : getEffectiveTextModel(selectedModelId);
       logQuotaOrRateLimitError('Chat', errModel, errMsg);
       addDebugLog('Chat:Error', `[Chat] Provider=${activeProvider} Model=${errModel} Error: ${errMsg}`);
       if (isGemini429) {
         setGeminiQuotaExhausted(true);
-      }
-      if (activeProvider === 'openrouter') {
-        setOpenRouterLastError(errMsg);
       }
       toast.error(errMsg);
     } finally {
@@ -1768,6 +1627,26 @@ export default function ChatInterface({
               )}
             </div>
 
+            {/* Read-Only Active Provider + Model Chip (taps open Settings -> Chat) */}
+            <button
+              type="button"
+              data-testid="chat-active-model-chip"
+              onClick={() => onOpenSettings?.('chat')}
+              title="Active Chat provider & model — tap to change in Settings"
+              className="min-h-[40px] max-w-[165px] sm:max-w-[230px] px-2.5 py-1 rounded-full bg-[#101620] border border-[#C8CDD3]/20 hover:border-cyan-400/50 text-[11px] font-medium text-[#C8CDD3] hover:text-white flex items-center gap-1.5 shrink-0 transition-colors"
+            >
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: accentHex }}
+              />
+              <span className="truncate">
+                {activeProviderMeta?.name?.replace('Google ', '').replace('Anthropic ', '') || activeProvider} ·{' '}
+                <span className="font-mono text-white">
+                  {formatShortModelDisplayName(lastAnsweredModel || selectedModelId)}
+                </span>
+              </span>
+            </button>
+
             {/* Single Header Overflow / Options Menu */}
             <div className="relative shrink-0">
               <Button
@@ -1776,7 +1655,7 @@ export default function ChatInterface({
                 data-testid="chat-options-menu-btn"
                 onClick={() => setIsTopMenuOpen((prev) => !prev)}
                 className={cn(
-                  'min-h-[48px] px-3 text-xs gap-2 rounded-xl border bg-[#101620] hover:bg-white/5',
+                  'min-h-[48px] px-2.5 text-xs gap-1.5 rounded-xl border bg-[#101620] hover:bg-white/5',
                   isParamsOpen || isTopMenuOpen ? 'text-white' : 'text-[#C8CDD3] border-[#C8CDD3]/20'
                 )}
                 style={
@@ -1784,15 +1663,8 @@ export default function ChatInterface({
                     ? { borderColor: accentHex, color: accentHex }
                     : undefined
                 }
-                title="Chat Options, Model, Persona & Grounding"
+                title="Chat Options, Persona & Grounding"
               >
-                <span
-                  className="w-2 h-2 rounded-full shrink-0"
-                  style={{ backgroundColor: accentHex }}
-                />
-                <span className="hidden sm:inline font-mono text-[10px] truncate max-w-[110px]">
-                  {(lastAnsweredModel || selectedModelId).split('/').pop()}
-                </span>
                 <MoreVertical className="w-4 h-4 shrink-0" />
               </Button>
 
@@ -1820,61 +1692,31 @@ export default function ChatInterface({
                       </button>
                     </div>
 
-                    {/* Provider & Model */}
-                    <div className="grid grid-cols-1 gap-2.5">
-                      <div>
-                        <label className="text-[10px] font-bold uppercase tracking-wider text-[#C8CDD3]/70 block mb-1">
-                          Provider
-                        </label>
-                        <select
-                          data-testid="chat-provider-select"
-                          value={activeProvider}
-                          onChange={(e) => {
-                            const nextProv = e.target.value as ProviderId;
-                            setActiveChatProvider(nextProv);
-                            setOpenRouterLastError(null);
-                            setGeminiQuotaExhausted(false);
-                          }}
-                          aria-label="Chat AI Provider"
-                          className="w-full min-h-[48px] bg-[#101620] border border-[#C8CDD3]/20 text-xs font-semibold text-white px-3 rounded-xl"
-                        >
-                          {(Object.keys(PROVIDER_METADATA) as ProviderId[]).map((pid) => (
-                            <option key={pid} value={pid}>
-                              {PROVIDER_METADATA[pid].name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="text-[10px] font-bold uppercase tracking-wider text-[#C8CDD3]/70 block mb-1">
-                          Model
-                        </label>
-                        <Select value={selectedModelId} onValueChange={handleModelChange}>
-                          <SelectTrigger className="w-full min-h-[48px] bg-[#101620] border border-[#C8CDD3]/20 text-xs font-semibold text-white px-3 rounded-xl">
-                            <div className="flex items-center gap-2 truncate">
-                              <span
-                                className="w-2 h-2 rounded-full shrink-0"
-                                style={{ backgroundColor: accentHex }}
-                              />
-                              <span className="truncate">
-                                {availableChatModels.find((m) => m.id === selectedModelId)?.name?.split('(')[0]?.trim() ||
-                                  selectedModelId}
-                              </span>
-                            </div>
-                          </SelectTrigger>
-                          <SelectContent className="bg-[#101620] border-[#C8CDD3]/25 text-slate-100 max-h-80">
-                            <div className="px-2 py-1 text-[9px] font-bold text-[#C8CDD3]/70 uppercase tracking-wider border-b border-[#C8CDD3]/15 mb-1">
-                              {activeProviderMeta?.name || activeProvider} Models
-                            </div>
-                            {availableChatModels.map((m) => (
-                              <SelectItem key={m.id} value={m.id} className="text-xs">
-                                {m.name}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
+                    {/* Read-Only Active Engine Summary (Editable only in Settings) */}
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsTopMenuOpen(false);
+                          onOpenSettings?.('chat');
+                        }}
+                        className="w-full min-h-[48px] px-3 py-2 rounded-xl bg-[#101620] border border-[#C8CDD3]/20 hover:border-cyan-400/40 text-left flex items-center justify-between gap-2 transition-colors"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-[#C8CDD3]/65">
+                            Active Engine
+                          </div>
+                          <div className="text-xs font-semibold text-white truncate">
+                            {activeProviderMeta?.name || activeProvider} ·{' '}
+                            <span className="font-mono" style={{ color: accentHex }}>
+                              {formatShortModelDisplayName(selectedModelId)}
+                            </span>
+                          </div>
+                        </div>
+                        <span className="text-[10px] font-semibold shrink-0" style={{ color: accentHex }}>
+                          Edit in Settings
+                        </span>
+                      </button>
 
                       <div
                         data-testid="chat-answered-model-label"
@@ -1887,87 +1729,28 @@ export default function ChatInterface({
                       </div>
                     </div>
 
-                    {activeProvider === 'openrouter' && (
-                      <div className="space-y-2 pt-1">
-                        <label
-                          className={cn(
-                            'min-h-[44px] flex items-center gap-2 px-3 rounded-xl bg-[#101620] border border-[#C8CDD3]/15 text-xs cursor-pointer',
-                            contentMode === 'mature' ? 'text-[#C8CDD3]/50 cursor-not-allowed' : 'text-[#C8CDD3]'
-                          )}
-                        >
-                          <input
-                            data-testid="chat-openrouter-try-free"
-                            type="checkbox"
-                            disabled={contentMode === 'mature'}
-                            checked={contentMode !== 'mature' && openRouterSettings.tryFreeFirst}
-                            onChange={(e) => {
-                              const next = saveOpenRouterModelSettings({ tryFreeFirst: e.target.checked });
-                              setOpenRouterSettings(next);
-                            }}
-                            className="rounded border-[#C8CDD3]/30"
-                          />
-                          <span>
-                            {contentMode === 'mature'
-                              ? 'Try free first (disabled in 18+)'
-                              : 'Try free model first'}
-                          </span>
-                        </label>
-                        {openRouterLastError && (
-                          <button
-                            type="button"
-                            data-testid="chat-openrouter-fallback-paid"
-                            onClick={() => {
-                              const fallbackModel = fallbackToOpenRouterPaidDefault(openRouterLastError);
-                              setOpenRouterSettings(getOpenRouterModelSettings());
-                              setSelectedModelId(fallbackModel);
-                              setActiveProviderModel(fallbackModel);
-                              setOpenRouterLastError(null);
-                              toast.success(`Switched to default paid model: ${fallbackModel}`);
-                            }}
-                            className="w-full min-h-[48px] px-3 rounded-xl bg-amber-500/20 border border-amber-500/40 text-amber-200 text-xs font-semibold hover:bg-amber-500/30 transition-colors"
-                          >
-                            Use Paid Default (Dolphin 24B)
-                          </button>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Persona, Voice & Content Mode */}
+                    {/* Persona, Voice & Read-Only Content Mode */}
                     <div className="space-y-2 pt-1 border-t border-[#C8CDD3]/15">
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            addDebugLog('ChatSelector:Tap', '[ChatSelector:Tap] Content mode button tapped -> sfw');
-                            handleContentModeChange('sfw');
-                          }}
-                          className={cn(
-                            'min-h-[48px] px-3 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5 transition-all',
-                            contentMode === 'sfw'
-                              ? 'bg-cyan-500/15 text-cyan-300 border-cyan-400/45 shadow-[0_0_12px_rgba(0,229,255,0.14)]'
-                              : 'bg-[#101620] text-[#C8CDD3]/70 border-[#C8CDD3]/15'
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsTopMenuOpen(false);
+                          onOpenSettings?.('persona');
+                        }}
+                        className="w-full min-h-[44px] px-3 rounded-xl bg-[#101620] border border-[#C8CDD3]/15 hover:border-[#C8CDD3]/35 text-xs flex items-center justify-between transition-colors"
+                      >
+                        <span className="flex items-center gap-2 text-[#C8CDD3]">
+                          {contentMode === 'mature' ? (
+                            <Flame className="w-3.5 h-3.5 text-rose-400" />
+                          ) : (
+                            <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
                           )}
-                        >
-                          <ShieldCheck className={cn('w-3.5 h-3.5', contentMode === 'sfw' ? 'text-cyan-400' : 'text-[#C8CDD3]/60')} />
-                          <span>SFW Mode</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            addDebugLog('ChatSelector:Tap', '[ChatSelector:Tap] Content mode button tapped -> mature');
-                            handleContentModeChange('mature');
-                          }}
-                          className={cn(
-                            'min-h-[48px] px-3 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5',
-                            contentMode === 'mature'
-                              ? 'bg-rose-500/20 text-rose-300 border-rose-500/45'
-                              : 'bg-[#101620] text-[#C8CDD3]/70 border-[#C8CDD3]/15'
-                          )}
-                        >
-                          <Flame className="w-3.5 h-3.5 text-rose-400" />
-                          <span>18+ Mature</span>
-                        </button>
-                      </div>
+                          <span>Content Mode</span>
+                        </span>
+                        <span className="font-semibold text-white">
+                          {contentMode === 'mature' ? '18+ Mature' : 'SFW Mode'}
+                        </span>
+                      </button>
 
                       <button
                         type="button"

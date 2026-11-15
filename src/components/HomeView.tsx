@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Mic, MessageSquare, Sparkles, Wifi, WifiOff, ArrowUpRight, Radio, Cpu } from 'lucide-react';
+import { Mic, MessageSquare, Sparkles, WifiOff, ArrowUpRight, Radio, Cpu } from 'lucide-react';
 import {
   IDENTITIES,
   UNIFIED_PERSONAS,
@@ -11,19 +11,19 @@ import {
   type PersonaId,
 } from '../lib/persona';
 import {
-  getActiveProviderId,
+  PROVIDER_METADATA,
   getProvidersConfig,
   getSelectedModelForProvider,
-  subscribeProviders,
 } from '../lib/providers';
-import { getStoredLiveModel, getStoredLiveCustomModel } from '../config/models';
-import { getLiveVoiceProvider, getLocalVoiceSettings } from '../lib/localVoiceEngine';
 import {
   OPENROUTER_DEFAULT_PAID_MODEL,
   getOpenRouterModelSettings,
   resolveEffectiveOpenRouterModel,
 } from '../lib/openRouterLive';
-import { useContentMode } from '../lib/contentModeStore';
+import {
+  useUnifiedSettings,
+  formatShortModelDisplayName,
+} from '../lib/settingsStore';
 import { useActiveIdentityAccent } from '../lib/themeStore';
 import { triggerHaptic } from '../lib/haptics';
 import { cn } from '../lib/utils';
@@ -34,79 +34,77 @@ interface HomeViewProps {
 
 export default function HomeView({ onNavigateTab }: HomeViewProps) {
   const { identity, accentHex, accentRgb, switchIdentity } = useActiveIdentityAccent();
-  const [contentMode] = useContentMode();
+  const unified = useUnifiedSettings();
+  const contentMode = unified.contentMode;
   const [personaId, setPersonaId] = useState<PersonaId>(() => getActivePersonaId());
-  const [activeModelLabel, setActiveModelLabel] = useState<string>('Gemini 3.5 Flash');
-  const [activeEngineLabel, setActiveEngineLabel] = useState<string>('Google Gemini');
-  const [isConnected, setIsConnected] = useState<boolean>(true);
+  const [serverKeyFlags, setServerKeyFlags] = useState<Record<string, boolean>>({});
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
   const swipeStartXRef = useRef<number | null>(null);
 
-  const refreshStatus = async () => {
-    setPersonaId(getActivePersonaId());
-    const liveProv = getLiveVoiceProvider();
-    const chatProv = getActiveProviderId();
-
-    let modelText = '';
-    let engineText = '';
-    let hasCreds = true;
-
-    try {
-      const cfg = await getProvidersConfig();
-      const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
-
-      if (liveProv === 'local') {
-        const localCfg = getLocalVoiceSettings();
-        modelText = `Local (${localCfg.llmPreset.toUpperCase()})`;
-        engineText = 'On-Phone Voice';
-        hasCreds = true;
-      } else if (liveProv === 'openrouter') {
-        const orSettings = getOpenRouterModelSettings();
-        const slug = resolveEffectiveOpenRouterModel(orSettings, undefined, contentMode);
-        modelText = slug.split('/').pop() || OPENROUTER_DEFAULT_PAID_MODEL.split('/').pop() || 'Dolphin 24B';
-        engineText = 'OpenRouter Live';
-        hasCreds = online && Boolean(getOpenRouterApiKey() || cfg?.providers?.openrouter?.hasKey);
-      } else {
-        const liveModel = getStoredLiveCustomModel().trim() || getStoredLiveModel();
-        const chatModel = getSelectedModelForProvider(chatProv);
-        modelText = chatModel ? chatModel.split('/').pop() || liveModel : liveModel;
-        engineText = cfg?.providers?.[chatProv]?.name || 'Google Gemini';
-        const provInfo = cfg?.providers?.[chatProv];
-        hasCreds = online && (chatProv === 'ollama' ? true : Boolean(provInfo?.hasKey || getOpenRouterApiKey()));
-      }
-      setIsConnected(hasCreds);
-    } catch {
-      const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
-      modelText = getStoredLiveModel();
-      engineText = 'OmniAgent Core';
-      setIsConnected(online);
-    }
-
-    setActiveModelLabel(modelText);
-    setActiveEngineLabel(engineText);
-  };
-
   useEffect(() => {
-    void refreshStatus();
-    const unsub = subscribeProviders(() => {
-      void refreshStatus();
-    });
-    const onFocusOrChange = () => void refreshStatus();
+    let active = true;
+    const syncStatus = () => {
+      setPersonaId(getActivePersonaId());
+      setIsOnline(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
+      getProvidersConfig()
+        .then((cfg) => {
+          if (!active) return;
+          const flags: Record<string, boolean> = {};
+          for (const [pid, info] of Object.entries(cfg.providers || {})) {
+            flags[pid] = Boolean(info?.hasKey);
+          }
+          setServerKeyFlags(flags);
+        })
+        .catch(() => {});
+    };
+
+    syncStatus();
     if (typeof window !== 'undefined') {
-      window.addEventListener('sierra-identity-changed', onFocusOrChange);
-      window.addEventListener('online', onFocusOrChange);
-      window.addEventListener('offline', onFocusOrChange);
-      window.addEventListener('focus', onFocusOrChange);
+      window.addEventListener('sierra-identity-changed', syncStatus);
+      window.addEventListener('online', syncStatus);
+      window.addEventListener('offline', syncStatus);
+      window.addEventListener('focus', syncStatus);
     }
     return () => {
-      unsub();
+      active = false;
       if (typeof window !== 'undefined') {
-        window.removeEventListener('sierra-identity-changed', onFocusOrChange);
-        window.removeEventListener('online', onFocusOrChange);
-        window.removeEventListener('offline', onFocusOrChange);
-        window.removeEventListener('focus', onFocusOrChange);
+        window.removeEventListener('sierra-identity-changed', syncStatus);
+        window.removeEventListener('online', syncStatus);
+        window.removeEventListener('offline', syncStatus);
+        window.removeEventListener('focus', syncStatus);
       }
     };
-  }, [identity, contentMode]);
+  }, [identity, unified]);
+
+  const chatProv = unified.chat.activeProvider || 'gemini';
+  const chatModel = getSelectedModelForProvider(chatProv);
+  const chatEngineName = PROVIDER_METADATA[chatProv]?.name || chatProv;
+  const liveProv = unified.live.provider;
+
+  let liveEngineShort = 'Gemini Live';
+  let liveModelDisplay = unified.live.geminiCustomModel.trim() || unified.live.geminiModel;
+  if (liveProv === 'local') {
+    liveEngineShort = 'On-Phone Voice';
+    liveModelDisplay = `Local (${unified.live.local.llmPreset.toUpperCase()})`;
+  } else if (liveProv === 'openrouter') {
+    liveEngineShort = 'OpenRouter Live';
+    const orSlug = resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), undefined, contentMode);
+    liveModelDisplay = formatShortModelDisplayName(orSlug || OPENROUTER_DEFAULT_PAID_MODEL);
+  } else {
+    liveModelDisplay = formatShortModelDisplayName(liveModelDisplay);
+  }
+
+  const activeEngineLabel = `${chatEngineName} · Live: ${liveEngineShort}`;
+  const activeModelLabel = `Chat: ${formatShortModelDisplayName(chatModel)} · Voice: ${liveModelDisplay}`;
+
+  const hasChatCreds =
+    chatProv === 'ollama' ||
+    Boolean(unified.keys[chatProv]) ||
+    (chatProv === 'openrouter' && Boolean(getOpenRouterApiKey())) ||
+    Boolean(serverKeyFlags[chatProv]);
+  const isConnected = isOnline && hasChatCreds;
 
   const identityObj = IDENTITIES[identity] || IDENTITIES.sierra;
   const personaObj = UNIFIED_PERSONAS[personaId] || UNIFIED_PERSONAS.classy;

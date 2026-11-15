@@ -183,8 +183,14 @@ import {
   saveOpenRouterModelSettings,
   formatOpenRouterFreeModelLabel,
   type OpenRouterModelDescriptor,
-  type OpenRouterModelSettings,
 } from '../lib/openRouterLive';
+import {
+  useUnifiedSettings,
+  updateUnifiedSettings,
+  getUnifiedSettings,
+  DEFAULT_UNIFIED_PROVIDERS,
+  formatShortModelDisplayName,
+} from '../lib/settingsStore';
 
 export type SettingsSectionId = 'live' | 'chat' | 'persona' | 'keys' | 'appearance' | 'integrations' | 'advanced';
 
@@ -195,20 +201,25 @@ interface SettingsProps {
 
 export default function SettingsView({ onNavigateToChat, initialSection = 'keys' }: SettingsProps) {
   const { accentHex, accentRgb, accents } = useActiveIdentityAccent();
+  const unified = useUnifiedSettings();
   const debugLogs = useDebugLogs();
   const [copiedLogs, setCopiedLogs] = useState(false);
   const [config, setConfig] = useState<ProvidersConfigResponse | null>(null);
-  const [selectedProviderId, setSelectedProviderId] = useState<string>('openrouter');
+  // Section 1 credential editor target (decoupled from active Chat provider in Section 2B)
+  const [keysProviderId, setKeysProviderId] = useState<string>(() => unified.chat.activeProvider || 'openrouter');
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
-  const [liveProvider, setLiveProviderState] = useState<LiveVoiceProviderId>(() => getLiveVoiceProvider());
-  const [openRouterSettings, setOpenRouterSettingsState] = useState<OpenRouterModelSettings>(() => getOpenRouterModelSettings());
   const [openRouterFreeModels, setOpenRouterFreeModels] = useState<OpenRouterModelDescriptor[]>([]);
-  const [bargeInSensitivity, setBargeInSensitivity] = useState<'low' | 'medium' | 'high'>(() => {
-    return (typeof localStorage !== 'undefined' && (localStorage.getItem('sierra_bargein_sensitivity') as any)) || 'medium';
-  });
   const [isLoading, setIsLoading] = useState(true);
 
-  // Sierra Content Mode & Directives State (Shared Store)
+  const activeChatProvider = unified.chat.activeProvider || 'gemini';
+  const liveProvider = unified.live.provider;
+  const openRouterSettings = getOpenRouterModelSettings();
+  const bargeInSensitivity = unified.live.bargeInSensitivity;
+  const liveVoiceModel = unified.live.geminiModel;
+  const liveVoiceCustomModel = unified.live.geminiCustomModel;
+  const thinkingLevel = unified.live.thinkingLevel;
+
+  // Sierra Content Mode & Directives State (Shared Unified Store)
   const [contentMode, setContentMode] = useContentMode();
   const [customDirectives, setCustomDirectives] = useState<string>(() => {
     return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
@@ -216,9 +227,6 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
 
   const handleContentModeSelect = (mode: ContentMode) => {
     setContentMode(mode);
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('sierra_content_mode', mode);
-    }
     toast.success(`Sierra content mode set to: ${CONTENT_MODES[mode].name}`);
   };
 
@@ -279,20 +287,13 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     reader.readAsDataURL ? reader.readAsText(file) : reader.readAsText(file);
   };
 
-  // Form fields for currently selected provider
-  const [formModel, setFormModel] = useState<string>('');
-  const [customModelInput, setCustomModelInput] = useState<string>(() => {
-    return getStoredTextCustomModel() || getStoredLiveCustomModel() || '';
-  });
-  const [liveVoiceModel, setLiveVoiceModelState] = useState<string>(() => getStoredLiveModel());
-  const [liveVoiceCustomModel, setLiveVoiceCustomModelState] = useState<string>(() => getStoredLiveCustomModel());
+  // Form fields for Section 1 credentials/endpoints (for keysProviderId)
   const [liveVoiceWsUrl, setLiveVoiceWsUrl] = useState<string>(() => {
-    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_voice_endpoint')) || DEFAULT_LIVE_WEBSOCKET_URL;
+    return unified.live.geminiWsUrl || DEFAULT_LIVE_WEBSOCKET_URL;
   });
   const [formKey, setFormKey] = useState<string>('');
   const [formUrl, setFormUrl] = useState<string>('');
   const [showKey, setShowKey] = useState<boolean>(false);
-  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(() => getGeminiThinkingLevel());
 
   // Device Control capabilities & permissions state
   const [deviceCaps, setDeviceCaps] = useState(() => getDeviceCapabilitiesConfig());
@@ -348,7 +349,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
   };
 
   // Unified OpenRouter API Key (single source of truth for OpenRouter Live, Chat & HeyGen TTS)
-  const [openRouterKey, setOpenRouterKey] = useState<string>(() => getOpenRouterApiKey());
+  const [openRouterKey, setOpenRouterKey] = useState<string>(() => unified.keys.openrouter || getOpenRouterApiKey());
   const [showOpenRouterKey, setShowOpenRouterKey] = useState<boolean>(false);
 
   const handleSaveOpenRouterKey = async () => {
@@ -358,7 +359,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
       providerId: 'openrouter',
       apiKey: cleaned || undefined,
     });
-    await loadConfig(selectedProviderId);
+    await loadConfig(keysProviderId);
     toast.success(
       cleaned
         ? `OpenRouter API key saved (ending in …${cleaned.slice(-4)})!`
@@ -372,10 +373,9 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
   const [chatSpeechEnabled, setChatSpeechEnabledState] = useState<boolean>(() => isChatSpeechEnabled());
   const [activeModalMode, setActiveModalMode] = useState<'persona' | 'live-voice' | 'chat-voice' | null>(null);
   const [voiceSettingsTick, setVoiceSettingsTick] = useState<number>(0);
-  const [audioOutputMode, setAudioOutputModeState] = useState<AudioOutputMode>(() => getAudioOutputMode());
+  const audioOutputMode = unified.live.audioOutputMode;
   const handleSaveAudioOutputMode = (mode: AudioOutputMode) => {
     setAudioOutputMode(mode);
-    setAudioOutputModeState(mode);
     toast.success(`Audio output set to ${mode === 'headphones' ? 'Headphones' : 'Speaker'}`);
   };
 
@@ -404,10 +404,6 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     getDevicePermissionsStatus()
       .then((res) => setDevicePerms(res))
       .catch(() => {});
-    const onLiveModelUpdated = () => {
-      setLiveVoiceModelState(getStoredLiveModel());
-      setLiveVoiceCustomModelState(getStoredLiveCustomModel());
-    };
     const onDeviceCapsUpdated = () => {
       setDeviceCaps(getDeviceCapabilitiesConfig());
     };
@@ -417,14 +413,9 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     const onOpenRouterKeyUpdated = () => {
       setOpenRouterKey(getOpenRouterApiKey());
     };
-    const onOpenRouterSettingsUpdated = () => {
-      setOpenRouterSettingsState(getOpenRouterModelSettings());
-    };
-    window.addEventListener('sierra_live_model_updated', onLiveModelUpdated as EventListener);
     window.addEventListener('sierra_device_capabilities_updated', onDeviceCapsUpdated as EventListener);
     window.addEventListener('sierra_email_accounts_updated', onEmailAccountsUpdated as EventListener);
     window.addEventListener('sierra_openrouter_key_updated', onOpenRouterKeyUpdated as EventListener);
-    window.addEventListener('sierra_openrouter_settings_updated', onOpenRouterSettingsUpdated as EventListener);
 
     let oauthListenerHandle: { remove: () => Promise<void> } | null = null;
     const emailPlugin = getSierraEmailPlugin();
@@ -476,11 +467,9 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
       })
       .catch(() => {});
     return () => {
-      window.removeEventListener('sierra_live_model_updated', onLiveModelUpdated as EventListener);
       window.removeEventListener('sierra_device_capabilities_updated', onDeviceCapsUpdated as EventListener);
       window.removeEventListener('sierra_email_accounts_updated', onEmailAccountsUpdated as EventListener);
       window.removeEventListener('sierra_openrouter_key_updated', onOpenRouterKeyUpdated as EventListener);
-      window.removeEventListener('sierra_openrouter_settings_updated', onOpenRouterSettingsUpdated as EventListener);
       if (oauthListenerHandle) {
         oauthListenerHandle.remove().catch(() => {});
       }
@@ -583,15 +572,13 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
   // Save status
   const [isSaving, setIsSaving] = useState(false);
 
-  const loadConfig = async (preferredProviderId?: string) => {
+  const loadConfig = async (preferredKeysProviderId?: string) => {
     setIsLoading(true);
     try {
       const data = await getProvidersConfig();
       setConfig(data);
-      if (preferredProviderId) {
-        setSelectedProviderId(preferredProviderId);
-      } else {
-        setSelectedProviderId((prev) => prev || data.activeProvider || 'gemini');
+      if (preferredKeysProviderId) {
+        setKeysProviderId(preferredKeysProviderId);
       }
     } catch (err: any) {
       console.error('Failed to load settings:', err);
@@ -630,65 +617,77 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     }
   };
 
-  // Update form inputs automatically when selected provider changes
+  // Sync Section 1 URL/key inputs when keysProviderId changes
   useEffect(() => {
-    if (!config || !selectedProviderId) return;
-    const provider = config.providers[selectedProviderId];
-    if (provider) {
-      if (selectedProviderId === 'openrouter') {
-        const latestOr = getOpenRouterModelSettings();
-        setFormModel(latestOr.selectedModel || OPENROUTER_DEFAULT_PAID_MODEL);
-        setCustomModelInput(latestOr.customModelSlug || '');
-      } else {
-        const meta = PROVIDER_METADATA[selectedProviderId];
-        const isPreset = meta?.models.some((m) => m.id === provider.selectedModel);
+    if (!keysProviderId) return;
+    const storedEntry = unified.chat.providers[keysProviderId];
+    const meta = PROVIDER_METADATA[keysProviderId];
+    setFormUrl(storedEntry?.baseUrl || config?.providers[keysProviderId]?.baseUrl || meta?.defaultUrl || '');
+    setFormKey(''); // Keep blank to avoid exposing credentials in password input
+    setTestResult(null);
+    setShowKey(false);
+  }, [keysProviderId, config]);
 
-        if (isPreset) {
-          setFormModel(provider.selectedModel);
-          setCustomModelInput(provider.customModel || '');
-        } else if (provider.selectedModel && provider.selectedModel !== 'custom-model' && provider.selectedModel !== 'custom-ollama') {
-          // Saved model is a custom model ID
-          setFormModel(
-            selectedProviderId === 'custom' ? 'custom-model' :
-            selectedProviderId === 'ollama' ? 'custom-ollama' :
-            'custom-model'
-          );
-          setCustomModelInput(provider.selectedModel);
-        } else {
-          setFormModel(meta?.models[0]?.id || '');
-          setCustomModelInput(provider.customModel || '');
-        }
-      }
+  const activeChatEntry = unified.chat.providers[activeChatProvider] || DEFAULT_UNIFIED_PROVIDERS[activeChatProvider] || {
+    selectedModel: PROVIDER_METADATA[activeChatProvider]?.models[0]?.id || '',
+    customModel: '',
+    baseUrl: PROVIDER_METADATA[activeChatProvider]?.defaultUrl || '',
+  };
+  const activeChatModelValue =
+    activeChatEntry.customModel?.trim() ||
+    activeChatEntry.selectedModel?.trim() ||
+    PROVIDER_METADATA[activeChatProvider]?.models[0]?.id ||
+    '';
+  const activeChatMeta = PROVIDER_METADATA[activeChatProvider];
 
-      const meta = PROVIDER_METADATA[selectedProviderId];
-      setFormUrl(provider.baseUrl || meta?.defaultUrl || '');
-      if (selectedProviderId === 'gemini') {
-        setThinkingLevel(provider.thinkingLevel ? parseThinkingLevel(provider.thinkingLevel) : getGeminiThinkingLevel());
-      }
-      setFormKey(''); // Keep blank to avoid exposing credentials
-      setTestResult(null);
-      setShowKey(false);
+  const handleChatProviderChange = async (nextProviderId: string) => {
+    setIsSaving(true);
+    try {
+      await saveProviderConfig({ activeProvider: nextProviderId });
+      await loadConfig();
+      toast.success(`Active Chat provider set to ${PROVIDER_METADATA[nextProviderId]?.name || nextProviderId}`);
+    } catch (err: any) {
+      toast.error(`Failed to switch Chat provider: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsSaving(false);
     }
-  }, [selectedProviderId, config]);
+  };
+
+  const handleChatModelChange = async (nextModelId: string) => {
+    setIsSaving(true);
+    try {
+      await saveProviderConfig({
+        activeProvider: activeChatProvider,
+        providerId: activeChatProvider,
+        model: nextModelId,
+        customModel: '',
+      });
+      await loadConfig();
+      toast.success(`Chat model set to ${formatShortModelDisplayName(nextModelId)}`);
+    } catch (err: any) {
+      toast.error(`Failed to update Chat model: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
 
   const handleTestConnection = async () => {
     setIsTesting(true);
     setTestResult(null);
 
-    const trimmedCustom = customModelInput.trim();
-    let modelToUse: string;
-    if (trimmedCustom) {
-      modelToUse = trimmedCustom;
-    } else if (formModel && formModel !== 'custom-model' && formModel !== 'custom-ollama') {
-      modelToUse = formModel;
-    } else {
-      modelToUse = PROVIDER_METADATA[selectedProviderId]?.models[0]?.id || '';
-    }
+    const targetEntry = unified.chat.providers[keysProviderId];
+    const modelToUse =
+      keysProviderId === 'gemini' && liveProvider === 'gemini'
+        ? (liveVoiceCustomModel.trim() || liveVoiceModel || targetEntry?.selectedModel || DEFAULT_TEXT_MODEL)
+        : (targetEntry?.customModel?.trim() ||
+          targetEntry?.selectedModel ||
+          PROVIDER_METADATA[keysProviderId]?.models[0]?.id ||
+          '');
 
     try {
-      const isExtendedThinking = selectedProviderId === 'gemini' && isGeminiLiveExtendedThinkingModel(modelToUse);
+      const isExtendedThinking = keysProviderId === 'gemini' && isGeminiLiveExtendedThinkingModel(modelToUse);
       const result = await testProviderConnection({
-        providerId: selectedProviderId,
+        providerId: keysProviderId,
         apiKey: formKey.trim() || undefined,
         model: modelToUse || undefined,
         baseUrl: formUrl.trim() || undefined,
@@ -698,7 +697,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
 
       setTestResult(result);
       if (result.success) {
-        toast.success(`Connected to ${PROVIDER_METADATA[selectedProviderId]?.name}!`);
+        toast.success(`Connected to ${PROVIDER_METADATA[keysProviderId]?.name}!`);
       } else {
         toast.error(`Connection failed: ${result.error}`);
       }
@@ -713,72 +712,67 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     }
   };
 
-  const handleSaveAndActivate = async (setAsActive: boolean = true) => {
+  const handleSaveKeyAndEndpoint = async () => {
     setIsSaving(true);
     try {
-      const trimmedCustom = customModelInput.trim();
-      let modelToUse: string;
-      if (trimmedCustom) {
-        modelToUse = trimmedCustom;
-      } else if (formModel && formModel !== 'custom-model' && formModel !== 'custom-ollama') {
-        modelToUse = formModel;
-      } else {
-        modelToUse = PROVIDER_METADATA[selectedProviderId]?.models[0]?.id || '';
-      }
-
-      const isExtendedThinking = selectedProviderId === 'gemini' && isGeminiLiveExtendedThinkingModel(modelToUse);
-      if (selectedProviderId === 'gemini') {
-        if (isExtendedThinking) {
-          setGeminiThinkingLevel(thinkingLevel);
-        }
-        if (typeof localStorage !== 'undefined') {
-          localStorage.setItem('sierra_live_voice_endpoint', liveVoiceWsUrl.trim() || DEFAULT_LIVE_WEBSOCKET_URL);
-          if (isGeminiLiveModel(modelToUse)) {
-            setStoredLiveModel(formModel && isGeminiLiveModel(formModel) ? formModel : modelToUse);
-            setStoredLiveCustomModel(trimmedCustom);
-            setLiveVoiceModelState(getStoredLiveModel());
-            setLiveVoiceCustomModelState(trimmedCustom);
-          } else {
-            setStoredTextCustomModel(trimmedCustom);
-          }
-        }
-      }
-
-      const effectiveOrInputKey =
-        selectedProviderId === 'openrouter'
-          ? normalizeOpenRouterApiKey(formKey.trim() || openRouterKey)
-          : '';
-      if (selectedProviderId === 'openrouter' && effectiveOrInputKey && effectiveOrInputKey !== getOpenRouterApiKey()) {
-        const cleanedOr = setOpenRouterApiKey(effectiveOrInputKey);
-        setOpenRouterKey(cleanedOr);
+      if (keysProviderId === 'gemini') {
+        const cleanWs = liveVoiceWsUrl.trim() || DEFAULT_LIVE_WEBSOCKET_URL;
+        setLiveVoiceWsUrl(cleanWs);
+        updateUnifiedSettings((draft) => {
+          draft.live.geminiWsUrl = cleanWs;
+          return draft;
+        }, ['omni_providers_updated']);
       }
 
       await saveProviderConfig({
-        activeProvider: setAsActive ? selectedProviderId : undefined,
-        providerId: selectedProviderId,
-        apiKey: (selectedProviderId === 'openrouter' ? effectiveOrInputKey : formKey.trim()) || undefined,
-        model: modelToUse || undefined,
-        customModel: selectedProviderId === 'openrouter' ? trimmedCustom : trimmedCustom || undefined,
+        providerId: keysProviderId,
+        apiKey: formKey.trim() || undefined,
         baseUrl: formUrl.trim() || undefined,
-        thinkingLevel: isExtendedThinking ? thinkingLevel : undefined,
       });
 
-      await loadConfig(selectedProviderId);
-      toast.success(
-        setAsActive 
-          ? `${PROVIDER_METADATA[selectedProviderId]?.name} set as active AI provider!` 
-          : `Settings saved for ${PROVIDER_METADATA[selectedProviderId]?.name}`
-      );
+      setFormKey('');
+      await loadConfig(keysProviderId);
+      toast.success(`Credentials & endpoint saved for ${PROVIDER_METADATA[keysProviderId]?.name}`);
     } catch (err: any) {
-      toast.error(`Failed to save settings: ${err.message}`);
+      toast.error(`Failed to save credentials: ${err?.message || 'Unknown error'}`);
     } finally {
       setIsSaving(false);
     }
   };
 
-  const currentProvider = config?.providers[selectedProviderId];
-  const metadata = PROVIDER_METADATA[selectedProviderId];
-  const activeProvider = config?.providers[config.activeProvider];
+  const handleSaveChatConfig = async (setAsActive: boolean = true) => {
+    setIsSaving(true);
+    try {
+      await saveProviderConfig({
+        activeProvider: setAsActive ? activeChatProvider : undefined,
+        providerId: activeChatProvider,
+        model: activeChatModelValue || undefined,
+        customModel: activeChatEntry.customModel?.trim() || undefined,
+      });
+      await loadConfig();
+      toast.success(
+        setAsActive
+          ? `${PROVIDER_METADATA[activeChatProvider]?.name} set as active AI provider!`
+          : `Chat configuration saved for ${PROVIDER_METADATA[activeChatProvider]?.name}`
+      );
+    } catch (err: any) {
+      toast.error(`Failed to save Chat settings: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const keysProviderMeta = PROVIDER_METADATA[keysProviderId];
+  const keysHasSavedKey = Boolean(
+    unified.keys[keysProviderId] ||
+      (keysProviderId === 'openrouter' && getOpenRouterApiKey()) ||
+      config?.providers[keysProviderId]?.hasKey
+  );
+  const activeEngineHasSavedKey =
+    activeChatProvider === 'ollama' ||
+    Boolean(unified.keys[activeChatProvider]) ||
+    (activeChatProvider === 'openrouter' && Boolean(getOpenRouterApiKey())) ||
+    Boolean(config?.providers[activeChatProvider]?.hasKey);
 
   return (
     <div className="flex-1 flex flex-col h-full min-h-0 bg-[#0A0E14] overflow-hidden">
@@ -813,21 +807,23 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
             </div>
           </div>
 
-          {/* Current Active Provider Status Badge */}
-          {config && (
-            <div className="flex items-center gap-3 sci-card bg-[#0F1520]/90 border border-[#C8CDD3]/15 rounded-xl px-4 py-2.5">
-              <div
-                className="w-2.5 h-2.5 rounded-full animate-pulse"
-                style={{ backgroundColor: accentHex, boxShadow: `0 0 8px ${accentHex}` }}
-              />
-              <div className="text-left">
-                <div className="text-[10px] uppercase font-bold text-[#C8CDD3]/60 tracking-wider">Active Engine</div>
-                <div className="text-xs font-semibold text-white">
-                  {activeProvider?.name || 'Google Gemini'} •{' '}
-                  <span style={{ color: accentHex }}>{activeProvider?.selectedModel}</span>
-                </div>
+          {/* Current Active Provider Status Badge (driven directly from Unified Store) */}
+          <div className="flex items-center gap-3 sci-card bg-[#0F1520]/90 border border-[#C8CDD3]/15 rounded-xl px-4 py-2.5">
+            <div
+              className="w-2.5 h-2.5 rounded-full animate-pulse"
+              style={{
+                backgroundColor: activeEngineHasSavedKey ? accentHex : '#f59e0b',
+                boxShadow: `0 0 8px ${activeEngineHasSavedKey ? accentHex : '#f59e0b'}`,
+              }}
+            />
+            <div className="text-left">
+              <div className="text-[10px] uppercase font-bold text-[#C8CDD3]/60 tracking-wider">Active Chat Engine</div>
+              <div className="text-xs font-semibold text-white">
+                {activeChatMeta?.name || activeChatProvider} •{' '}
+                <span style={{ color: accentHex }}>{formatShortModelDisplayName(activeChatModelValue)}</span>
               </div>
-              {onNavigateToChat && (
+            </div>
+            {onNavigateToChat && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -838,7 +834,6 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                 </Button>
               )}
             </div>
-          )}
         </div>
 
         {/* Unified Reorganized 5-Section Navigation Bar */}
@@ -927,7 +922,6 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       value={liveProvider}
                       onChange={(e) => {
                         const next = setLiveVoiceProvider(e.target.value as LiveVoiceProviderId);
-                        setLiveProviderState(next);
                         toast.success(`Live provider set to ${next}`);
                       }}
                       className="w-full bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl h-10 px-3 text-xs"
@@ -946,14 +940,13 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       <Select
                         value={liveVoiceModel}
                         onValueChange={(val) => {
-                          setLiveVoiceModelState(val);
                           setStoredLiveModel(val);
                           toast.success(`Live voice model set to ${val}`);
                         }}
                       >
                         <SelectTrigger
                           data-testid="settings-live-voice-model-trigger"
-                          className="w-full bg-zinc-950 border-zinc-800 text-zinc-100 rounded-xl h-10 text-xs"
+                          className="w-full bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl h-10 text-xs"
                         >
                           <SelectValue placeholder="Select Live model" />
                         </SelectTrigger>
@@ -984,13 +977,12 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         value={openRouterSettings.selectedModel}
                         onChange={(e) => {
                           const nextSlug = e.target.value;
-                          const updated = saveOpenRouterModelSettings({
+                          saveOpenRouterModelSettings({
                             selectedModel: nextSlug,
                             customSlug: '',
                             customModelSlug: '',
                             tryFreeFirst: nextSlug.endsWith(':free') ? false : openRouterSettings.tryFreeFirst,
                           });
-                          setOpenRouterSettingsState(updated);
                           toast.success(`OpenRouter Live model set to ${nextSlug}`);
                         }}
                         className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 px-3 text-xs"
@@ -1011,10 +1003,9 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           checked={contentMode === 'mature' ? false : openRouterSettings.tryFreeFirst}
                           disabled={contentMode === 'mature'}
                           onChange={(e) => {
-                            const updated = saveOpenRouterModelSettings({
+                            saveOpenRouterModelSettings({
                               tryFreeFirst: e.target.checked,
                             });
-                            setOpenRouterSettingsState(updated);
                           }}
                           className="rounded border-[#C8CDD3]/30 bg-[#0A0E14] accent-cyan-400 disabled:opacity-50"
                         />
@@ -1035,7 +1026,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                 </div>
 
                 {/* Thinking Level (Exclusively for Gemini 3.8 Live Extended Thinking) */}
-                {isGeminiLiveExtendedThinkingModel(liveVoiceCustomModel.trim() || liveVoiceModel || customModelInput.trim() || formModel) && (
+                {isGeminiLiveExtendedThinkingModel(liveVoiceCustomModel.trim() || liveVoiceModel) && (
                   <div className="space-y-2 pt-2 border-t border-[#C8CDD3]/15">
                     <label
                       htmlFor="thinking-level-select"
@@ -1050,7 +1041,6 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       value={thinkingLevel}
                       onChange={(e) => {
                         const validated = validateThinkingLevel(e.target.value);
-                        setThinkingLevel(validated);
                         setGeminiThinkingLevel(validated);
                       }}
                       className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
@@ -1139,10 +1129,10 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         key={sens}
                         type="button"
                         onClick={() => {
-                          setBargeInSensitivity(sens);
-                          if (typeof localStorage !== 'undefined') {
-                            localStorage.setItem('sierra_bargein_sensitivity', sens);
-                          }
+                          updateUnifiedSettings((draft) => {
+                            draft.live.bargeInSensitivity = sens;
+                            return draft;
+                          });
                         }}
                         style={
                           bargeInSensitivity === sens
@@ -1200,13 +1190,13 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     </label>
                     <select
                       data-testid="settings-chat-provider-select"
-                      value={selectedProviderId}
-                      onChange={(e) => setSelectedProviderId(e.target.value)}
+                      value={activeChatProvider}
+                      onChange={(e) => void handleChatProviderChange(e.target.value)}
                       className="w-full bg-zinc-950 border border-zinc-800 text-white rounded-xl h-10 px-3 text-xs"
                     >
                       {Object.entries(PROVIDER_METADATA).map(([id, meta]) => (
                         <option key={id} value={id}>
-                          {meta.name} {config?.activeProvider === id ? '(Active)' : ''}
+                          {meta.name} {activeChatProvider === id ? '(Active)' : ''}
                         </option>
                       ))}
                     </select>
@@ -1216,77 +1206,68 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
                       Chat Model
                     </label>
-                    {selectedProviderId === 'openrouter' ? (
-                      <div className="space-y-2">
+                    {activeChatProvider === 'openrouter' ? (
+                      <div className="space-y-1.5">
                         <select
                           data-testid="settings-openrouter-chat-model-select"
-                          value={openRouterSettings.selectedModel}
-                          onChange={(e) => {
-                            const nextSlug = e.target.value;
-                            setFormModel(nextSlug);
-                            setCustomModelInput('');
-                            const updated = saveOpenRouterModelSettings({
-                              selectedModel: nextSlug,
-                              customSlug: '',
-                              customModelSlug: '',
-                              tryFreeFirst: nextSlug.endsWith(':free') ? false : openRouterSettings.tryFreeFirst,
-                            });
-                            setOpenRouterSettingsState(updated);
-                          }}
+                          value={activeChatModelValue}
+                          onChange={(e) => void handleChatModelChange(e.target.value)}
                           className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs"
                         >
                           <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
                             Dolphin Mistral 24B Venice (Paid Default)
                           </option>
-                          {metadata?.models
+                          {activeChatMeta?.models
                             .filter((m) => m.id !== OPENROUTER_DEFAULT_PAID_MODEL && m.id !== 'custom-model')
                             .map((m) => (
                               <option key={m.id} value={m.id}>
                                 {m.id.endsWith(':free') ? formatOpenRouterFreeModelLabel(m.name) : m.name}
                               </option>
                             ))}
-                          {openRouterFreeModels.map((fm) => (
-                            <option key={fm.id} value={fm.id}>
-                              {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
-                            </option>
-                          ))}
+                          {openRouterFreeModels
+                            .filter((fm) => !activeChatMeta?.models.some((m) => m.id === fm.id))
+                            .map((fm) => (
+                              <option key={fm.id} value={fm.id}>
+                                {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
+                              </option>
+                            ))}
+                          {activeChatEntry.customModel?.trim() &&
+                            !activeChatMeta?.models.some((m) => m.id === activeChatEntry.customModel) &&
+                            !openRouterFreeModels.some((fm) => fm.id === activeChatEntry.customModel) && (
+                              <option value={activeChatEntry.customModel}>
+                                {activeChatEntry.customModel} (Custom)
+                              </option>
+                            )}
                         </select>
-                        <label className="inline-flex items-center gap-1.5 text-[11px] text-[#C8CDD3]/80 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            data-testid="settings-openrouter-chat-try-free-toggle"
-                            checked={contentMode === 'mature' ? false : openRouterSettings.tryFreeFirst}
-                            disabled={contentMode === 'mature'}
-                            onChange={(e) => {
-                              const updated = saveOpenRouterModelSettings({
-                                tryFreeFirst: e.target.checked,
-                              });
-                              setOpenRouterSettingsState(updated);
-                            }}
-                            className="rounded border-[#C8CDD3]/30 bg-[#0A0E14] accent-cyan-400 disabled:opacity-50"
-                          />
-                          <span>
-                            {contentMode === 'mature'
-                              ? 'Try free first (disabled in 18+ Mature mode)'
-                              : 'Try free first (auto-falls back to paid default on 429/error)'}
-                          </span>
-                        </label>
+                        <p className="text-[10.5px] text-[#C8CDD3]/65">
+                          Applies immediately to every Text Chat message. Falls back to Dolphin 24B only on API errors.
+                        </p>
                       </div>
                     ) : (
-                      <Select value={formModel} onValueChange={setFormModel}>
-                        <SelectTrigger className="w-full bg-[#0A0E14] border-[#C8CDD3]/20 text-white rounded-xl h-10 text-xs">
+                      <Select value={activeChatModelValue} onValueChange={(val) => void handleChatModelChange(val)}>
+                        <SelectTrigger
+                          data-testid="settings-chat-model-select-trigger"
+                          className="w-full bg-[#0A0E14] border-[#C8CDD3]/20 text-white rounded-xl h-10 text-xs"
+                        >
                           <SelectValue placeholder="Select model" />
                         </SelectTrigger>
                         <SelectContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100">
-                          {metadata?.models.map((m) => {
-                            const supportsTools =
-                              selectedProviderId !== 'gemini' || doesModelSupportFunctionCalling(m.id, 'gemini');
-                            return (
-                              <SelectItem key={m.id} value={m.id}>
-                                {m.name}{!supportsTools ? ' — no tool support' : ''}
-                              </SelectItem>
-                            );
-                          })}
+                          {activeChatMeta?.models
+                            .filter((m) => m.id !== 'custom-model' && m.id !== 'custom-ollama' && !isGeminiLiveModel(m.id))
+                            .map((m) => {
+                              const supportsTools =
+                                activeChatProvider !== 'gemini' || doesModelSupportFunctionCalling(m.id, 'gemini');
+                              return (
+                                <SelectItem key={m.id} value={m.id}>
+                                  {m.name}{!supportsTools ? ' — no tool support' : ''}
+                                </SelectItem>
+                              );
+                            })}
+                          {activeChatEntry.customModel?.trim() && (
+                            <SelectItem value={activeChatEntry.customModel.trim()}>
+                              {activeChatEntry.customModel.trim()} (Custom)
+                            </SelectItem>
+                          )}
                         </SelectContent>
                       </Select>
                     )}
@@ -1296,7 +1277,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                 <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#C8CDD3]/15">
                   <Button
                     variant="outline"
-                    onClick={() => handleSaveAndActivate(false)}
+                    onClick={() => void handleSaveChatConfig(false)}
                     disabled={isSaving}
                     className="min-h-[44px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-[#C8CDD3] hover:text-white px-4 rounded-xl text-xs"
                   >
@@ -1304,7 +1285,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   </Button>
                   <Button
                     data-testid="settings-set-active-chat-provider-btn"
-                    onClick={() => handleSaveAndActivate(true)}
+                    onClick={() => void handleSaveChatConfig(true)}
                     disabled={isSaving}
                     style={{ backgroundColor: accentHex, color: '#05080D' }}
                     className="min-h-[44px] font-bold px-4 rounded-xl text-xs gap-1.5 hover:opacity-90"
@@ -1635,8 +1616,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                     </label>
                     <select
                       data-testid="settings-keys-provider-select"
-                      value={selectedProviderId}
-                      onChange={(e) => setSelectedProviderId(e.target.value)}
+                      value={keysProviderId}
+                      onChange={(e) => setKeysProviderId(e.target.value)}
                       className="bg-[#0F1520] border border-[#C8CDD3]/20 text-white rounded-lg h-9 px-2.5 text-xs"
                     >
                       {Object.entries(PROVIDER_METADATA).map(([id, meta]) => (
@@ -1648,13 +1629,13 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   </div>
 
                   {/* API Key input for non-OpenRouter providers (since OpenRouter key is above) */}
-                  {selectedProviderId !== 'openrouter' && (
+                  {keysProviderId !== 'openrouter' && (
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
                         <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
-                          {metadata?.name} API Key {metadata?.needsKey ? '(Required)' : '(Optional)'}
+                          {keysProviderMeta?.name} API Key {keysProviderMeta?.needsKey ? '(Required)' : '(Optional)'}
                         </label>
-                        {currentProvider?.hasKey && (
+                        {keysHasSavedKey && (
                           <span className="text-[10px] text-emerald-400 flex items-center gap-1">
                             <ShieldCheck className="w-3 h-3" /> Configured
                           </span>
@@ -1667,9 +1648,9 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                           value={formKey}
                           onChange={(e) => setFormKey(e.target.value)}
                           placeholder={
-                            currentProvider?.hasKey
+                            keysHasSavedKey
                               ? '•••••••••••••••••••••••• (Leave blank to keep saved key)'
-                              : `Enter ${metadata?.name || ''} API key...`
+                              : `Enter ${keysProviderMeta?.name || ''} API key...`
                           }
                           className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-11 pr-10 font-mono text-xs"
                         />
@@ -1685,7 +1666,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   )}
 
                   {/* Show Gemini Live WebSocket Endpoint URL ONLY when Gemini Live / Gemini is selected */}
-                  {(liveProvider === 'gemini' || selectedProviderId === 'gemini') && (
+                  {(liveProvider === 'gemini' || keysProviderId === 'gemini') && (
                     <div className="space-y-1.5" data-testid="settings-gemini-ws-url-field">
                       <div className="flex items-center justify-between">
                         <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
@@ -1709,19 +1690,19 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                   )}
 
                   {/* Show API Base URL ONLY when custom/Ollama/OpenAI/Anthropic is selected */}
-                  {(selectedProviderId === 'ollama' ||
-                    selectedProviderId === 'custom' ||
-                    selectedProviderId === 'openai' ||
-                    selectedProviderId === 'anthropic') &&
-                    metadata?.defaultUrl && (
+                  {(keysProviderId === 'ollama' ||
+                    keysProviderId === 'custom' ||
+                    keysProviderId === 'openai' ||
+                    keysProviderId === 'anthropic') &&
+                    keysProviderMeta?.defaultUrl && (
                       <div className="space-y-1.5" data-testid="settings-provider-base-url-field">
                         <div className="flex items-center justify-between">
                           <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
-                            {metadata.name} API Base URL / Endpoint
+                            {keysProviderMeta.name} API Base URL / Endpoint
                           </label>
                           <button
                             type="button"
-                            onClick={() => setFormUrl(metadata.defaultUrl || '')}
+                            onClick={() => setFormUrl(keysProviderMeta.defaultUrl || '')}
                             className="text-[10px] text-cyan-400 hover:underline"
                           >
                             Reset to default
@@ -1730,7 +1711,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                         <Input
                           value={formUrl}
                           onChange={(e) => setFormUrl(e.target.value)}
-                          placeholder={metadata.urlPlaceholder}
+                          placeholder={keysProviderMeta.urlPlaceholder}
                           className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 font-mono text-xs"
                         />
                       </div>
@@ -1765,7 +1746,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       Test Connection
                     </Button>
                     <Button
-                      onClick={() => handleSaveAndActivate(false)}
+                      onClick={() => void handleSaveKeyAndEndpoint()}
                       disabled={isSaving}
                       style={{ backgroundColor: accentHex, color: '#05080D' }}
                       className="min-h-[44px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
@@ -1939,11 +1920,10 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       placeholder="e.g. nousresearch/hermes-3-llama-3.1-70b"
                       value={openRouterSettings.customModelSlug}
                       onChange={(e) => {
-                        const updated = saveOpenRouterModelSettings({
+                        saveOpenRouterModelSettings({
                           customSlug: e.target.value,
                           customModelSlug: e.target.value,
                         });
-                        setOpenRouterSettingsState(updated);
                       }}
                       className="bg-[#0A0E14] border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 text-xs font-mono"
                     />
@@ -1957,22 +1937,25 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
                       placeholder={DEFAULT_LIVE_MODEL}
                       value={liveVoiceCustomModel}
                       onChange={(e) => {
-                        const val = e.target.value;
-                        setLiveVoiceCustomModelState(val);
-                        setStoredLiveCustomModel(val);
+                        setStoredLiveCustomModel(e.target.value);
                       }}
                       className="bg-[#0A0E14] border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 text-xs font-mono"
                     />
                   </div>
                   <div>
                     <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
-                      Chat Provider Custom Model ID
+                      Chat Provider Custom Model ID ({activeChatMeta?.name || activeChatProvider})
                     </label>
                     <Input
                       data-testid="settings-chat-custom-model-input"
                       placeholder="Optional custom model ID"
-                      value={customModelInput}
-                      onChange={(e) => setCustomModelInput(e.target.value)}
+                      value={activeChatEntry.customModel || ''}
+                      onChange={(e) => {
+                        void saveProviderConfig({
+                          providerId: activeChatProvider,
+                          customModel: e.target.value,
+                        });
+                      }}
                       className="bg-[#0A0E14] border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 text-xs font-mono"
                     />
                   </div>

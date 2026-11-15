@@ -9,9 +9,9 @@ import {
   resolveOpenRouterApiKeyWithSource,
 } from './persona';
 import { getContentMode } from './contentModeStore';
-import { syncNonSecretStateToNative } from '../config/models';
 import { LocalSentenceSplitter } from './localVoiceEngine';
 import { addDebugLog } from './debugLogStore';
+import { getUnifiedSettings, updateUnifiedSettings } from './settingsStore';
 
 export const OPENROUTER_DEFAULT_PAID_MODEL =
   'cognitivecomputations/dolphin-mistral-24b-venice-edition';
@@ -183,33 +183,16 @@ export function getCachedOpenRouterFreeModels(): OpenRouterModelOption[] {
 }
 
 export function getOpenRouterModelSettings(): OpenRouterModelSettings {
-  if (typeof localStorage === 'undefined') {
-    return { ...DEFAULT_OPENROUTER_MODEL_SETTINGS };
-  }
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_OPENROUTER_MODEL_SETTINGS);
-    if (!raw) return { ...DEFAULT_OPENROUTER_MODEL_SETTINGS };
-    const parsed = JSON.parse(raw) as Partial<OpenRouterModelSettings>;
-    const slug =
-      typeof parsed.customSlug === 'string' && parsed.customSlug.trim()
-        ? parsed.customSlug.trim()
-        : typeof parsed.customModelSlug === 'string'
-          ? parsed.customModelSlug.trim()
-          : '';
-    return {
-      selectedModel:
-        typeof parsed.selectedModel === 'string' && parsed.selectedModel.trim()
-          ? parsed.selectedModel.trim()
-          : OPENROUTER_DEFAULT_PAID_MODEL,
-      customSlug: slug,
-      customModelSlug: slug,
-      tryFreeFirst: parsed.tryFreeFirst === true,
-      lastErrorText: typeof parsed.lastErrorText === 'string' ? parsed.lastErrorText : '',
-      lastErrorModel: typeof parsed.lastErrorModel === 'string' ? parsed.lastErrorModel : '',
-    };
-  } catch {
-    return { ...DEFAULT_OPENROUTER_MODEL_SETTINGS };
-  }
+  const live = getUnifiedSettings().live;
+  const slug = (live.openRouterCustomSlug || '').trim();
+  return {
+    selectedModel: (live.openRouterModel || '').trim() || OPENROUTER_DEFAULT_PAID_MODEL,
+    customSlug: slug,
+    customModelSlug: slug,
+    tryFreeFirst: live.openRouterTryFreeFirst === true,
+    lastErrorText: live.openRouterLastErrorText || '',
+    lastErrorModel: live.openRouterLastErrorModel || '',
+  };
 }
 
 export function saveOpenRouterModelSettings(
@@ -232,20 +215,17 @@ export function saveOpenRouterModelSettings(
     customSlug: nextSlug,
     customModelSlug: nextSlug,
   };
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const serialized = JSON.stringify(updated);
-      localStorage.setItem(STORAGE_KEY_OPENROUTER_MODEL_SETTINGS, serialized);
-      void syncNonSecretStateToNative(STORAGE_KEY_OPENROUTER_MODEL_SETTINGS, serialized);
-    } catch {}
-  }
-  if (typeof window !== 'undefined') {
-    try {
-      window.dispatchEvent(
-        new CustomEvent('sierra_openrouter_settings_updated', { detail: updated }),
-      );
-    } catch {}
-  }
+  updateUnifiedSettings(
+    (draft) => {
+      draft.live.openRouterModel = updated.selectedModel;
+      draft.live.openRouterCustomSlug = updated.customSlug;
+      draft.live.openRouterTryFreeFirst = updated.tryFreeFirst;
+      draft.live.openRouterLastErrorText = updated.lastErrorText;
+      draft.live.openRouterLastErrorModel = updated.lastErrorModel;
+      return draft;
+    },
+    ['sierra_openrouter_settings_updated']
+  );
   return updated;
 }
 

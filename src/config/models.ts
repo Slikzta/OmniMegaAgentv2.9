@@ -6,6 +6,11 @@ import {
   EMAIL_TOOLS_ENABLED_STORAGE_KEY,
 } from '../lib/emailTools';
 import { STORAGE_KEY_DEVICE_CAPABILITIES } from '../lib/deviceControl';
+import {
+  getUnifiedSettings,
+  updateUnifiedSettings,
+  hydrateUnifiedSettingsFromNative,
+} from '../lib/settingsStore';
 
 export { syncNonSecretStateToNative };
 
@@ -483,51 +488,43 @@ function canUseStorage(): boolean {
 }
 
 export function getStoredTextModel(): string {
-  if (!canUseStorage()) return DEFAULT_TEXT_MODEL;
-  try {
-    const saved = stripModelsPrefix(localStorage.getItem(STORAGE_KEY_TEXT_MODEL));
-    if (saved && !isLiveModelId(saved)) {
-      return saved;
-    }
-  } catch {
-    // ignore
+  const saved = stripModelsPrefix(getUnifiedSettings().chat.providers.gemini?.selectedModel);
+  if (saved && !isLiveModelId(saved)) {
+    return saved;
   }
   return DEFAULT_TEXT_MODEL;
 }
 
 export function setStoredTextModel(model: string): void {
-  if (!canUseStorage()) return;
-  try {
-    const clean = stripModelsPrefix(model) || DEFAULT_TEXT_MODEL;
-    localStorage.setItem(STORAGE_KEY_TEXT_MODEL, clean);
-    void syncNonSecretStateToNative(STORAGE_KEY_TEXT_MODEL, clean);
-  } catch {
-    // ignore
-  }
+  const clean = stripModelsPrefix(model) || DEFAULT_TEXT_MODEL;
+  updateUnifiedSettings((draft) => {
+    if (!draft.chat.providers.gemini) {
+      draft.chat.providers.gemini = { selectedModel: clean, customModel: '', baseUrl: '' };
+    } else {
+      draft.chat.providers.gemini.selectedModel = clean;
+    }
+    return draft;
+  });
 }
 
 export function getStoredTextCustomModel(): string {
-  if (!canUseStorage()) return '';
-  try {
-    return stripModelsPrefix(localStorage.getItem(STORAGE_KEY_TEXT_CUSTOM_MODEL));
-  } catch {
-    return '';
-  }
+  return stripModelsPrefix(getUnifiedSettings().chat.providers.gemini?.customModel);
 }
 
 export function setStoredTextCustomModel(customModel: string): void {
-  if (!canUseStorage()) return;
-  try {
-    const clean = stripModelsPrefix(customModel);
-    if (clean) {
-      localStorage.setItem(STORAGE_KEY_TEXT_CUSTOM_MODEL, clean);
+  const clean = stripModelsPrefix(customModel);
+  updateUnifiedSettings((draft) => {
+    if (!draft.chat.providers.gemini) {
+      draft.chat.providers.gemini = {
+        selectedModel: DEFAULT_TEXT_MODEL,
+        customModel: clean,
+        baseUrl: '',
+      };
     } else {
-      localStorage.removeItem(STORAGE_KEY_TEXT_CUSTOM_MODEL);
+      draft.chat.providers.gemini.customModel = clean;
     }
-    void syncNonSecretStateToNative(STORAGE_KEY_TEXT_CUSTOM_MODEL, clean);
-  } catch {
-    // ignore
-  }
+    return draft;
+  });
 }
 
 export function getEffectiveTextModel(selectedDropdownModel?: string | null, customOverride?: string | null): string {
@@ -545,61 +542,41 @@ export function getEffectiveTextModel(selectedDropdownModel?: string | null, cus
 }
 
 export function getStoredLiveModel(): string {
-  if (!canUseStorage()) return DEFAULT_LIVE_MODEL;
-  try {
-    const saved = stripModelsPrefix(localStorage.getItem(STORAGE_KEY_LIVE_MODEL));
-    if (saved && isLiveModelId(saved)) {
-      return saved;
-    }
-  } catch {
-    // ignore
+  const saved = stripModelsPrefix(getUnifiedSettings().live.geminiModel);
+  if (saved && isLiveModelId(saved)) {
+    return saved;
   }
   return DEFAULT_LIVE_MODEL;
 }
 
 export function setStoredLiveModel(model: string): void {
-  if (!canUseStorage()) return;
-  try {
-    const clean = stripModelsPrefix(model);
-    const next = clean && isLiveModelId(clean) ? clean : DEFAULT_LIVE_MODEL;
-    localStorage.setItem(STORAGE_KEY_LIVE_MODEL, next);
-    void syncNonSecretStateToNative(STORAGE_KEY_LIVE_MODEL, next);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('sierra_live_model_updated', { detail: { model: next } }));
-    }
-  } catch {
-    // ignore
+  const clean = stripModelsPrefix(model);
+  const next = clean && isLiveModelId(clean) ? clean : DEFAULT_LIVE_MODEL;
+  updateUnifiedSettings((draft) => {
+    draft.live.geminiModel = next;
+    return draft;
+  });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('sierra_live_model_updated', { detail: { model: next } }));
   }
 }
 
 export function getStoredLiveCustomModel(): string {
-  if (!canUseStorage()) return '';
-  try {
-    return stripModelsPrefix(localStorage.getItem(STORAGE_KEY_LIVE_CUSTOM_MODEL));
-  } catch {
-    return '';
-  }
+  return stripModelsPrefix(getUnifiedSettings().live.geminiCustomModel);
 }
 
 export function setStoredLiveCustomModel(customModel: string): void {
-  if (!canUseStorage()) return;
-  try {
-    const clean = stripModelsPrefix(customModel);
-    if (clean) {
-      localStorage.setItem(STORAGE_KEY_LIVE_CUSTOM_MODEL, clean);
-    } else {
-      localStorage.removeItem(STORAGE_KEY_LIVE_CUSTOM_MODEL);
-    }
-    void syncNonSecretStateToNative(STORAGE_KEY_LIVE_CUSTOM_MODEL, clean);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('sierra_live_model_updated', {
-          detail: { customModel: clean, effectiveModel: getEffectiveLiveModel(undefined, clean) },
-        }),
-      );
-    }
-  } catch {
-    // ignore
+  const clean = stripModelsPrefix(customModel);
+  updateUnifiedSettings((draft) => {
+    draft.live.geminiCustomModel = clean;
+    return draft;
+  });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('sierra_live_model_updated', {
+        detail: { customModel: clean, effectiveModel: getEffectiveLiveModel(undefined, clean) },
+      }),
+    );
   }
 }
 
@@ -618,25 +595,17 @@ export function getEffectiveLiveModel(selectedDropdownModel?: string | null, cus
 }
 
 /**
- * Hydrates non-secret persistent state (connected email account metadata, tool enabled states,
- * and selected text/live models) from Android SharedPreferences on launch so state survives
+ * Hydrates non-secret persistent state (unified settings, connected email account metadata,
+ * tool enabled states) from Android SharedPreferences on launch so state survives
  * app close and Android Force Stop.
  */
 export async function hydratePersistentStateFromNative(): Promise<void> {
   if (!canUseStorage()) return;
+  await hydrateUnifiedSettingsFromNative();
   const keys = [
-    STORAGE_KEY_TEXT_MODEL,
-    STORAGE_KEY_TEXT_CUSTOM_MODEL,
-    STORAGE_KEY_LIVE_MODEL,
-    STORAGE_KEY_LIVE_CUSTOM_MODEL,
     STORAGE_KEY_DEVICE_CAPABILITIES,
     EMAIL_ACCOUNTS_META_STORAGE_KEY,
     EMAIL_TOOLS_ENABLED_STORAGE_KEY,
-    'omni_active_provider',
-    'omni_providers_config',
-    'sierra_openrouter_model_settings_v1',
-    'sierra_live_voice_provider',
-    'sierra_voice_provider',
   ];
   for (const key of keys) {
     try {

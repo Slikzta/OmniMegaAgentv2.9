@@ -14,6 +14,7 @@ import {
   type ContentMode,
 } from './persona';
 import { addDebugLog } from './debugLogStore';
+import { getUnifiedSettings, updateUnifiedSettings } from './settingsStore';
 
 export type LiveVoiceProviderId = 'gemini' | 'local' | 'openrouter';
 export type LocalLlmPresetId = 'small' | 'default' | 'large' | 'custom';
@@ -238,60 +239,45 @@ export const DEFAULT_LOCAL_VOICE_SETTINGS: LocalVoiceSettings = {
 };
 
 export function getLiveVoiceProvider(): LiveVoiceProviderId {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const val = localStorage.getItem(LIVE_VOICE_PROVIDER_STORAGE_KEY);
-      if (val === 'local' || val === 'gemini' || val === 'openrouter') return val;
-    }
-  } catch {}
-  return 'gemini';
+  return getUnifiedSettings().live.provider;
 }
 
 export function setLiveVoiceProvider(provider: LiveVoiceProviderId): LiveVoiceProviderId {
   const valid: LiveVoiceProviderId =
     provider === 'local' || provider === 'openrouter' ? provider : 'gemini';
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LIVE_VOICE_PROVIDER_STORAGE_KEY, valid);
-    }
-  } catch {}
+  updateUnifiedSettings((draft) => {
+    draft.live.provider = valid;
+    return draft;
+  });
   return valid;
 }
 
 export function getLocalVoiceSettings(): LocalVoiceSettings {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(LOCAL_VOICE_SETTINGS_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        return {
-          ...DEFAULT_LOCAL_VOICE_SETTINGS,
-          ...parsed,
-          injectMemory:
-            parsed.injectMemory !== undefined ? Boolean(parsed.injectMemory) : isMemoryInjectionEnabled(),
-        };
-      }
-    }
-  } catch {}
+  const stored = getUnifiedSettings().live.local;
   return {
     ...DEFAULT_LOCAL_VOICE_SETTINGS,
-    injectMemory: isMemoryInjectionEnabled(),
+    ...(stored as Partial<LocalVoiceSettings>),
+    injectMemory:
+      stored?.injectMemory !== undefined ? Boolean(stored.injectMemory) : isMemoryInjectionEnabled(),
   };
 }
 
 export function saveLocalVoiceSettings(patch: Partial<LocalVoiceSettings>): LocalVoiceSettings {
+  const current = getLocalVoiceSettings();
   const next: LocalVoiceSettings = {
-    ...getLocalVoiceSettings(),
+    ...current,
     ...patch,
   };
   if (patch.injectMemory !== undefined) {
     setMemoryInjectionEnabled(Boolean(patch.injectMemory));
   }
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LOCAL_VOICE_SETTINGS_STORAGE_KEY, JSON.stringify(next));
-    }
-  } catch {}
+  updateUnifiedSettings((draft) => {
+    draft.live.local = {
+      ...draft.live.local,
+      ...next,
+    } as any;
+    return draft;
+  });
   return next;
 }
 

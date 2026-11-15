@@ -16,6 +16,12 @@ import {
 import { buildEmailToolsSystemPromptSection } from './emailTools';
 import { getAllSierraFunctionDeclarations } from './toolRouter';
 import { doesModelSupportFunctionCalling } from '../config/models';
+import {
+  getUnifiedSettings,
+  updateUnifiedSettings,
+  normalizeOpenRouterApiKey as normalizeOpenRouterApiKeyStore,
+  resolveOpenRouterKeyWithSourceFromStore,
+} from './settingsStore';
 
 export type ContentMode = 'sfw' | 'mature';
 
@@ -1010,15 +1016,16 @@ export type AudioOutputMode = 'speaker' | 'headphones';
 export const STORAGE_KEY_AUDIO_OUTPUT_MODE = 'sierra_audio_output_mode';
 
 export function getAudioOutputMode(): AudioOutputMode {
-  if (typeof localStorage === 'undefined') return 'speaker';
-  const val = localStorage.getItem(STORAGE_KEY_AUDIO_OUTPUT_MODE);
-  return val === 'headphones' ? 'headphones' : 'speaker';
+  return getUnifiedSettings().live.audioOutputMode;
 }
 
 export function setAudioOutputMode(mode: AudioOutputMode): void {
-  if (typeof localStorage === 'undefined') return;
-  localStorage.setItem(STORAGE_KEY_AUDIO_OUTPUT_MODE, mode);
-  addDebugLog('Diag', `[Diag] AudioOutputMode changed to: ${mode}`);
+  const safeMode: AudioOutputMode = mode === 'headphones' ? 'headphones' : 'speaker';
+  updateUnifiedSettings((draft) => {
+    draft.live.audioOutputMode = safeMode;
+    return draft;
+  });
+  addDebugLog('Diag', `[Diag] AudioOutputMode changed to: ${safeMode}`);
 }
 
 export async function detectConnectedHeadphones(): Promise<boolean> {
@@ -1086,26 +1093,14 @@ export function parseThinkingLevel(value?: string | null): ThinkingLevel {
 }
 
 export function getStoredGeminiThinkingLevel(): ThinkingLevel | null {
-  if (typeof localStorage !== 'undefined') {
-    const direct = localStorage.getItem(STORAGE_KEY_GEMINI_THINKING_LEVEL);
-    if (direct !== null) {
-      if (isValidThinkingLevel(direct)) {
-        return direct.trim().toUpperCase() as ThinkingLevel;
-      }
-      return null;
-    }
-    try {
-      const rawCfg = localStorage.getItem('omni_providers_config');
-      if (rawCfg) {
-        const parsed = JSON.parse(rawCfg);
-        if (parsed?.gemini && 'thinkingLevel' in parsed.gemini) {
-          if (isValidThinkingLevel(parsed.gemini.thinkingLevel)) {
-            return parsed.gemini.thinkingLevel.trim().toUpperCase() as ThinkingLevel;
-          }
-          return null;
-        }
-      }
-    } catch {}
+  const settings = getUnifiedSettings();
+  const fromLive = settings.live.thinkingLevel;
+  if (fromLive && isValidThinkingLevel(fromLive)) {
+    return fromLive;
+  }
+  const fromGeminiChat = settings.chat.providers.gemini?.thinkingLevel;
+  if (fromGeminiChat && isValidThinkingLevel(fromGeminiChat)) {
+    return fromGeminiChat;
   }
   return null;
 }
@@ -1116,16 +1111,15 @@ export function getGeminiThinkingLevel(): ThinkingLevel {
 
 export function setGeminiThinkingLevel(level?: string | null): ThinkingLevel {
   const validated = validateThinkingLevel(level);
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.setItem(STORAGE_KEY_GEMINI_THINKING_LEVEL, validated);
-      const rawCfg = localStorage.getItem('omni_providers_config');
-      const configMap: Record<string, any> = rawCfg ? JSON.parse(rawCfg) : {};
-      if (!configMap.gemini) configMap.gemini = {};
-      configMap.gemini.thinkingLevel = validated;
-      localStorage.setItem('omni_providers_config', JSON.stringify(configMap));
-    } catch {}
-  }
+  updateUnifiedSettings((draft) => {
+    draft.live.thinkingLevel = validated;
+    if (!draft.chat.providers.gemini) {
+      draft.chat.providers.gemini = { selectedModel: 'gemini-3.5-flash-lite', customModel: '', baseUrl: '', thinkingLevel: validated };
+    } else {
+      draft.chat.providers.gemini.thinkingLevel = validated;
+    }
+    return draft;
+  });
   return validated;
 }
 
@@ -1232,10 +1226,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   const identity = options?.identity || getActiveIdentity();
   const rawPersona = options?.personaId || getActivePersonaId();
   const safePersona: PersonaId = rawPersona in UNIFIED_PERSONAS ? rawPersona : 'classy';
-  const storedContentMode: ContentMode =
-    typeof localStorage !== 'undefined' && localStorage.getItem('sierra_content_mode') === 'mature'
-      ? 'mature'
-      : 'sfw';
+  const storedContentMode: ContentMode = getUnifiedSettings().contentMode;
   const activeMode = options?.contentMode || storedContentMode;
   const rawLanguage =
     options?.languageCode ||
@@ -1442,24 +1433,7 @@ export function setSelectedVoiceProvider(provider: SierraVoiceProvider) {
 }
 
 export function normalizeOpenRouterApiKey(rawKey: string | null | undefined): string {
-  if (typeof rawKey !== 'string') return '';
-  let cleaned = rawKey.replace(/[\u200B-\u200D\uFEFF\r\n\t]/g, '').trim();
-  // Strip matching outer quotes if pasted from env/JSON
-  if (
-    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
-    (cleaned.startsWith("'") && cleaned.endsWith("'"))
-  ) {
-    cleaned = cleaned.slice(1, -1).trim();
-  }
-  // Strip accidental "Bearer " prefix if pasted from curl/headers
-  cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
-  if (
-    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
-    (cleaned.startsWith("'") && cleaned.endsWith("'"))
-  ) {
-    cleaned = cleaned.slice(1, -1).trim();
-  }
-  return cleaned;
+  return normalizeOpenRouterApiKeyStore(rawKey);
 }
 
 export interface OpenRouterKeyResolution {
@@ -1469,154 +1443,28 @@ export interface OpenRouterKeyResolution {
 }
 
 export function resolveOpenRouterApiKeyWithSource(): OpenRouterKeyResolution {
-  if (typeof localStorage !== 'undefined') {
-    const directSaved = normalizeOpenRouterApiKey(localStorage.getItem('sierra_openrouter_api_key'));
-    if (directSaved) {
-      return {
-        apiKey: directSaved,
-        source: 'localStorage:sierra_openrouter_api_key',
-        last4: directSaved.slice(-4),
-      };
-    }
-
-    try {
-      const providersRaw = localStorage.getItem('omni_providers_config');
-      if (providersRaw) {
-        const parsed = JSON.parse(providersRaw);
-        const openRouterConfigKey = normalizeOpenRouterApiKey(parsed?.openrouter?.apiKey);
-        if (openRouterConfigKey) {
-          return {
-            apiKey: openRouterConfigKey,
-            source: 'localStorage:omni_providers_config.openrouter',
-            last4: openRouterConfigKey.slice(-4),
-          };
-        }
-
-        const customKey = normalizeOpenRouterApiKey(parsed?.custom?.apiKey);
-        const customUrl = String(parsed?.custom?.baseUrl || '').toLowerCase();
-        if (customKey && (customKey.startsWith('sk-or-') || customUrl.includes('openrouter.ai'))) {
-          return {
-            apiKey: customKey,
-            source: 'localStorage:omni_providers_config.custom',
-            last4: customKey.slice(-4),
-          };
-        }
-      }
-    } catch {}
-
-    try {
-      const keysRaw = localStorage.getItem('omni_provider_keys');
-      if (keysRaw) {
-        const parsedKeys = JSON.parse(keysRaw);
-        const mappedKey = normalizeOpenRouterApiKey(parsedKeys?.openrouter);
-        if (mappedKey) {
-          return {
-            apiKey: mappedKey,
-            source: 'localStorage:omni_provider_keys.openrouter',
-            last4: mappedKey.slice(-4),
-          };
-        }
-      }
-    } catch {}
-  }
-
-  // Fall back to build-time environment variable from GitHub secret if present
-  try {
-    const procEnv = typeof process !== 'undefined' ? (process as any).env : undefined;
-    const procKey = normalizeOpenRouterApiKey(procEnv?.OPENROUTER_API_KEY || procEnv?.VITE_OPENROUTER_API_KEY);
-    if (procKey) {
-      return {
-        apiKey: procKey,
-        source: 'env:process',
-        last4: procKey.slice(-4),
-      };
-    }
-  } catch {}
-
-  try {
-    const envKey = normalizeOpenRouterApiKey(
-      (import.meta as any).env?.OPENROUTER_API_KEY || (import.meta as any).env?.VITE_OPENROUTER_API_KEY,
-    );
-    if (envKey) {
-      return {
-        apiKey: envKey,
-        source: 'env:import_meta',
-        last4: envKey.slice(-4),
-      };
-    }
-  } catch {}
-
-  return { apiKey: '', source: 'none', last4: '' };
+  return resolveOpenRouterKeyWithSourceFromStore();
 }
 
 export function getOpenRouterApiKey(): string {
-  return resolveOpenRouterApiKeyWithSource().apiKey;
+  return resolveOpenRouterKeyWithSourceFromStore().apiKey;
 }
 
 export function setOpenRouterApiKey(key: string): string {
-  const cleaned = normalizeOpenRouterApiKey(key);
-  if (typeof localStorage !== 'undefined') {
-    if (cleaned) {
-      localStorage.setItem('sierra_openrouter_api_key', cleaned);
-    } else {
-      localStorage.removeItem('sierra_openrouter_api_key');
-    }
-
-    // Keep omni_providers_config.openrouter (and any legacy OpenRouter key stored under custom) in sync
-    try {
-      const rawConfig = localStorage.getItem('omni_providers_config');
-      const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
-      if (!configMap.openrouter || typeof configMap.openrouter !== 'object') {
-        configMap.openrouter = {};
-      }
-      if (cleaned) {
-        configMap.openrouter.apiKey = cleaned;
-      } else {
-        delete configMap.openrouter.apiKey;
-      }
-
-      if (configMap.custom && typeof configMap.custom === 'object') {
-        const customKey = normalizeOpenRouterApiKey(configMap.custom.apiKey);
-        const customUrl = String(configMap.custom.baseUrl || '').toLowerCase();
-        if (customKey.startsWith('sk-or-') || customUrl.includes('openrouter.ai')) {
-          if (cleaned) {
-            configMap.custom.apiKey = cleaned;
-          } else {
-            delete configMap.custom.apiKey;
-          }
-        }
-      }
-
-      localStorage.setItem('omni_providers_config', JSON.stringify(configMap));
-    } catch {}
-
-    try {
-      const rawKeys = localStorage.getItem('omni_provider_keys');
-      const keysMap: Record<string, string> = rawKeys ? JSON.parse(rawKeys) : {};
-      if (cleaned) {
-        keysMap.openrouter = cleaned;
-      } else {
-        delete keysMap.openrouter;
-      }
-      localStorage.setItem('omni_provider_keys', JSON.stringify(keysMap));
-    } catch {}
-  }
-
-  if (typeof window !== 'undefined') {
-    try {
-      window.dispatchEvent(
-        new CustomEvent('sierra_openrouter_key_updated', {
-          detail: { hasKey: Boolean(cleaned), last4: cleaned.slice(-4) },
-        }),
-      );
-    } catch {}
-  }
+  const cleaned = normalizeOpenRouterApiKeyStore(key);
+  updateUnifiedSettings(
+    (draft) => {
+      draft.keys.openrouter = cleaned;
+      return draft;
+    },
+    ['sierra_openrouter_key_updated', 'omni_providers_updated']
+  );
 
   addDebugLog(
     'TTS:OpenRouter',
     cleaned
-      ? `OpenRouter API key updated across all local stores (last4=${cleaned.slice(-4)})`
-      : 'OpenRouter API key cleared across all local stores',
+      ? `OpenRouter API key updated in unified settings store (last4=${cleaned.slice(-4)})`
+      : 'OpenRouter API key cleared in unified settings store',
   );
   return cleaned;
 }
@@ -1751,8 +1599,7 @@ export function logSessionStartSummary(
     console.log(line);
   } else {
     const chatCfg = getChatVoiceConfig(safePersona, identity);
-    const activeChatProvider =
-      (typeof localStorage !== 'undefined' && localStorage.getItem('omni_active_provider')) || 'gemini';
+    const activeChatProvider = getUnifiedSettings().chat.activeProvider || 'gemini';
     const line = `[Session:Start:Chat] identity: ${identity}, persona: ${personaId}, contentMode: ${contentMode}, chatProvider: ${activeChatProvider}, provider: ${chatCfg.provider}, voice: ${voiceId || chatCfg.voiceId}, speed: ${chatCfg.speed}, pitch: ${chatCfg.pitch}, accent: ${chatCfg.accent}, tone: ${chatCfg.tone}, speechEnabled: ${chatCfg.enabled}`;
     addDebugLog('Session:Start:Chat', line);
     console.log(line);

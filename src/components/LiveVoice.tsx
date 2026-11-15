@@ -6,14 +6,9 @@ import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import { auth, db, useSafeAuthState } from '../lib/firebase';
 import { collection, addDoc } from 'firebase/firestore';
 import { Button } from './ui/button';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Input } from './ui/input';
-import { LIVE_VOICE_MODELS, DEFAULT_LIVE_WEBSOCKET_URL, isGeminiLiveModel } from '../lib/gemini';
+import { DEFAULT_LIVE_WEBSOCKET_URL, isGeminiLiveModel } from '../lib/gemini';
 import {
-  LIVE_MODELS,
-  DEFAULT_LIVE_MODEL,
-  getStoredLiveModel,
-  getStoredLiveCustomModel,
   logQuotaOrRateLimitError,
   doesModelSupportFunctionCalling,
   recordModelFunctionCallingSupportFromApi,
@@ -63,18 +58,12 @@ import {
   deriveLanguageCodeFromAccent,
   isMostlyLatinScript,
   type AudioOutputMode,
-  getAudioOutputMode,
   setAudioOutputMode,
   detectConnectedHeadphones,
-  STORAGE_KEY_AUDIO_OUTPUT_MODE,
   type ThinkingLevel,
-  VALID_THINKING_LEVELS,
-  getGeminiThinkingLevel,
   getStoredGeminiThinkingLevel,
-  setGeminiThinkingLevel,
   validateThinkingLevel,
   isGeminiLiveExtendedThinkingModel,
-  STORAGE_KEY_GEMINI_THINKING_LEVEL,
   LIVE_VAD_SILENCE_DURATION_MS,
   isPlaceholderOrErrorTurn,
   getOpenRouterApiKey,
@@ -95,8 +84,6 @@ import {
 import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { LocalVoiceSettingsCard } from './LocalVoiceSettingsCard';
 import {
-  getLiveVoiceProvider,
-  setLiveVoiceProvider,
   getLocalVoiceSettings,
   getRequiredModelsForSettings,
   getActiveLlmArtifactSpec,
@@ -114,7 +101,6 @@ import {
   buildLocalConversationPrompt,
   getSierraLocalVoicePlugin,
   ensureNativeLocalMicPermission,
-  type LiveVoiceProviderId,
   type LocalVoiceStatus,
   type LocalTtsEngineId,
 } from '../lib/localVoiceEngine';
@@ -122,14 +108,18 @@ import {
   OPENROUTER_DEFAULT_PAID_MODEL,
   fetchOpenRouterFreeModels,
   getOpenRouterModelSettings,
-  saveOpenRouterModelSettings,
   resolveEffectiveOpenRouterModel,
   fallbackToOpenRouterPaidDefault,
   streamOpenRouterLiveTurn,
-  formatOpenRouterFreeModelLabel,
   type OpenRouterModelDescriptor,
-  type OpenRouterModelSettings,
 } from '../lib/openRouterLive';
+import {
+  useUnifiedSettings,
+  getUnifiedSettings,
+  updateUnifiedSettings,
+  formatShortModelDisplayName,
+  STORAGE_KEY_UNIFIED_SETTINGS,
+} from '../lib/settingsStore';
 import {
   speakLiveSentenceWithConfiguredProvider,
   stopSpeaking as stopTtsServiceSpeaking,
@@ -377,17 +367,18 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   const liveSessionResumptionHandleRef = useRef<string | null>(null);
   const isReconnectingFromGoAwayRef = useRef<boolean>(false);
   const liveSessionReconnectTimerRef = useRef<any>(null);
+  const unified = useUnifiedSettings();
   const [mode, setMode] = useState<'continuous' | 'push'>('continuous');
   const [isPushing, setIsPushing] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([]);
-  const [liveProvider, setLiveProviderState] = useState<LiveVoiceProviderId>(() => getLiveVoiceProvider());
+  const liveProvider = unified.live.provider;
   const [localVoiceStatus, setLocalVoiceStatus] = useState<LocalVoiceStatus>('idle');
   const [showLocalDownloadModal, setShowLocalDownloadModal] = useState(false);
   const localStateMachineRef = useRef<LocalVoiceTurnStateMachine | null>(null);
   const localTtsQueueRef = useRef<LocalTtsQueueCoordinator | null>(null);
   const localListenersRef = useRef<Array<{ remove: () => Promise<void> }>>([]);
-  const [openRouterSettings, setOpenRouterSettingsState] = useState<OpenRouterModelSettings>(() => getOpenRouterModelSettings());
+  const openRouterSettings = getOpenRouterModelSettings();
   const [openRouterFreeModels, setOpenRouterFreeModels] = useState<OpenRouterModelDescriptor[]>([]);
   const [isLoadingFreeModels, setIsLoadingFreeModels] = useState<boolean>(false);
   const [openRouterModelError, setOpenRouterModelError] = useState<string | null>(null);
@@ -401,13 +392,6 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   useEffect(() => {
     migrateVoiceConfigs();
     cleanCorruptedConversationSummaries();
-
-    const handleLiveModelSync = () => {
-      const nextModel = getStoredLiveModel();
-      const nextCustom = getStoredLiveCustomModel();
-      setVoiceModel(nextModel);
-      setCustomVoiceModel(nextCustom);
-    };
 
     const handleVoiceConfigSync = (e: Event) => {
       const detail = (e as CustomEvent)?.detail;
@@ -427,10 +411,8 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
       }
     };
 
-    window.addEventListener('sierra_live_model_updated', handleLiveModelSync as EventListener);
     window.addEventListener('sierra-voice-config-changed', handleVoiceConfigSync as EventListener);
     return () => {
-      window.removeEventListener('sierra_live_model_updated', handleLiveModelSync as EventListener);
       window.removeEventListener('sierra-voice-config-changed', handleVoiceConfigSync as EventListener);
     };
   }, []);
@@ -467,9 +449,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   const [companionIdentity, setCompanionIdentity] = useState<CompanionIdentity>(() => {
     return getActiveIdentity();
   });
-  const [bargeInSensitivity, setBargeInSensitivity] = useState<'low' | 'medium' | 'high'>(() => {
-    return (typeof localStorage !== 'undefined' && (localStorage.getItem('sierra_bargein_sensitivity') as any)) || 'medium';
-  });
+  const bargeInSensitivity = unified.live.bargeInSensitivity;
   const [selectedVoice, setSelectedVoice] = useState<LiveVoiceName>(() => {
     const liveCfg = getLiveVoiceConfig();
     if (SUPPORTED_LIVE_VOICES.includes(liveCfg.voiceId as LiveVoiceName)) {
@@ -487,7 +467,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
   const [videoFpsStats, setVideoFpsStats] = useState<string>('');
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
-  const [audioOutputMode, setAudioOutputModeState] = useState<AudioOutputMode>(() => getAudioOutputMode());
+  const audioOutputMode = unified.live.audioOutputMode;
   const audioOutputModeRef = useRef<AudioOutputMode>(audioOutputMode);
   useEffect(() => {
     audioOutputModeRef.current = audioOutputMode;
@@ -495,8 +475,8 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
 
   useEffect(() => {
     detectConnectedHeadphones().then((detected) => {
-      if (detected && typeof localStorage !== 'undefined' && !localStorage.getItem(STORAGE_KEY_AUDIO_OUTPUT_MODE)) {
-        setAudioOutputModeState('headphones');
+      if (detected && typeof localStorage !== 'undefined' && !localStorage.getItem(STORAGE_KEY_UNIFIED_SETTINGS)) {
+        setAudioOutputMode('headphones');
         audioOutputModeRef.current = 'headphones';
       }
     });
@@ -515,7 +495,6 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
 
   const handleToggleAudioOutputMode = (newMode: AudioOutputMode) => {
     setAudioOutputMode(newMode);
-    setAudioOutputModeState(newMode);
     audioOutputModeRef.current = newMode;
     toast.success(`Audio output: ${newMode === 'headphones' ? 'Headphones' : 'Speaker'}`);
     restartLiveSessionIfActive();
@@ -549,23 +528,17 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef<boolean>(true);
 
-  const [voiceModel, setVoiceModel] = useState<string>(() => {
-    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_voice_model')) || 'gemini-3.8-live';
-  });
-  const [customVoiceModel, setCustomVoiceModel] = useState<string>(() => {
-    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_voice_custom_model')) || '';
-  });
-  const [thinkingLevel, setThinkingLevelState] = useState<ThinkingLevel>(() => getGeminiThinkingLevel());
+  const voiceModel = unified.live.geminiModel || 'gemini-3.8-live';
+  const customVoiceModel = unified.live.geminiCustomModel || '';
+  const thinkingLevel = unified.live.thinkingLevel;
   const thinkingLevelRef = useRef<ThinkingLevel>(thinkingLevel);
   useEffect(() => {
     thinkingLevelRef.current = thinkingLevel;
   }, [thinkingLevel]);
-  const [liveWsEndpoint, setLiveWsEndpoint] = useState<string>(() => {
-    return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_voice_endpoint')) || DEFAULT_LIVE_WEBSOCKET_URL;
-  });
+  const liveWsEndpoint = unified.live.geminiWsUrl || DEFAULT_LIVE_WEBSOCKET_URL;
   // Persistent In-Memory Debug Logs (survives tab switching, capped at 2000 entries)
   const debugLogs = useDebugLogs();
-  const [contentMode, setContentMode] = useContentMode();
+  const [contentMode] = useContentMode();
   const [voiceInputEngine, setVoiceInputEngine] = useState<'raw_streaming' | 'native_recognizer'>(() => {
     return (typeof localStorage !== 'undefined' && (localStorage.getItem('sierra_voice_input_engine') as any)) || 'raw_streaming';
   });
@@ -650,7 +623,6 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
     }
   }, [liveProvider]);
   const [isDebugLogOpen, setIsDebugLogOpen] = useState(false);
-  const [isConfigExpanded, setIsConfigExpanded] = useState(true);
   const [isLiveDrawerOpen, setIsLiveDrawerOpen] = useState(false);
   const drawerTouchStartYRef = useRef<number | null>(null);
   const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -1423,44 +1395,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
     restartLiveSessionIfActive();
   };
 
-  // Sync voice model, thinking level, and live endpoint with localStorage
-  useEffect(() => {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('sierra_live_voice_model', voiceModel);
-      if (customVoiceModel.trim()) {
-        localStorage.setItem('sierra_live_voice_custom_model', customVoiceModel.trim());
-      } else {
-        localStorage.removeItem('sierra_live_voice_custom_model');
-      }
-      localStorage.setItem('sierra_live_voice_endpoint', liveWsEndpoint.trim() || DEFAULT_LIVE_WEBSOCKET_URL);
-      const effectiveModel = customVoiceModel.trim() || voiceModel;
-      if (isGeminiLiveExtendedThinkingModel(effectiveModel)) {
-        setGeminiThinkingLevel(thinkingLevel);
-      }
-    }
-  }, [voiceModel, customVoiceModel, liveWsEndpoint, thinkingLevel]);
-
-  useEffect(() => {
-    const syncFromSettings = () => {
-      if (typeof localStorage === 'undefined') return;
-      const savedModel = localStorage.getItem('sierra_live_voice_model');
-      if (savedModel && savedModel !== voiceModel) {
-        setVoiceModel(savedModel);
-      }
-      const savedLevel = getStoredGeminiThinkingLevel();
-      if (savedLevel && savedLevel !== thinkingLevelRef.current) {
-        setThinkingLevelState(savedLevel);
-      }
-    };
-    if (typeof window !== 'undefined') {
-      window.addEventListener('omni_providers_updated', syncFromSettings);
-      window.addEventListener('storage', syncFromSettings);
-      return () => {
-        window.removeEventListener('omni_providers_updated', syncFromSettings);
-        window.removeEventListener('storage', syncFromSettings);
-      };
-    }
-  }, [voiceModel]);
+  // Note: voiceModel, customVoiceModel, liveWsEndpoint & thinkingLevel come directly from useUnifiedSettings()
 
   // On launch: hydrate non-secret persistent state from Android SharedPreferences and audit all Android permissions
   useEffect(() => {
@@ -1999,7 +1934,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
     }
     const baseEndpoint = (liveWsEndpoint && liveWsEndpoint.trim())
       ? liveWsEndpoint.trim()
-      : (typeof localStorage !== 'undefined' ? localStorage.getItem('sierra_live_voice_endpoint') || DEFAULT_LIVE_WEBSOCKET_URL : DEFAULT_LIVE_WEBSOCKET_URL);
+      : DEFAULT_LIVE_WEBSOCKET_URL;
     const currentFingerprint = getLiveVoiceConfigFingerprint(targetModel, baseEndpoint);
 
     // If configuration changed (e.g. content mode, thinking level, or persona was switched), close cached connection
@@ -3367,7 +3302,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         isActiveRef.current = true;
         setIsConnecting(false);
         setConnectionError(null);
-        const activeOrModel = resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), openRouterFreeModels);
+        const activeOrModel = resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), openRouterFreeModels, contentMode);
         addDebugLog(
           'OpenRouterLive:SessionActive',
           `OpenRouter Live session active: model=${activeOrModel}, STT=Whisper(${whisperSpec.filename})+SileroVAD, TTS=${getSelectedVoiceProvider()}`,
@@ -5596,7 +5531,6 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                   data-testid="openrouter-fallback-paid-default-btn"
                   onClick={() => {
                     fallbackToOpenRouterPaidDefault();
-                    setOpenRouterSettingsState(getOpenRouterModelSettings());
                     setOpenRouterModelError(null);
                     setConnectionError(null);
                     toast.success(`Switched to paid default: ${OPENROUTER_DEFAULT_PAID_MODEL}`);
@@ -5621,14 +5555,37 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
 
       {/* CENTRAL FLEX CONTAINER: Large Centered Mic Orb + Conditional Independent Scrollable Transcript */}
       <div className="flex-1 min-h-0 w-full max-w-lg mx-auto flex flex-col items-center justify-center px-4 py-2 gap-4 relative z-10 overflow-hidden">
-        {/* Minimal Identity Subtitle */}
-        <div className="shrink-0 text-center space-y-1">
+        {/* Minimal Identity Subtitle + Read-Only Active Engine Chip */}
+        <div className="shrink-0 text-center space-y-1.5 flex flex-col items-center">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#101620]/80 border border-[#C8CDD3]/20 text-[11px] font-medium text-[#C8CDD3]">
             <span>{currentIdentityObj.avatar}</span>
             <span className="font-display font-semibold text-white">{currentIdentityObj.name}</span>
             <span className="text-[#C8CDD3]/50">•</span>
             <span style={{ color: accentHex }}>{currentPersonaObj.name}</span>
           </div>
+
+          <button
+            type="button"
+            data-testid="live-active-model-chip"
+            onClick={() => onOpenSettings?.('live')}
+            title="Active Live Voice engine & model — tap to edit in Settings"
+            className="min-h-[34px] max-w-[280px] px-3 py-1 rounded-full bg-[#101620]/90 border border-[#C8CDD3]/20 hover:border-cyan-400/50 text-[11px] font-medium text-[#C8CDD3] hover:text-white inline-flex items-center gap-1.5 transition-colors"
+          >
+            <span
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{ backgroundColor: accentHex }}
+            />
+            <span className="truncate">
+              {liveProvider === 'openrouter'
+                ? `OpenRouter · ${formatShortModelDisplayName(
+                    lastAnsweredLiveModel ||
+                      resolveEffectiveOpenRouterModel(openRouterSettings, openRouterFreeModels, contentMode)
+                  )}`
+                : liveProvider === 'local'
+                  ? `On-Phone Local · ${unified.live.local.llmPreset.toUpperCase()}`
+                  : `Gemini Live · ${formatShortModelDisplayName(customVoiceModel.trim() || voiceModel)}`}
+            </span>
+          </button>
         </div>
 
         {/* Interactive Mic Orb — Always centered and never pushed off-screen */}
@@ -6154,6 +6111,42 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                     </div>
                   </div>
 
+                  {/* Read-Only Active Live Engine Summary (Editable only in Settings) */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsLiveDrawerOpen(false);
+                      onOpenSettings?.('live');
+                    }}
+                    className="w-full min-h-[48px] px-3 py-2 rounded-xl bg-[#0A0E14] border border-[#C8CDD3]/20 hover:border-cyan-400/40 text-left flex items-center justify-between gap-2 transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-[#C8CDD3]/65">
+                        Active Live Engine
+                      </div>
+                      <div className="text-xs font-semibold text-white truncate">
+                        {liveProvider === 'openrouter'
+                          ? 'OpenRouter Live'
+                          : liveProvider === 'local'
+                            ? 'On-Phone Local Voice'
+                            : 'Gemini Live'}{' '}
+                        ·{' '}
+                        <span className="font-mono" style={{ color: accentHex }}>
+                          {liveProvider === 'openrouter'
+                            ? formatShortModelDisplayName(
+                                resolveEffectiveOpenRouterModel(openRouterSettings, openRouterFreeModels, contentMode)
+                              )
+                            : liveProvider === 'local'
+                              ? `Local (${unified.live.local.llmPreset.toUpperCase()})`
+                              : formatShortModelDisplayName(customVoiceModel.trim() || voiceModel)}
+                        </span>
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-semibold shrink-0" style={{ color: accentHex }}>
+                      Edit in Settings
+                    </span>
+                  </button>
+
                   {lastAnsweredLiveModel && (
                     <div
                       data-testid="live-answered-model-label"
@@ -6163,130 +6156,19 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="text-[10px] font-semibold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
-                        Live Provider
-                      </label>
-                      <select
-                        data-testid="live-provider-select"
-                        value={liveProvider}
-                        disabled={isActive}
-                        onChange={(e) => {
-                          const next = setLiveVoiceProvider(e.target.value as LiveVoiceProviderId);
-                          setLiveProviderState(next);
-                          setConnectionError(null);
-                          setOpenRouterModelError(null);
-                          addDebugLog('LiveVoice:ProviderSwitch', `Switched Live provider to "${next}"`);
-                        }}
-                        className="w-full min-h-[48px] bg-[#0A0E14] border border-[#C8CDD3]/20 text-white text-xs rounded-xl px-3"
-                      >
-                        <option value="gemini">Gemini Live (Cloud)</option>
-                        <option value="openrouter">OpenRouter (Cloud Uncensored)</option>
-                        <option value="local">Local (on-phone)</option>
-                      </select>
-                    </div>
-
-                    {liveProvider === 'gemini' ? (
-                      <div>
-                        <label className="text-[10px] font-semibold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
-                          Live Model
-                        </label>
-                        <Select value={voiceModel} onValueChange={setVoiceModel} disabled={isActive}>
-                          <SelectTrigger className="w-full min-h-[48px] bg-[#0A0E14] border border-[#C8CDD3]/20 text-white text-xs rounded-xl">
-                            <SelectValue placeholder="Model" />
-                          </SelectTrigger>
-                          <SelectContent className="bg-[#101620] border-[#C8CDD3]/25 text-slate-100 text-xs">
-                            {LIVE_VOICE_MODELS.map((m) => {
-                              const supportsTools = doesModelSupportFunctionCalling(m.id);
-                              return (
-                                <SelectItem key={m.id} value={m.id} className="text-xs">
-                                  {m.name}
-                                  {!supportsTools ? ' — no tool support' : ''}
-                                </SelectItem>
-                              );
-                            })}
-                          </SelectContent>
-                        </Select>
-                        {!doesModelSupportFunctionCalling(customVoiceModel.trim() || voiceModel) && (
-                          <span className="mt-1 inline-block text-[10px] font-semibold text-amber-400">
-                            no tool support
-                          </span>
-                        )}
-                      </div>
-                    ) : liveProvider === 'openrouter' ? (
-                      <div>
-                        <div className="flex items-center justify-between mb-1">
-                          <label className="text-[10px] font-semibold text-[#C8CDD3]/75 uppercase tracking-wider">
-                            OpenRouter Model
-                          </label>
-                          <button
-                            type="button"
-                            onClick={() => void refreshOpenRouterFreeModels()}
-                            className="text-[10px] underline"
-                            style={{ color: accentHex }}
-                          >
-                            {isLoadingFreeModels ? 'Loading...' : `Refresh Free (${openRouterFreeModels.length})`}
-                          </button>
-                        </div>
-                        <select
-                          data-testid="openrouter-live-model-select"
-                          value={openRouterSettings.selectedModel}
-                          onChange={(e) => {
-                            const updated = saveOpenRouterModelSettings({
-                              selectedModel: e.target.value,
-                            });
-                            setOpenRouterSettingsState(updated);
-                            setOpenRouterModelError(null);
-                          }}
-                          className="w-full min-h-[48px] bg-[#0A0E14] border border-[#C8CDD3]/20 text-white text-xs rounded-xl px-3"
-                        >
-                          <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
-                            Dolphin Mistral 24B Venice (Paid Default ~$0.20/$0.90/M)
-                          </option>
-                          {openRouterFreeModels.map((fm) => (
-                            <option key={fm.id} value={fm.id}>
-                              {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    ) : (
-                      <div className="flex items-end">
-                        <Button
-                          variant="outline"
-                          data-testid="open-local-models-modal-btn"
-                          onClick={() => setShowLocalDownloadModal(true)}
-                          className="w-full min-h-[48px] border-[#C8CDD3]/25 text-white hover:bg-white/5 text-xs rounded-xl"
-                        >
-                          Manage Local Models &amp; Offline Settings
-                        </Button>
-                      </div>
-                    )}
-                  </div>
+                  {liveProvider === 'local' && (
+                    <Button
+                      variant="outline"
+                      data-testid="open-local-models-modal-btn"
+                      onClick={() => setShowLocalDownloadModal(true)}
+                      className="w-full min-h-[48px] border-[#C8CDD3]/25 text-white hover:bg-white/5 text-xs rounded-xl"
+                    >
+                      Manage Local Models &amp; Offline Settings
+                    </Button>
+                  )}
 
                   {liveProvider === 'openrouter' && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      <label className="min-h-[44px] inline-flex items-center gap-2 text-xs text-[#C8CDD3] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          data-testid="openrouter-try-free-first-toggle"
-                          checked={contentMode === 'mature' ? false : openRouterSettings.tryFreeFirst}
-                          disabled={contentMode === 'mature'}
-                          onChange={(e) => {
-                            const updated = saveOpenRouterModelSettings({
-                              tryFreeFirst: e.target.checked,
-                            });
-                            setOpenRouterSettingsState(updated);
-                          }}
-                          className="rounded border-[#C8CDD3]/30 bg-[#0A0E14] disabled:opacity-50"
-                        />
-                        <span>
-                          {contentMode === 'mature'
-                            ? 'Try free first (disabled in 18+ Mature mode)'
-                            : 'Try free first (auto-falls back to paid default on error)'}
-                        </span>
-                      </label>
+                    <div className="flex justify-end">
                       <button
                         type="button"
                         data-testid="openrouter-manage-stt-btn"
@@ -6296,36 +6178,6 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                       >
                         Whisper STT Models
                       </button>
-                    </div>
-                  )}
-
-                  {isGeminiLiveExtendedThinkingModel(customVoiceModel.trim() || voiceModel) && (
-                    <div>
-                      <label className="text-[10px] font-semibold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
-                        Thinking Level (Extended Thinking)
-                      </label>
-                      <div className="grid grid-cols-3 gap-1.5" data-testid="live-voice-thinking-level-selector">
-                        {VALID_THINKING_LEVELS.map((lvl) => (
-                          <button
-                            key={lvl}
-                            type="button"
-                            disabled={isActive}
-                            onClick={() => {
-                              const validated = setGeminiThinkingLevel(lvl);
-                              setThinkingLevelState(validated);
-                            }}
-                            className={cn(
-                              'min-h-[48px] rounded-xl text-xs font-semibold uppercase tracking-wider border transition-all',
-                              thinkingLevel === lvl
-                                ? 'bg-white/10 text-white'
-                                : 'bg-[#0A0E14] border-[#C8CDD3]/20 text-[#C8CDD3]/75 hover:text-white'
-                            )}
-                            style={thinkingLevel === lvl ? { borderColor: accentHex, color: accentHex } : undefined}
-                          >
-                            {lvl}
-                          </button>
-                        ))}
-                      </div>
                     </div>
                   )}
 
@@ -6339,10 +6191,10 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                           key={sens}
                           type="button"
                           onClick={() => {
-                            setBargeInSensitivity(sens);
-                            if (typeof localStorage !== 'undefined') {
-                              localStorage.setItem('sierra_bargein_sensitivity', sens);
-                            }
+                            updateUnifiedSettings((draft) => {
+                              draft.live.bargeInSensitivity = sens;
+                              return draft;
+                            });
                           }}
                           className={cn(
                             'min-h-[48px] rounded-xl text-[11px] font-semibold uppercase tracking-wider border transition-all',

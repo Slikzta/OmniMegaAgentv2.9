@@ -8,6 +8,12 @@ import {
   isValidThinkingLevel,
   setGeminiThinkingLevel,
 } from './persona';
+import {
+  getUnifiedSettings,
+  updateUnifiedSettings,
+  stripSecretsForBackup,
+  LEGACY_SETTINGS_STORAGE_KEYS,
+} from './settingsStore';
 
 export interface ChatSessionMeta {
   id: string;
@@ -288,6 +294,9 @@ export function exportLocalBackupData(): string {
   const chatVoiceConfigs: Record<string, any> = {};
   let audioOutputMode = 'speaker';
 
+  const unified = getUnifiedSettings();
+  const safeUnified = stripSecretsForBackup(unified);
+
   if (typeof localStorage !== 'undefined') {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
@@ -314,7 +323,7 @@ export function exportLocalBackupData(): string {
         }
       }
     }
-    audioOutputMode = localStorage.getItem('sierra_audio_output_mode') || 'speaker';
+    audioOutputMode = safeUnified.live.audioOutputMode || 'speaker';
   }
 
   let removedSummariesBackup: any[] | undefined = undefined;
@@ -331,7 +340,7 @@ export function exportLocalBackupData(): string {
     summariesDriftCleaned = localStorage.getItem('sierra_summaries_drift_cleaned_v1') === 'true';
   }
 
-  const payload: LocalBackupPayload = {
+  const payload: LocalBackupPayload & { unifiedSettings?: any } = {
     version: 2,
     exportedAt: new Date().toISOString(),
     summaries,
@@ -342,24 +351,30 @@ export function exportLocalBackupData(): string {
     audioOutputMode,
     removedSummariesBackup,
     summariesDriftCleaned,
+    unifiedSettings: safeUnified,
     preferences: typeof localStorage !== 'undefined' ? {
       companionIdentity: localStorage.getItem('sierra_companion_identity') || localStorage.getItem('sierra_identity'),
       selectedPersona: localStorage.getItem('sierra_selected_persona'),
-      contentMode: localStorage.getItem('sierra_content_mode'),
+      contentMode: safeUnified.contentMode,
       customDirectives: localStorage.getItem('sierra_custom_directives'),
-      liveVoiceModel: localStorage.getItem('sierra_live_voice_model'),
-      liveVoiceCustomModel: localStorage.getItem('sierra_live_voice_custom_model'),
-      textModel: localStorage.getItem('sierra_text_model') || localStorage.getItem('sierra_model_gemini'),
-      textCustomModel: localStorage.getItem('sierra_text_custom_model'),
+      liveVoiceModel: safeUnified.live.geminiModel,
+      liveVoiceCustomModel: safeUnified.live.geminiCustomModel,
+      textModel: safeUnified.chat.providers.gemini?.selectedModel || 'gemini-3.5-flash-lite',
+      textCustomModel: safeUnified.chat.providers.gemini?.customModel || '',
       deviceCapabilities: localStorage.getItem('sierra_device_capabilities_v1'),
       blockedNumbers: localStorage.getItem('sierra_blocked_numbers_v1'),
-      geminiThinkingLevel: localStorage.getItem('sierra_gemini_thinking_level'),
+      geminiThinkingLevel: safeUnified.live.thinkingLevel,
       liveLanguage: localStorage.getItem('sierra_live_language'),
       voiceProvider: localStorage.getItem('sierra_voice_provider'),
-      liveVoiceProvider: localStorage.getItem('sierra_live_voice_provider'),
-      activeChatProvider: localStorage.getItem('omni_active_provider'),
-      openRouterModelSettings: localStorage.getItem('sierra_openrouter_model_settings_v1'),
-      bargeInSensitivity: localStorage.getItem('sierra_bargein_sensitivity'),
+      liveVoiceProvider: safeUnified.live.provider,
+      activeChatProvider: safeUnified.chat.activeProvider,
+      openRouterModelSettings: JSON.stringify({
+        selectedModel: safeUnified.live.openRouterModel,
+        customSlug: safeUnified.live.openRouterCustomSlug,
+        customModelSlug: safeUnified.live.openRouterCustomSlug,
+        tryFreeFirst: safeUnified.live.openRouterTryFreeFirst,
+      }),
+      bargeInSensitivity: safeUnified.live.bargeInSensitivity,
     } : undefined,
   };
 
@@ -439,7 +454,37 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
     }
 
     if (typeof parsed.audioOutputMode === 'string' && (parsed.audioOutputMode === 'speaker' || parsed.audioOutputMode === 'headphones')) {
-      localStorage.setItem('sierra_audio_output_mode', parsed.audioOutputMode);
+      updateUnifiedSettings((draft) => {
+        draft.live.audioOutputMode = parsed.audioOutputMode;
+        return draft;
+      });
+      configsCount++;
+    }
+
+    if (parsed.unifiedSettings && typeof parsed.unifiedSettings === 'object') {
+      const imported = parsed.unifiedSettings;
+      updateUnifiedSettings((draft) => {
+        const preservedKeys = { ...draft.keys };
+        if (imported.contentMode === 'mature' || imported.contentMode === 'sfw') {
+          draft.contentMode = imported.contentMode;
+        }
+        if (imported.responseSpeed === 'low' || imported.responseSpeed === 'medium' || imported.responseSpeed === 'high') {
+          draft.responseSpeed = imported.responseSpeed;
+        }
+        if (imported.chat && typeof imported.chat === 'object') {
+          if (typeof imported.chat.activeProvider === 'string') {
+            draft.chat.activeProvider = imported.chat.activeProvider;
+          }
+          if (imported.chat.providers && typeof imported.chat.providers === 'object') {
+            draft.chat.providers = { ...draft.chat.providers, ...imported.chat.providers };
+          }
+        }
+        if (imported.live && typeof imported.live === 'object') {
+          draft.live = { ...draft.live, ...imported.live };
+        }
+        draft.keys = preservedKeys;
+        return draft;
+      });
       configsCount++;
     }
 
@@ -454,37 +499,8 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
         localStorage.setItem('sierra_selected_persona', prefs.selectedPersona);
         configsCount++;
       }
-      if (typeof prefs.contentMode === 'string') {
-        localStorage.setItem('sierra_content_mode', prefs.contentMode);
-        configsCount++;
-      }
       if (typeof prefs.customDirectives === 'string') {
         localStorage.setItem('sierra_custom_directives', prefs.customDirectives);
-        configsCount++;
-      }
-      if (typeof prefs.liveVoiceModel === 'string') {
-        localStorage.setItem('sierra_live_voice_model', prefs.liveVoiceModel);
-        configsCount++;
-      }
-      if (typeof prefs.liveVoiceCustomModel === 'string') {
-        if (prefs.liveVoiceCustomModel.trim()) {
-          localStorage.setItem('sierra_live_voice_custom_model', prefs.liveVoiceCustomModel.trim());
-        } else {
-          localStorage.removeItem('sierra_live_voice_custom_model');
-        }
-        configsCount++;
-      }
-      if (typeof prefs.textModel === 'string') {
-        localStorage.setItem('sierra_text_model', prefs.textModel);
-        localStorage.setItem('sierra_model_gemini', prefs.textModel);
-        configsCount++;
-      }
-      if (typeof prefs.textCustomModel === 'string') {
-        if (prefs.textCustomModel.trim()) {
-          localStorage.setItem('sierra_text_custom_model', prefs.textCustomModel.trim());
-        } else {
-          localStorage.removeItem('sierra_text_custom_model');
-        }
         configsCount++;
       }
       if (typeof prefs.deviceCapabilities === 'string') {
@@ -495,10 +511,6 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
         localStorage.setItem('sierra_blocked_numbers_v1', prefs.blockedNumbers);
         configsCount++;
       }
-      if (typeof prefs.geminiThinkingLevel === 'string' && isValidThinkingLevel(prefs.geminiThinkingLevel)) {
-        setGeminiThinkingLevel(prefs.geminiThinkingLevel);
-        configsCount++;
-      }
       if (typeof prefs.liveLanguage === 'string') {
         localStorage.setItem('sierra_live_language', prefs.liveLanguage);
         configsCount++;
@@ -507,22 +519,71 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
         localStorage.setItem('sierra_voice_provider', prefs.voiceProvider);
         configsCount++;
       }
-      if (typeof prefs.liveVoiceProvider === 'string') {
-        localStorage.setItem('sierra_live_voice_provider', prefs.liveVoiceProvider);
-        configsCount++;
-      }
-      if (typeof prefs.activeChatProvider === 'string') {
-        localStorage.setItem('omni_active_provider', prefs.activeChatProvider);
-        configsCount++;
-      }
-      if (typeof prefs.openRouterModelSettings === 'string') {
-        localStorage.setItem('sierra_openrouter_model_settings_v1', prefs.openRouterModelSettings);
-        configsCount++;
-      }
-      if (typeof prefs.bargeInSensitivity === 'string') {
-        localStorage.setItem('sierra_bargein_sensitivity', prefs.bargeInSensitivity);
-        configsCount++;
-      }
+
+      updateUnifiedSettings((draft) => {
+        if (prefs.contentMode === 'sfw' || prefs.contentMode === 'mature') {
+          draft.contentMode = prefs.contentMode;
+          configsCount++;
+        }
+        if (typeof prefs.liveVoiceModel === 'string') {
+          draft.live.geminiModel = prefs.liveVoiceModel;
+          configsCount++;
+        }
+        if (typeof prefs.liveVoiceCustomModel === 'string') {
+          draft.live.geminiCustomModel = prefs.liveVoiceCustomModel.trim();
+          configsCount++;
+        }
+        if (typeof prefs.textModel === 'string') {
+          if (!draft.chat.providers.gemini) {
+            draft.chat.providers.gemini = { selectedModel: prefs.textModel, customModel: '', baseUrl: '' };
+          } else {
+            draft.chat.providers.gemini.selectedModel = prefs.textModel;
+          }
+          configsCount++;
+        }
+        if (typeof prefs.textCustomModel === 'string') {
+          if (!draft.chat.providers.gemini) {
+            draft.chat.providers.gemini = { selectedModel: 'gemini-3.5-flash-lite', customModel: prefs.textCustomModel.trim(), baseUrl: '' };
+          } else {
+            draft.chat.providers.gemini.customModel = prefs.textCustomModel.trim();
+          }
+          configsCount++;
+        }
+        if (typeof prefs.geminiThinkingLevel === 'string' && isValidThinkingLevel(prefs.geminiThinkingLevel)) {
+          draft.live.thinkingLevel = prefs.geminiThinkingLevel.trim().toUpperCase() as any;
+          if (draft.chat.providers.gemini) {
+            draft.chat.providers.gemini.thinkingLevel = draft.live.thinkingLevel;
+          }
+          configsCount++;
+        }
+        if (prefs.liveVoiceProvider === 'gemini' || prefs.liveVoiceProvider === 'local' || prefs.liveVoiceProvider === 'openrouter') {
+          draft.live.provider = prefs.liveVoiceProvider;
+          configsCount++;
+        }
+        if (typeof prefs.activeChatProvider === 'string' && prefs.activeChatProvider.trim()) {
+          draft.chat.activeProvider = prefs.activeChatProvider.trim();
+          configsCount++;
+        }
+        if (typeof prefs.openRouterModelSettings === 'string') {
+          try {
+            const orParsed = JSON.parse(prefs.openRouterModelSettings);
+            if (orParsed.selectedModel) draft.live.openRouterModel = orParsed.selectedModel;
+            if (typeof orParsed.customSlug === 'string') draft.live.openRouterCustomSlug = orParsed.customSlug;
+            if (typeof orParsed.tryFreeFirst === 'boolean') draft.live.openRouterTryFreeFirst = orParsed.tryFreeFirst;
+            configsCount++;
+          } catch {}
+        }
+        if (prefs.bargeInSensitivity === 'low' || prefs.bargeInSensitivity === 'medium' || prefs.bargeInSensitivity === 'high') {
+          draft.live.bargeInSensitivity = prefs.bargeInSensitivity;
+          configsCount++;
+        }
+        return draft;
+      });
+    }
+
+    // Ensure no legacy duplicate keys linger after backup import
+    for (const legacyKey of LEGACY_SETTINGS_STORAGE_KEYS) {
+      localStorage.removeItem(legacyKey);
     }
 
     if (Array.isArray(parsed.removedSummariesBackup)) {

@@ -8,7 +8,6 @@ import {
   getStoredGeminiThinkingLevel,
   validateThinkingLevel,
   getOpenRouterApiKey,
-  setOpenRouterApiKey,
   normalizeOpenRouterApiKey,
   resolveOpenRouterApiKeyWithSource,
 } from './persona';
@@ -16,10 +15,6 @@ import { addDebugLog } from './debugLogStore';
 import {
   OPENROUTER_DEFAULT_PAID_MODEL,
   OPENROUTER_CHAT_COMPLETIONS_ENDPOINT,
-  getOpenRouterModelSettings,
-  saveOpenRouterModelSettings,
-  resolveEffectiveOpenRouterModel,
-  fallbackToOpenRouterPaidDefault,
   parseOpenRouterErrorResponse,
   formatOpenRouterFreeModelLabel,
 } from './openRouterLive';
@@ -34,9 +29,15 @@ import {
   logQuotaOrRateLimitError,
   isQuotaOrRateLimitError,
   doesModelSupportMapsGrounding,
-  syncNonSecretStateToNative,
 } from '../config/models';
 import { getAllSierraFunctionDeclarations, executeSierraToolCall } from './toolRouter';
+import {
+  getUnifiedSettings,
+  updateUnifiedSettings,
+  subscribeUnifiedSettings,
+  migrateLegacySettingsIntoUnifiedStore,
+  DEFAULT_UNIFIED_PROVIDERS,
+} from './settingsStore';
 
 export type ProviderId = 'gemini' | 'openrouter' | 'openai' | 'anthropic' | 'custom' | 'ollama';
 
@@ -86,7 +87,7 @@ export function resolveFallbackDefaultChatProvider(
   if (orKey) {
     return {
       provider: 'openrouter',
-      model: resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), undefined, getContentMode()),
+      model: getSelectedModelForProvider('openrouter') || OPENROUTER_DEFAULT_PAID_MODEL,
     };
   }
   return { provider: 'gemini', model: DEFAULT_TEXT_MODEL };
@@ -96,20 +97,16 @@ export type ResponseSpeedLevel = 'low' | 'medium' | 'high';
 export const STORAGE_KEY_RESPONSE_SPEED = 'sierra_response_speed';
 
 export function getResponseSpeed(): ResponseSpeedLevel {
-  if (typeof localStorage === 'undefined') return 'medium';
-  const raw = (localStorage.getItem(STORAGE_KEY_RESPONSE_SPEED) || '').toLowerCase();
-  if (raw === 'low' || raw === 'medium' || raw === 'high') {
-    return raw;
-  }
-  return 'medium';
+  return getUnifiedSettings().responseSpeed;
 }
 
 export function setResponseSpeed(level: ResponseSpeedLevel): ResponseSpeedLevel {
   const safeLevel: ResponseSpeedLevel =
     level === 'low' || level === 'medium' || level === 'high' ? level : 'medium';
-  if (typeof localStorage !== 'undefined') {
-    localStorage.setItem(STORAGE_KEY_RESPONSE_SPEED, safeLevel);
-  }
+  updateUnifiedSettings((draft) => {
+    draft.responseSpeed = safeLevel;
+    return draft;
+  });
   return safeLevel;
 }
 
@@ -350,177 +347,35 @@ export const STORAGE_KEY_KEYS = 'omni_provider_keys';
 export const STORAGE_KEY_EXPLICIT_CHAT_PROVIDER = 'sierra_explicit_chat_provider_v1';
 
 /**
- * Unifies and migrates existing saved values across storage keys into a single source of truth
- * without losing any API keys, endpoints, or model choices.
+ * Unifies and migrates all legacy localStorage settings keys into the single
+ * `omni_unified_settings_v1` JSON store without losing API keys or choices.
  */
 export function migrateSettingsStorageSingleSourceOfTruth(): void {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
-    const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
-    const rawKeys = localStorage.getItem(STORAGE_KEY_KEYS);
-    const keysMap: Record<string, string> = rawKeys ? JSON.parse(rawKeys) : {};
-
-    let configChanged = false;
-    let keysChanged = false;
-
-    // 1. Unify and normalize OpenRouter API key across sierra_openrouter_api_key, omni_providers_config.openrouter.apiKey, and omni_provider_keys.openrouter
-    const directOrKey = normalizeOpenRouterApiKey(localStorage.getItem('sierra_openrouter_api_key'));
-    const configOrKey = normalizeOpenRouterApiKey(configMap.openrouter?.apiKey);
-    const mapOrKey = normalizeOpenRouterApiKey(keysMap.openrouter);
-    const unifiedOrKey = directOrKey || configOrKey || mapOrKey;
-
-    if (unifiedOrKey) {
-      if (localStorage.getItem('sierra_openrouter_api_key') !== unifiedOrKey) {
-        localStorage.setItem('sierra_openrouter_api_key', unifiedOrKey);
-      }
-      if (!configMap.openrouter) configMap.openrouter = {};
-      if (configMap.openrouter.apiKey !== unifiedOrKey) {
-        configMap.openrouter.apiKey = unifiedOrKey;
-        configChanged = true;
-      }
-      if (keysMap.openrouter !== unifiedOrKey) {
-        keysMap.openrouter = unifiedOrKey;
-        keysChanged = true;
-      }
-    }
-
-    // 2. Unify Gemini and other provider keys between STORAGE_KEY_CONFIG and STORAGE_KEY_KEYS
-    for (const pid of ['gemini', 'openai', 'anthropic', 'custom'] as const) {
-      const cKey = (configMap[pid]?.apiKey || '').trim();
-      const kKey = (keysMap[pid] || '').trim();
-      const unified = cKey || kKey;
-      if (unified) {
-        if (!configMap[pid]) configMap[pid] = {};
-        if (configMap[pid].apiKey !== unified) {
-          configMap[pid].apiKey = unified;
-          configChanged = true;
-        }
-        if (keysMap[pid] !== unified) {
-          keysMap[pid] = unified;
-          keysChanged = true;
-        }
-      }
-    }
-
-    // 3. Sync OpenRouter model settings into omni_providers_config.openrouter without resetting user choice
-    const orSettings = getOpenRouterModelSettings();
-    if (!configMap.openrouter) configMap.openrouter = {};
-    if (orSettings.selectedModel && configMap.openrouter.selectedModel !== orSettings.selectedModel) {
-      configMap.openrouter.selectedModel = orSettings.selectedModel;
-      configChanged = true;
-    }
-
-    // 4. Fix stale `omni_active_provider = 'ollama'` when session starts with OpenRouter voice/live provider
-    // and Ollama is still at its unreachable localhost default without an explicit user selection of Ollama.
-    const currentActive = localStorage.getItem(STORAGE_KEY_ACTIVE);
-    const explicitProvider = localStorage.getItem(STORAGE_KEY_EXPLICIT_CHAT_PROVIDER);
-    const voiceProv = localStorage.getItem('sierra_voice_provider');
-    const liveProv = localStorage.getItem('sierra_live_voice_provider');
-    const ollamaUrl = (configMap.ollama?.baseUrl || 'http://localhost:11434').trim();
-    const isDefaultLocalhostOllama =
-      !ollamaUrl || ollamaUrl === 'http://localhost:11434' || ollamaUrl === 'http://127.0.0.1:11434';
-
-    if (
-      currentActive === 'ollama' &&
-      explicitProvider !== 'ollama' &&
-      isDefaultLocalhostOllama &&
-      (voiceProv === 'openrouter' || liveProv === 'openrouter' || Boolean(unifiedOrKey))
-    ) {
-      const nextProv = unifiedOrKey || voiceProv === 'openrouter' || liveProv === 'openrouter'
-        ? 'openrouter'
-        : 'gemini';
-      localStorage.setItem(STORAGE_KEY_ACTIVE, nextProv);
-      void syncNonSecretStateToNative(STORAGE_KEY_ACTIVE, nextProv);
-    }
-
-    if (configChanged) {
-      const serialized = JSON.stringify(configMap);
-      localStorage.setItem(STORAGE_KEY_CONFIG, serialized);
-    }
-    if (keysChanged) {
-      localStorage.setItem(STORAGE_KEY_KEYS, JSON.stringify(keysMap));
-    }
-  } catch {
-    // ignore storage errors
-  }
+  migrateLegacySettingsIntoUnifiedStore();
 }
 
 export function getNativeStoredKeys(): Record<string, string> {
+  const keys = getUnifiedSettings().keys;
   const result: Record<string, string> = {};
-  try {
-    if (typeof localStorage !== 'undefined') {
-      // 1. Read directly from the primary persistent storage (STORAGE_KEY_CONFIG)
-      // where model and provider configurations reside
-      const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
-      if (rawConfig) {
-        const parsed = JSON.parse(rawConfig);
-        for (const [id, conf] of Object.entries(parsed as Record<string, any>)) {
-          if (conf?.apiKey) {
-            result[id] = conf.apiKey;
-          }
-        }
-      }
-      // 2. Check legacy / auxiliary keys storage
-      const rawKeys = localStorage.getItem(STORAGE_KEY_KEYS);
-      if (rawKeys) {
-        const parsedKeys = JSON.parse(rawKeys);
-        for (const [id, key] of Object.entries(parsedKeys as Record<string, string>)) {
-          if (key && !result[id]) {
-            result[id] = key;
-          }
-        }
-      }
-      // 3. Always give sierra_openrouter_api_key precedence for openrouter so stale cache never overrides a newly saved key
-      const directOrKey = normalizeOpenRouterApiKey(localStorage.getItem('sierra_openrouter_api_key'));
-      if (directOrKey) {
-        result.openrouter = directOrKey;
-      } else if (result.openrouter) {
-        result.openrouter = normalizeOpenRouterApiKey(result.openrouter);
-      }
+  for (const [k, v] of Object.entries(keys)) {
+    if (typeof v === 'string' && v.trim()) {
+      result[k] = k === 'openrouter' ? normalizeOpenRouterApiKey(v) : v.trim();
     }
-  } catch {}
+  }
   return result;
 }
 
-function saveNativeStoredKey(providerId: string, apiKey: string) {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    const effectiveVal = providerId === 'openrouter' ? normalizeOpenRouterApiKey(apiKey) : apiKey;
-    // Persist to the same on-device storage key (STORAGE_KEY_CONFIG) as model selection
-    const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
-    const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
-    if (!configMap[providerId]) configMap[providerId] = {};
-    if (effectiveVal) {
-      configMap[providerId].apiKey = effectiveVal;
-    } else {
-      delete configMap[providerId].apiKey;
-    }
-    localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(configMap));
-
-    // Mirror to auxiliary keys storage for compatibility
-    const rawKeys = localStorage.getItem(STORAGE_KEY_KEYS);
-    const keysMap: Record<string, string> = rawKeys ? JSON.parse(rawKeys) : {};
-    if (effectiveVal) {
-      keysMap[providerId] = effectiveVal;
-    } else {
-      delete keysMap[providerId];
-    }
-    localStorage.setItem(STORAGE_KEY_KEYS, JSON.stringify(keysMap));
-    if (providerId === 'openrouter') {
-      setOpenRouterApiKey(effectiveVal);
-    }
-  } catch {}
-}
-
 function getDefaultProvidersMap(): Record<string, ProviderInfo> {
+  const unified = getUnifiedSettings();
   const keys = getNativeStoredKeys();
-  const orSettings = getOpenRouterModelSettings();
+  const chatProviders = unified.chat.providers;
   return {
     gemini: {
-      id: "gemini",
-      name: "Google Gemini",
-      selectedModel: "gemini-3.5-flash-lite",
+      id: 'gemini',
+      name: 'Google Gemini',
+      selectedModel: chatProviders.gemini?.selectedModel || 'gemini-3.5-flash-lite',
+      customModel: chatProviders.gemini?.customModel || undefined,
+      thinkingLevel: unified.live.thinkingLevel || chatProviders.gemini?.thinkingLevel || undefined,
       hasKey: Boolean(keys.gemini),
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.gemini,
       capabilities: {
@@ -534,11 +389,14 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
       },
     },
     openrouter: {
-      id: "openrouter",
-      name: "OpenRouter",
-      selectedModel: resolveEffectiveOpenRouterModel(orSettings, undefined, getContentMode()),
-      customModel: orSettings.customModelSlug || undefined,
-      baseUrl: "https://openrouter.ai/api/v1",
+      id: 'openrouter',
+      name: 'OpenRouter',
+      selectedModel:
+        chatProviders.openrouter?.customModel?.trim() ||
+        chatProviders.openrouter?.selectedModel ||
+        OPENROUTER_DEFAULT_PAID_MODEL,
+      customModel: chatProviders.openrouter?.customModel || undefined,
+      baseUrl: chatProviders.openrouter?.baseUrl || 'https://openrouter.ai/api/v1',
       hasKey: Boolean(getOpenRouterApiKey() || keys.openrouter),
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.openrouter,
       capabilities: {
@@ -552,10 +410,11 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
       },
     },
     openai: {
-      id: "openai",
-      name: "OpenAI",
-      selectedModel: "gpt-4o",
-      baseUrl: "https://api.openai.com/v1",
+      id: 'openai',
+      name: 'OpenAI',
+      selectedModel: chatProviders.openai?.selectedModel || 'gpt-4o',
+      customModel: chatProviders.openai?.customModel || undefined,
+      baseUrl: chatProviders.openai?.baseUrl || 'https://api.openai.com/v1',
       hasKey: Boolean(keys.openai),
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.openai,
       capabilities: {
@@ -569,10 +428,11 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
       },
     },
     anthropic: {
-      id: "anthropic",
-      name: "Anthropic Claude",
-      selectedModel: "claude-3-7-sonnet-latest",
-      baseUrl: "https://api.anthropic.com/v1",
+      id: 'anthropic',
+      name: 'Anthropic Claude',
+      selectedModel: chatProviders.anthropic?.selectedModel || 'claude-3-7-sonnet-latest',
+      customModel: chatProviders.anthropic?.customModel || undefined,
+      baseUrl: chatProviders.anthropic?.baseUrl || 'https://api.anthropic.com/v1',
       hasKey: Boolean(keys.anthropic),
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.anthropic,
       capabilities: {
@@ -586,10 +446,11 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
       },
     },
     custom: {
-      id: "custom",
-      name: "Custom OpenAI-Compatible",
-      selectedModel: "llama-3.3-70b-versatile",
-      baseUrl: "https://api.groq.com/openai/v1",
+      id: 'custom',
+      name: 'Custom OpenAI-Compatible',
+      selectedModel: chatProviders.custom?.selectedModel || 'llama-3.3-70b-versatile',
+      customModel: chatProviders.custom?.customModel || undefined,
+      baseUrl: chatProviders.custom?.baseUrl || 'https://api.groq.com/openai/v1',
       hasKey: Boolean(keys.custom),
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.custom,
       capabilities: {
@@ -603,10 +464,11 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
       },
     },
     ollama: {
-      id: "ollama",
-      name: "Ollama (Local/Host)",
-      selectedModel: "llama3.2",
-      baseUrl: "http://localhost:11434",
+      id: 'ollama',
+      name: 'Ollama (Local/Host)',
+      selectedModel: chatProviders.ollama?.selectedModel || 'llama3.2',
+      customModel: chatProviders.ollama?.customModel || undefined,
+      baseUrl: chatProviders.ollama?.baseUrl || 'http://localhost:11434',
       hasKey: true,
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.ollama,
       capabilities: {
@@ -622,46 +484,33 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
   };
 }
 
-// Reactive Store for Cross-Component Synchronization (Settings & Chat)
+// Reactive Store for Cross-Component Synchronization (Settings, Home, Live & Chat)
 const providerListeners = new Set<() => void>();
 
 export function subscribeProviders(listener: () => void): () => void {
   providerListeners.add(listener);
+  const unsubUnified = subscribeUnifiedSettings(listener);
   return () => {
     providerListeners.delete(listener);
+    unsubUnified();
   };
 }
 
 export function getActiveProviderId(): string {
-  migrateSettingsStorageSingleSourceOfTruth();
-  if (typeof localStorage !== 'undefined') {
-    const active = localStorage.getItem(STORAGE_KEY_ACTIVE);
-    if (active && PROVIDER_METADATA[active]) return active;
-  }
+  const active = getUnifiedSettings().chat.activeProvider;
+  if (active && PROVIDER_METADATA[active]) return active;
   return 'gemini';
 }
 
 export function getSelectedModelForProvider(providerId: string): string {
-  if (providerId === 'openrouter') {
-    return resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), undefined, getContentMode());
-  }
-  if (typeof localStorage !== 'undefined') {
-    try {
-      if (providerId === 'gemini') {
-        const textCustom = getStoredTextCustomModel();
-        if (textCustom) return textCustom;
-      }
-      const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
-      if (rawConfig) {
-        const configMap = JSON.parse(rawConfig);
-        const custom = configMap[providerId]?.customModel;
-        if (custom && typeof custom === 'string' && custom.trim()) {
-          return custom.trim();
-        }
-        const saved = configMap[providerId]?.selectedModel;
-        if (saved && saved !== 'custom-model' && saved !== 'custom-ollama') return saved;
-      }
-    } catch {}
+  const entry = getUnifiedSettings().chat.providers[providerId];
+  if (entry) {
+    const custom = (entry.customModel || '').trim();
+    if (custom) return custom;
+    const saved = (entry.selectedModel || '').trim();
+    if (saved && saved !== 'custom-model' && saved !== 'custom-ollama') {
+      return saved;
+    }
   }
   return PROVIDER_METADATA[providerId]?.models[0]?.id || DEFAULT_TEXT_MODEL;
 }
@@ -670,30 +519,10 @@ export function getModelsForProvider(providerId: string): ModelOption[] {
   const meta = PROVIDER_METADATA[providerId];
   const list = meta?.models ? [...meta.models] : [];
 
-  if (providerId === 'openrouter') {
-    const orSettings = getOpenRouterModelSettings();
-    if (orSettings.customModelSlug && !list.some((m) => m.id === orSettings.customModelSlug)) {
-      list.push({ id: orSettings.customModelSlug, name: `${orSettings.customModelSlug} (Custom Slug)` });
-    }
-    if (orSettings.selectedModel && !list.some((m) => m.id === orSettings.selectedModel)) {
-      const label = orSettings.selectedModel.endsWith(':free')
-        ? formatOpenRouterFreeModelLabel(orSettings.selectedModel)
-        : orSettings.selectedModel;
-      list.push({ id: orSettings.selectedModel, name: label });
-    }
-  }
-
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
-      if (rawConfig) {
-        const configMap = JSON.parse(rawConfig);
-        const custom = configMap[providerId]?.customModel;
-        if (custom && typeof custom === 'string' && custom.trim() && !list.some(m => m.id === custom.trim())) {
-          list.push({ id: custom.trim(), name: `${custom.trim()} (Custom)` });
-        }
-      }
-    } catch {}
+  const entry = getUnifiedSettings().chat.providers[providerId];
+  const custom = (entry?.customModel || '').trim();
+  if (custom && !list.some((m) => m.id === custom)) {
+    list.push({ id: custom, name: `${custom} (Custom)` });
   }
 
   const currentSelected = getSelectedModelForProvider(providerId);
@@ -701,7 +530,7 @@ export function getModelsForProvider(providerId: string): ModelOption[] {
     currentSelected &&
     currentSelected !== 'custom-model' &&
     currentSelected !== 'custom-ollama' &&
-    !list.some(m => m.id === currentSelected)
+    !list.some((m) => m.id === currentSelected)
   ) {
     const label =
       providerId === 'openrouter' && currentSelected.endsWith(':free')
@@ -741,9 +570,10 @@ function getActiveProviderSnapshot(): ActiveProviderSnapshot {
 
 export function emitProviderChange() {
   providerStoreVersion++;
+  const active = getActiveProviderId();
   cachedSnapshot = {
-    activeProvider: getActiveProviderId(),
-    selectedModel: getSelectedModelForProvider(getActiveProviderId()),
+    activeProvider: active,
+    selectedModel: getSelectedModelForProvider(active),
     version: providerStoreVersion,
   };
   for (const listener of providerListeners) {
@@ -758,21 +588,6 @@ export function emitProviderChange() {
       window.dispatchEvent(new CustomEvent('omni_providers_updated'));
     } catch {}
   }
-}
-
-if (typeof window !== 'undefined') {
-  window.addEventListener('storage', (e) => {
-    if (
-      e.key === STORAGE_KEY_ACTIVE ||
-      e.key === STORAGE_KEY_CONFIG ||
-      e.key === 'sierra_openrouter_api_key' ||
-      e.key === 'sierra_openrouter_model_settings_v1'
-    ) {
-      emitProviderChange();
-    }
-  });
-  window.addEventListener('sierra_openrouter_key_updated', () => emitProviderChange());
-  window.addEventListener('sierra_openrouter_settings_updated', () => emitProviderChange());
 }
 
 export function useActiveProviderConfig() {
@@ -810,79 +625,41 @@ export function useActiveProviderConfig() {
 }
 
 export async function getProvidersConfig(): Promise<ProvidersConfigResponse> {
-  const keys = getNativeStoredKeys();
-  const rawConfig = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_CONFIG) : null;
-  const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
-  const active = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_KEY_ACTIVE)) || "gemini";
+  const unified = getUnifiedSettings();
+  const providers = getDefaultProvidersMap();
+  const active = unified.chat.activeProvider || 'gemini';
 
   if (Capacitor.isNativePlatform() || (typeof window === 'undefined' && typeof process !== 'undefined')) {
-    try {
-      const providers = getDefaultProvidersMap();
-      if (rawConfig) {
-        for (const [id, prov] of Object.entries(configMap as Record<string, Partial<ProviderInfo>>)) {
-          if (providers[id]) {
+    return { activeProvider: active, providers };
+  }
+
+  try {
+    const res = await fetch('/api/providers/config', {
+      headers: {
+        Accept: 'application/json',
+      },
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.includes('application/json')) {
+      const json = await res.json();
+      if (json?.providers) {
+        for (const [id, serverProv] of Object.entries(json.providers as Record<string, ProviderInfo>)) {
+          if (providers[id] && serverProv?.hasKey) {
             providers[id] = {
               ...providers[id],
-              ...prov,
-              hasKey: Boolean(keys[id] || (prov as any).apiKey),
+              hasKey: true,
             };
           }
         }
       }
-      return { activeProvider: active, providers };
-    } catch {
-      return { activeProvider: "gemini", providers: getDefaultProvidersMap() };
     }
-  }
-
-  const res = await fetch('/api/providers/config', {
-    headers: {
-      'Accept': 'application/json',
-    },
-  });
-
-  const contentType = res.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    const text = await res.text();
-    throw new Error(`Server returned non-JSON response (${res.status}): ${text.slice(0, 120)}`);
-  }
-
-  if (!res.ok) throw new Error(`Failed to load providers config: ${res.statusText}`);
-  const json = await res.json();
-
-  // Merge server response with persistent client storage so local user customizations take precedence
-  const effectiveActive = (typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_KEY_ACTIVE)) || json.activeProvider || 'gemini';
-  const mergedProviders = { ...json.providers };
-
-  for (const [id, prov] of Object.entries(mergedProviders as Record<string, ProviderInfo>)) {
-    const local = configMap[id];
-    if (local) {
-      if (local.selectedModel) prov.selectedModel = local.selectedModel;
-      if (local.customModel) prov.customModel = local.customModel;
-      if (local.baseUrl) prov.baseUrl = local.baseUrl;
-      if (local.thinkingLevel) prov.thinkingLevel = local.thinkingLevel;
-      if (local.apiKey || keys[id]) prov.hasKey = true;
-    }
-  }
-
-  // Synchronize active provider and models to client localStorage cache
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.setItem(STORAGE_KEY_ACTIVE, effectiveActive);
-      for (const [id, prov] of Object.entries(mergedProviders as Record<string, ProviderInfo>)) {
-        if (!configMap[id]) configMap[id] = {};
-        if (prov.selectedModel && !configMap[id].selectedModel) configMap[id].selectedModel = prov.selectedModel;
-        if (prov.customModel && !configMap[id].customModel) configMap[id].customModel = prov.customModel;
-        if (prov.baseUrl && !configMap[id].baseUrl) configMap[id].baseUrl = prov.baseUrl;
-      }
-      localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(configMap));
-      emitProviderChange();
-    } catch {}
+  } catch {
+    // Non-fatal: unified client store remains authoritative
   }
 
   return {
-    activeProvider: effectiveActive,
-    providers: mergedProviders,
+    activeProvider: active,
+    providers,
   };
 }
 
@@ -895,106 +672,109 @@ export async function saveProviderConfig(data: {
   baseUrl?: string;
   thinkingLevel?: ThinkingLevel | string;
 }): Promise<{ success: boolean; activeProvider: string }> {
-  // Always update persistent client storage cache synchronously for instant UI reactivity
-  let active = 'gemini';
-  try {
-    if (typeof localStorage !== 'undefined') {
-      active = localStorage.getItem(STORAGE_KEY_ACTIVE) || 'gemini';
+  let resultingActive = 'gemini';
+  let didChangeOpenRouterKey = false;
+  let didChangeLiveModel = false;
+
+  const nextSettings = updateUnifiedSettings(
+    (draft) => {
       if (data.activeProvider) {
-        active = data.activeProvider;
-        localStorage.setItem(STORAGE_KEY_ACTIVE, active);
-        localStorage.setItem(STORAGE_KEY_EXPLICIT_CHAT_PROVIDER, active);
-        void syncNonSecretStateToNative(STORAGE_KEY_ACTIVE, active);
+        const nextActive = data.activeProvider.trim().toLowerCase() === 'google'
+          ? 'gemini'
+          : data.activeProvider.trim();
+        draft.chat.activeProvider = nextActive;
+        draft.chat.explicitProvider = nextActive;
       }
+
       if (data.providerId) {
-        const rawConfig = localStorage.getItem(STORAGE_KEY_CONFIG);
-        const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
-        if (!configMap[data.providerId]) configMap[data.providerId] = {};
+        const pid = data.providerId;
+        const def = DEFAULT_UNIFIED_PROVIDERS[pid] || {
+          selectedModel: '',
+          customModel: '',
+          baseUrl: '',
+        };
+        const currentEntry = draft.chat.providers[pid] || { ...def };
+
         if (data.model !== undefined) {
-          configMap[data.providerId].selectedModel = data.model;
-          if (data.providerId === 'gemini' && !isGeminiLiveModel(data.model)) {
-            setStoredTextModel(data.model);
+          const cleanModel = data.model.trim();
+          currentEntry.selectedModel = cleanModel || def.selectedModel;
+          if (
+            data.customModel === undefined &&
+            cleanModel &&
+            cleanModel !== 'custom-model' &&
+            cleanModel !== 'custom-ollama' &&
+            cleanModel !== currentEntry.customModel
+          ) {
+            currentEntry.customModel = '';
           }
-          if (data.providerId === 'openrouter') {
-            saveOpenRouterModelSettings({
-              selectedModel: data.model,
-              ...(data.customModel === undefined ? { customSlug: '', customModelSlug: '' } : {}),
-              ...(data.model.endsWith(':free') ? { tryFreeFirst: false } : {}),
-            });
+          if (pid === 'gemini' && cleanModel && isGeminiLiveModel(cleanModel)) {
+            draft.live.geminiModel = cleanModel;
+            didChangeLiveModel = true;
           }
         }
         if (data.customModel !== undefined) {
-          const trimmedCustom = data.customModel.trim();
-          if (trimmedCustom) {
-            configMap[data.providerId].customModel = trimmedCustom;
-          } else {
-            delete configMap[data.providerId].customModel;
-          }
-          if (data.providerId === 'gemini') {
-            setStoredTextCustomModel(trimmedCustom);
-          }
-          if (data.providerId === 'openrouter') {
-            saveOpenRouterModelSettings({ customSlug: trimmedCustom, customModelSlug: trimmedCustom });
-          }
+          currentEntry.customModel = data.customModel.trim();
         }
-        if (data.baseUrl !== undefined) configMap[data.providerId].baseUrl = data.baseUrl;
+        if (data.baseUrl !== undefined) {
+          currentEntry.baseUrl = data.baseUrl.trim();
+        }
         if (data.thinkingLevel !== undefined) {
           const validatedLevel = validateThinkingLevel(data.thinkingLevel);
-          configMap[data.providerId].thinkingLevel = validatedLevel;
-          if (data.providerId === 'gemini') {
-            localStorage.setItem('sierra_gemini_thinking_level', validatedLevel);
+          currentEntry.thinkingLevel = validatedLevel;
+          if (pid === 'gemini') {
+            draft.live.thinkingLevel = validatedLevel;
           }
         }
-        // Save the API key to the exact same persistent on-device storage object as the other settings
         if (data.apiKey !== undefined && data.apiKey.trim() !== '') {
           const cleanKey =
-            data.providerId === 'openrouter'
-              ? normalizeOpenRouterApiKey(data.apiKey)
-              : data.apiKey.trim();
+            pid === 'openrouter' ? normalizeOpenRouterApiKey(data.apiKey) : data.apiKey.trim();
           if (cleanKey) {
-            configMap[data.providerId].apiKey = cleanKey;
-            saveNativeStoredKey(data.providerId, cleanKey);
-            if (data.providerId === 'openrouter') {
-              setOpenRouterApiKey(cleanKey);
+            (draft.keys as Record<string, string>)[pid] = cleanKey;
+            if (pid === 'openrouter') {
+              didChangeOpenRouterKey = true;
             }
           }
         }
-        const serializedConfig = JSON.stringify(configMap);
-        localStorage.setItem(STORAGE_KEY_CONFIG, serializedConfig);
-        void syncNonSecretStateToNative(STORAGE_KEY_CONFIG, serializedConfig);
+        draft.chat.providers[pid] = currentEntry;
       }
-    }
-  } catch (e: any) {
-    console.warn('[saveProviderConfig] Client cache update error:', e);
-  }
 
-  // Notify all UI subscribers immediately
+      resultingActive = draft.chat.activeProvider;
+      return draft;
+    },
+    [
+      'omni_providers_updated',
+      ...(didChangeOpenRouterKey ? ['sierra_openrouter_key_updated'] : []),
+      ...(didChangeLiveModel ? ['sierra_live_model_updated'] : []),
+    ]
+  );
+
+  resultingActive = nextSettings.chat.activeProvider;
   emitProviderChange();
 
   if (Capacitor.isNativePlatform() || (typeof window === 'undefined' && typeof process !== 'undefined')) {
-    return { success: true, activeProvider: active };
+    return { success: true, activeProvider: resultingActive };
   }
 
-  const res = await fetch('/api/providers/config', {
-    method: 'POST',
-    headers: { 
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-    },
-    body: JSON.stringify(data),
-  });
-
-  const contentType = res.headers.get('content-type') || '';
-  if (!contentType.includes('application/json')) {
-    const text = await res.text();
-    throw new Error(`Server returned non-JSON response (${res.status}): ${text.slice(0, 120)}`);
+  try {
+    const res = await fetch('/api/providers/config', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(data),
+    });
+    if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        await res.json();
+      }
+    }
+  } catch {
+    // Client unified store is already persisted cleanly
   }
 
-  const json = await res.json();
-  if (!res.ok || json.success === false) {
-    throw new Error(json.error || `Failed to save provider config (${res.status})`);
-  }
-  return json;
+  return { success: true, activeProvider: resultingActive };
 }
 
 export async function testProviderConnection(data: {
@@ -1184,7 +964,7 @@ export async function streamChat(
   if (isGeminiLiveModel(requestedModel)) {
     const keys = getNativeStoredKeys();
     const effectiveKey = (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : '') || keys[params.provider || 'gemini'] || keys.gemini || '';
-    const customWsUrl = typeof localStorage !== 'undefined' ? localStorage.getItem('sierra_live_voice_endpoint') || undefined : undefined;
+    const customWsUrl = getUnifiedSettings().live.geminiWsUrl || undefined;
 
     if (effectiveKey) {
       let cancelLiveWs: (() => void) | null = null;
@@ -1245,16 +1025,10 @@ export async function streamChat(
 
   // Direct client-side OpenRouter text chat (works on both native Android and web, reusing the existing OpenRouter key)
   if (effectiveProvider === 'openrouter') {
-    const keys = getNativeStoredKeys();
     const resolvedOrKey = resolveOpenRouterApiKeyWithSource();
-    const fallbackStoreKey = keys.openrouter ? normalizeOpenRouterApiKey(keys.openrouter) : '';
-    const orKey = resolvedOrKey.apiKey || fallbackStoreKey;
-    const keySource = resolvedOrKey.apiKey
-      ? resolvedOrKey.source
-      : fallbackStoreKey
-        ? 'localStorage:getNativeStoredKeys.openrouter'
-        : 'none';
-    const keyLast4 = orKey ? orKey.slice(-4) : 'none';
+    const orKey = resolvedOrKey.apiKey;
+    const keySource = resolvedOrKey.source;
+    const keyLast4 = resolvedOrKey.last4 || 'none';
     if (!orKey) {
       const keyErr = new Error('OpenRouter API key is missing. Paste your OpenRouter key in Settings.');
       addDebugLog('Chat:APIError', `[OpenRouter] ${keyErr.message}`);
@@ -1262,14 +1036,11 @@ export async function streamChat(
       return () => controller.abort();
     }
 
-    const orSettings = getOpenRouterModelSettings();
     const effectiveMode = params.contentMode || getContentMode();
-    // Honor explicitly selected Chat model (including manually picked :free models in 18+/mature mode);
-    // only use resolveEffectiveOpenRouterModel when no non-Live model was supplied.
     let targetModel =
       params.model && !isGeminiLiveModel(params.model)
         ? params.model.trim()
-        : resolveEffectiveOpenRouterModel(orSettings, undefined, effectiveMode);
+        : getSelectedModelForProvider('openrouter');
 
     addDebugLog(
       'Chat:OpenRouterKey',
@@ -1400,8 +1171,7 @@ export async function streamChat(
   // On native Capacitor, call provider APIs directly from client with saved keys and endpoints
   if (Capacitor.isNativePlatform()) {
     const keys = getNativeStoredKeys();
-    const rawConfig = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_CONFIG) : null;
-    const configMap: Record<string, any> = rawConfig ? JSON.parse(rawConfig) : {};
+    const configMap = getUnifiedSettings().chat.providers;
 
     // 1. Google Gemini Provider
     if (effectiveProvider === 'gemini') {
@@ -1685,7 +1455,7 @@ export async function streamChat(
 
     // 2. OpenAI & Custom OpenAI-compatible Provider (Groq, OpenRouter, DeepSeek, etc.)
     if (effectiveProvider === 'openai' || effectiveProvider === 'custom') {
-      const effectiveKey = keys[effectiveProvider] || configMap[effectiveProvider]?.apiKey;
+      const effectiveKey = keys[effectiveProvider];
       if (effectiveProvider === 'openai' && !effectiveKey) {
         callbacks.onError(new Error("OpenAI API key is required. Please set your key in Settings."));
         return () => controller.abort();
@@ -1735,6 +1505,11 @@ export async function streamChat(
             return;
           }
 
+          callbacks.onMetadata?.({
+            answeredModel: model,
+            provider: effectiveProvider,
+          });
+
           const reader = res.body?.getReader();
           if (!reader) {
             callbacks.onError(new Error('No response stream available.'));
@@ -1781,7 +1556,7 @@ export async function streamChat(
 
     // 3. Anthropic Claude Provider
     if (effectiveProvider === 'anthropic') {
-      const effectiveKey = keys.anthropic || configMap.anthropic?.apiKey;
+      const effectiveKey = keys.anthropic;
       if (!effectiveKey) {
         callbacks.onError(new Error("Anthropic API key is required. Please set your key in Settings."));
         return () => controller.abort();
@@ -1825,6 +1600,11 @@ export async function streamChat(
             callbacks.onError(new Error(`Anthropic API error (${res.status}): ${errText.slice(0, 200)}`));
             return;
           }
+
+          callbacks.onMetadata?.({
+            answeredModel: model,
+            provider: 'anthropic',
+          });
 
           const reader = res.body?.getReader();
           if (!reader) {
@@ -1908,6 +1688,11 @@ export async function streamChat(
             return;
           }
 
+          callbacks.onMetadata?.({
+            answeredModel: model,
+            provider: 'ollama',
+          });
+
           const reader = res.body?.getReader();
           if (!reader) {
             callbacks.onError(new Error('No response stream available.'));
@@ -1943,9 +1728,8 @@ export async function streamChat(
               const fallback = resolveFallbackDefaultChatProvider();
               addDebugLog(
                 'Chat:OllamaFallback',
-                `${OLLAMA_UNREACHABLE_MESSAGE} — falling back to default provider "${fallback.provider}" (${fallback.model})`,
+                `${OLLAMA_UNREACHABLE_MESSAGE} — falling back for this turn to "${fallback.provider}" (${fallback.model}) without changing stored provider`,
               );
-              void saveProviderConfig({ activeProvider: fallback.provider });
               if (callbacks.onMetadata) {
                 callbacks.onMetadata({
                   ollamaFallbackNotice: OLLAMA_UNREACHABLE_MESSAGE,
@@ -2111,9 +1895,8 @@ export async function streamChat(
         const fallback = resolveFallbackDefaultChatProvider();
         addDebugLog(
           'Chat:OllamaFallback',
-          `${OLLAMA_UNREACHABLE_MESSAGE} — falling back to default provider "${fallback.provider}" (${fallback.model})`,
+          `${OLLAMA_UNREACHABLE_MESSAGE} — falling back for this turn to "${fallback.provider}" (${fallback.model}) without changing stored provider`,
         );
-        void saveProviderConfig({ activeProvider: fallback.provider });
         if (callbacks.onMetadata) {
           callbacks.onMetadata({
             ollamaFallbackNotice: OLLAMA_UNREACHABLE_MESSAGE,

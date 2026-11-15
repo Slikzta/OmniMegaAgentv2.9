@@ -971,13 +971,13 @@ test("Client-Side Content Mode Persistence and UI Connection", async () => {
   const chatCode = fs.readFileSync("src/components/ChatInterface.tsx", "utf-8");
   const settingsCode = fs.readFileSync("src/components/Settings.tsx", "utf-8");
   
-  // ChatInterface connects contentMode to streamChat
-  assert.ok(chatCode.includes("sierra_content_mode"), "ChatInterface must persist contentMode in localStorage");
+  // ChatInterface connects contentMode from unified store to streamChat
+  assert.ok(chatCode.includes("useContentMode"), "ChatInterface must read contentMode from unified store");
   assert.ok(chatCode.includes("buildSierraSystemInstruction(selectedPersonaId, contentMode"), "ChatInterface must build system instruction with active contentMode");
   assert.ok(chatCode.includes("contentMode,"), "ChatInterface must pass contentMode to streamChat");
   
   // Settings provides Content Mode controls and multi-provider compatibility matrix
-  assert.ok(settingsCode.includes("sierra_content_mode"), "Settings must read and persist contentMode");
+  assert.ok(settingsCode.includes("useContentMode"), "Settings must read and persist contentMode via unified store");
   assert.ok(settingsCode.includes("Multi-Provider & Model Compatibility Matrix"), "Settings must render compatibility matrix");
   assert.ok(settingsCode.includes("sierra_custom_directives"), "Settings must support custom directives");
 });
@@ -1058,10 +1058,11 @@ test("Shared Provider and Model Selection Synchronization", async () => {
   assert.ok(settingsCode.includes("PROVIDER_METADATA"), "Settings.tsx must reference PROVIDER_METADATA");
   assert.ok(settingsCode.includes("from '../lib/providers'"), "Settings.tsx must import from providers.ts");
 
-  // 3. ChatInterface.tsx must use useActiveProviderConfig and pass provider to streamChat
+  // 3. ChatInterface.tsx must use useActiveProviderConfig, pass provider to streamChat, and show read-only navigable chip
   assert.ok(chatCode.includes("useActiveProviderConfig"), "ChatInterface.tsx must use useActiveProviderConfig");
   assert.ok(chatCode.includes("provider: activeProvider,"), "ChatInterface.tsx must pass activeProvider to streamChat");
-  assert.ok(chatCode.includes("availableChatModels"), "ChatInterface.tsx must derive models from active provider");
+  assert.ok(chatCode.includes('data-testid="chat-active-model-chip"'), "ChatInterface.tsx must display read-only active model chip");
+  assert.ok(chatCode.includes("onOpenSettings?.('chat')"), "ChatInterface.tsx chip must navigate to Settings chat section");
 
   // 4. Default model resolution
   assert.strictEqual(getSelectedModelForProvider("gemini"), "gemini-3.5-flash-lite");
@@ -1078,6 +1079,7 @@ test("Per-Provider Settings Persistence & Key Preservation", async () => {
     STORAGE_KEY_CONFIG, 
     STORAGE_KEY_ACTIVE 
   } = await import("../src/lib/providers.ts");
+  const { STORAGE_KEY_UNIFIED_SETTINGS } = await import("../src/lib/settingsStore.ts");
 
   // Mock localStorage for isolated lifecycle test
   const storageMock: Record<string, string> = {};
@@ -1086,6 +1088,8 @@ test("Per-Provider Settings Persistence & Key Preservation", async () => {
     setItem: (key: string, val: string) => { storageMock[key] = String(val); },
     removeItem: (key: string) => { delete storageMock[key]; },
     clear: () => { Object.keys(storageMock).forEach(k => delete storageMock[k]); },
+    key: (i: number) => Object.keys(storageMock)[i] || null,
+    get length() { return Object.keys(storageMock).length; },
   };
 
   // 1. Save Gemini configuration with API key and specific model
@@ -1096,11 +1100,13 @@ test("Per-Provider Settings Persistence & Key Preservation", async () => {
     model: "gemini-3.8-flash",
   });
 
-  // Verify Gemini stored in localStorage
-  let configMap = JSON.parse(storageMock[STORAGE_KEY_CONFIG] || "{}");
-  assert.strictEqual(configMap.gemini?.apiKey, "gemini-secret-test-key");
-  assert.strictEqual(configMap.gemini?.selectedModel, "gemini-3.8-flash");
-  assert.strictEqual(storageMock[STORAGE_KEY_ACTIVE], "gemini");
+  // Verify Gemini stored in unified settings store (no duplicate legacy keys)
+  let unified = JSON.parse(storageMock[STORAGE_KEY_UNIFIED_SETTINGS] || "{}");
+  assert.strictEqual(unified.keys?.gemini, "gemini-secret-test-key");
+  assert.strictEqual(unified.chat?.providers?.gemini?.selectedModel, "gemini-3.8-flash");
+  assert.strictEqual(unified.chat?.activeProvider, "gemini");
+  assert.strictEqual(storageMock[STORAGE_KEY_CONFIG], undefined, "Legacy omni_providers_config must not be written");
+  assert.strictEqual(storageMock[STORAGE_KEY_ACTIVE], undefined, "Legacy omni_active_provider must not be written");
 
   // 2. Switch to Custom provider with custom endpoint, custom model ID, and API key
   await saveProviderConfig({
@@ -1112,16 +1118,16 @@ test("Per-Provider Settings Persistence & Key Preservation", async () => {
     baseUrl: "https://api.together.xyz/v1",
   });
 
-  configMap = JSON.parse(storageMock[STORAGE_KEY_CONFIG] || "{}");
-  assert.strictEqual(storageMock[STORAGE_KEY_ACTIVE], "custom");
-  assert.strictEqual(configMap.custom?.selectedModel, "deepseek-ai/DeepSeek-V3");
-  assert.strictEqual(configMap.custom?.customModel, "deepseek-ai/DeepSeek-V3");
-  assert.strictEqual(configMap.custom?.baseUrl, "https://api.together.xyz/v1");
-  assert.strictEqual(configMap.custom?.apiKey, "groq-custom-key-12345");
+  unified = JSON.parse(storageMock[STORAGE_KEY_UNIFIED_SETTINGS] || "{}");
+  assert.strictEqual(unified.chat?.activeProvider, "custom");
+  assert.strictEqual(unified.chat?.providers?.custom?.selectedModel, "deepseek-ai/DeepSeek-V3");
+  assert.strictEqual(unified.chat?.providers?.custom?.customModel, "deepseek-ai/DeepSeek-V3");
+  assert.strictEqual(unified.chat?.providers?.custom?.baseUrl, "https://api.together.xyz/v1");
+  assert.strictEqual(unified.keys?.custom, "groq-custom-key-12345");
 
   // 3. Confirm Gemini's settings were NOT overwritten or cleared when switching to Custom
-  assert.strictEqual(configMap.gemini?.apiKey, "gemini-secret-test-key");
-  assert.strictEqual(configMap.gemini?.selectedModel, "gemini-3.8-flash");
+  assert.strictEqual(unified.keys?.gemini, "gemini-secret-test-key");
+  assert.strictEqual(unified.chat?.providers?.gemini?.selectedModel, "gemini-3.8-flash");
 
   // 4. Save Gemini settings with BLANK apiKey (leaving password field empty)
   // Must preserve previously saved "gemini-secret-test-key"
@@ -1131,15 +1137,15 @@ test("Per-Provider Settings Persistence & Key Preservation", async () => {
     model: "gemini-3.8-live",
   });
 
-  configMap = JSON.parse(storageMock[STORAGE_KEY_CONFIG] || "{}");
-  assert.strictEqual(configMap.gemini?.apiKey, "gemini-secret-test-key", "Empty apiKey field must preserve previously saved key");
-  assert.strictEqual(configMap.gemini?.selectedModel, "gemini-3.8-live");
+  unified = JSON.parse(storageMock[STORAGE_KEY_UNIFIED_SETTINGS] || "{}");
+  assert.strictEqual(unified.keys?.gemini, "gemini-secret-test-key", "Empty apiKey field must preserve previously saved key");
+  assert.strictEqual(unified.chat?.providers?.gemini?.selectedModel, "gemini-3.8-live");
 
   // 5. Confirm Custom settings are still fully intact after modifying Gemini
-  assert.strictEqual(configMap.custom?.selectedModel, "deepseek-ai/DeepSeek-V3");
-  assert.strictEqual(configMap.custom?.customModel, "deepseek-ai/DeepSeek-V3");
-  assert.strictEqual(configMap.custom?.baseUrl, "https://api.together.xyz/v1");
-  assert.strictEqual(configMap.custom?.apiKey, "groq-custom-key-12345");
+  assert.strictEqual(unified.chat?.providers?.custom?.selectedModel, "deepseek-ai/DeepSeek-V3");
+  assert.strictEqual(unified.chat?.providers?.custom?.customModel, "deepseek-ai/DeepSeek-V3");
+  assert.strictEqual(unified.chat?.providers?.custom?.baseUrl, "https://api.together.xyz/v1");
+  assert.strictEqual(unified.keys?.custom, "groq-custom-key-12345");
 
   // 6. Test getProvidersConfig restores both providers correctly
   const fullConfig = await getProvidersConfig();
@@ -1951,7 +1957,8 @@ test("Part 5, Part 7 & Part 8: New Chat Auto-Title, Response Speed Selector, and
   assert.strictEqual(getResponseSpeed(), "medium", "Response speed must default to medium");
   setResponseSpeed("low");
   assert.strictEqual(getResponseSpeed(), "low");
-  assert.strictEqual(storageMap["sierra_response_speed"], "low");
+  assert.strictEqual(JSON.parse(storageMap["omni_unified_settings_v1"] || "{}").responseSpeed, "low");
+  assert.strictEqual(storageMap["sierra_response_speed"], undefined);
 
   assert.strictEqual(doesModelSupportResponseSpeed("gemini-3.5-flash-lite", "gemini"), true);
   assert.strictEqual(doesModelSupportResponseSpeed("o3-mini", "openai"), true);
@@ -2498,7 +2505,9 @@ test("Settings Backup Export and Import: Voice and Persona Coverage (Version 2)"
     tone: "Playful",
     userSelectedVoice: true,
   }));
-  assert.strictEqual(storageMap["sierra_audio_output_mode"], "speaker");
+  const { getAudioOutputMode } = await import("../src/lib/persona.ts");
+  assert.strictEqual(getAudioOutputMode(), "speaker", "audioOutputMode must restore into unified settings store");
+  assert.strictEqual(storageMap["sierra_audio_output_mode"], undefined, "Legacy sierra_audio_output_mode must stay removed");
 
   // Verify resolveAndBuildLiveSetupPayload in speaker mode
   const payloadSpeaker = resolveAndBuildLiveSetupPayload({
@@ -2978,6 +2987,7 @@ test("Gemini Live Extended Thinking Error 007 Fix & Regression Suite (LOW, MEDIU
     resolveAndBuildLiveSetupPayload,
     STORAGE_KEY_GEMINI_THINKING_LEVEL,
   } = await import("../src/lib/persona");
+  const { STORAGE_KEY_UNIFIED_SETTINGS } = await import("../src/lib/settingsStore");
   const { testGeminiLiveWebSocket, streamGeminiLiveWebSocket } = await import("../src/lib/gemini");
   const { exportLocalBackupData, importLocalBackupData } = await import("../src/lib/chatStore");
 
@@ -3058,6 +3068,7 @@ test("Gemini Live Extended Thinking Error 007 Fix & Regression Suite (LOW, MEDIU
   // 6. Verify Extended Thinking never starts without its required thinking level
   localStorage.removeItem(STORAGE_KEY_GEMINI_THINKING_LEVEL);
   localStorage.removeItem("omni_providers_config");
+  localStorage.removeItem(STORAGE_KEY_UNIFIED_SETTINGS);
   assert.strictEqual(getStoredGeminiThinkingLevel(), null);
 
   assert.throws(
@@ -3095,6 +3106,7 @@ test("Gemini Live Extended Thinking Error 007 Fix & Regression Suite (LOW, MEDIU
     const exportedJson = exportLocalBackupData();
     localStorage.removeItem(STORAGE_KEY_GEMINI_THINKING_LEVEL);
     localStorage.removeItem("omni_providers_config");
+    localStorage.removeItem(STORAGE_KEY_UNIFIED_SETTINGS);
     assert.strictEqual(getStoredGeminiThinkingLevel(), null);
 
     importLocalBackupData(exportedJson);
@@ -4610,6 +4622,7 @@ test("OMNI MEGA AGENT 2.9: Shared Tools for Regular & Extended Thinking Live Mod
   // Simulate WebView localStorage wiped after an Android Force-Stop while native SharedPreferences & Keystore survive
   localStorage.removeItem(EMAIL_ACCOUNTS_META_STORAGE_KEY);
   localStorage.removeItem("sierra_live_voice_model");
+  localStorage.removeItem("omni_unified_settings_v1");
   localStorage.removeItem("sierra_device_capabilities_v1");
 
   await hydratePersistentStateFromNative();
@@ -6037,20 +6050,28 @@ test("Consolidated Pass: OpenRouter Mature-Mode Rule, 700-1000 Token Cloud Live 
 
   // Migration must detect stale default localhost ollama when OpenRouter is configured and user did not explicitly pick ollama
   migrateSettingsStorageSingleSourceOfTruth();
+  const { getActiveProviderId } = await import("../src/lib/providers");
   assert.strictEqual(
-    localStorage.getItem("omni_active_provider"),
+    getActiveProviderId(),
     "openrouter",
     "Stale unconfigured localhost ollama must migrate to openrouter when OpenRouter key exists"
+  );
+  assert.strictEqual(
+    localStorage.getItem("omni_active_provider"),
+    null,
+    "Legacy omni_active_provider key must be removed after migrating into omni_unified_settings_v1"
   );
   const migratedCfg = await getProvidersConfig();
   assert.strictEqual(migratedCfg.activeProvider, "openrouter");
   assert.strictEqual(migratedCfg.providers.openrouter.hasKey, true);
 
   // If user explicitly saves a chat provider, it is respected
+  localStorage.removeItem("omni_unified_settings_v1");
   localStorage.setItem("sierra_explicit_chat_provider_v1", "gemini");
   localStorage.setItem("omni_active_provider", "gemini");
   migrateSettingsStorageSingleSourceOfTruth();
-  assert.strictEqual(localStorage.getItem("omni_active_provider"), "gemini");
+  assert.strictEqual(getActiveProviderId(), "gemini");
+  assert.strictEqual(localStorage.getItem("omni_active_provider"), null);
 
   // Ollama-unreachable fallback order: OpenRouter (if a key exists) -> Gemini
   assert.strictEqual(
@@ -6194,11 +6215,6 @@ test("Functional Fix Regression: OpenRouter Live Mic Permission, Diagnostics & P
   assert.ok(layoutTsx.includes("Nav:PopState"), "Layout must log Nav:PopState diagnostics");
   assert.ok(appTsx.includes("Nav:TabChange"), "App must log Nav:TabChange diagnostics");
   assert.ok(chatTsx.includes("Chat:Mount") && chatTsx.includes("Chat:Unmount"), "ChatInterface must log mount/unmount lifecycle");
-
-  // Allow node:test reporter to flush after all sequential tests complete
-  setTimeout(() => {
-    process.exit(0);
-  }, 250).unref();
 });
 
 test("Combined Fix Regression: OpenRouter Key Sync/401 Fail-Fast, Chat Free Model Selection & Settings Scroll Header", async () => {
@@ -6242,7 +6258,7 @@ test("Combined Fix Regression: OpenRouter Key Sync/401 Fail-Fast, Chat Free Mode
     JSON.stringify({ openrouter: "sk-or-v1-old-stale-4444" })
   );
 
-  // Saving a dirty new key must normalize and overwrite ALL stale stores atomically
+  // Saving a dirty new key must normalize, write to unified store, and clean legacy keys
   const savedKey = setOpenRouterApiKey('  "Bearer sk-or-v1-fresh-key-9876"  ');
   assert.strictEqual(savedKey, "sk-or-v1-fresh-key-9876");
   assert.strictEqual(getOpenRouterApiKey(), "sk-or-v1-fresh-key-9876");
@@ -6250,16 +6266,17 @@ test("Combined Fix Regression: OpenRouter Key Sync/401 Fail-Fast, Chat Free Mode
   const resolution = resolveOpenRouterApiKeyWithSource();
   assert.strictEqual(resolution.apiKey, "sk-or-v1-fresh-key-9876");
   assert.strictEqual(resolution.last4, "9876");
-  assert.strictEqual(resolution.source, "localStorage:sierra_openrouter_api_key");
+  assert.strictEqual(resolution.source, "unifiedSettings:keys.openrouter");
 
   assert.strictEqual(getNativeStoredKeys().openrouter, "sk-or-v1-fresh-key-9876");
-  const syncedCfg = JSON.parse(localStorage.getItem("omni_providers_config") || "{}");
-  assert.strictEqual(syncedCfg.openrouter.apiKey, "sk-or-v1-fresh-key-9876");
-  assert.strictEqual(syncedCfg.custom.apiKey, "sk-or-v1-fresh-key-9876");
-  const syncedKeyMap = JSON.parse(localStorage.getItem("omni_provider_keys") || "{}");
-  assert.strictEqual(syncedKeyMap.openrouter, "sk-or-v1-fresh-key-9876");
+  const unifiedAfterSave = JSON.parse(localStorage.getItem("omni_unified_settings_v1") || "{}");
+  assert.strictEqual(unifiedAfterSave.keys?.openrouter, "sk-or-v1-fresh-key-9876");
+  assert.strictEqual(localStorage.getItem("sierra_openrouter_api_key"), null, "Legacy sierra_openrouter_api_key must be cleared after migration");
+  assert.strictEqual(localStorage.getItem("omni_providers_config"), null, "Legacy omni_providers_config must be cleared after migration");
+  assert.strictEqual(localStorage.getItem("omni_provider_keys"), null, "Legacy omni_provider_keys must be cleared after migration");
 
-  // Also test precedence if sierra_openrouter_api_key is updated independently of a stale omni_providers_config
+  // Also test migration precedence if sierra_openrouter_api_key exists alongside a stale omni_providers_config
+  localStorage.removeItem("omni_unified_settings_v1");
   localStorage.setItem(
     "omni_providers_config",
     JSON.stringify({ openrouter: { apiKey: "sk-or-v1-very-old-0000" } })
@@ -6312,7 +6329,7 @@ test("Combined Fix Regression: OpenRouter Key Sync/401 Fail-Fast, Chat Free Mode
     );
     const liveKeyLogs = getDebugLogs().filter((l) => l.stage === "OpenRouterLive:RequestKey");
     assert.strictEqual(liveKeyLogs.length, 1);
-    assert.ok(liveKeyLogs[0].detail.includes("keySource=localStorage:sierra_openrouter_api_key"));
+    assert.ok(liveKeyLogs[0].detail.includes("keySource=unifiedSettings:keys.openrouter"));
     assert.ok(liveKeyLogs[0].detail.includes("keyLast4=9876"));
     assert.strictEqual(
       getDebugLogs().some((l) => l.detail.includes("sk-or-v1-fresh-key-9876")),
@@ -6386,7 +6403,7 @@ test("Combined Fix Regression: OpenRouter Key Sync/401 Fail-Fast, Chat Free Mode
     ]);
     const chatKeyLogs = getDebugLogs().filter((l) => l.stage === "Chat:OpenRouterKey");
     assert.strictEqual(chatKeyLogs.length, 1);
-    assert.ok(chatKeyLogs[0].detail.includes("keySource=localStorage:sierra_openrouter_api_key"));
+    assert.ok(chatKeyLogs[0].detail.includes("keySource=unifiedSettings:keys.openrouter"));
     assert.ok(chatKeyLogs[0].detail.includes("keyLast4=9876"));
     assert.strictEqual(
       getDebugLogs().some((l) => l.detail.includes("sk-or-v1-fresh-key-9876")),
@@ -6504,6 +6521,258 @@ test("Combined Fix Regression: OpenRouter Key Sync/401 Fail-Fast, Chat Free Mode
     false,
     "Settings must NOT use brittle sticky top-[88px] that allows content overlap"
   );
+});
+
+test("Single Source of Truth for Settings Architecture & Chat Model Propagation", async () => {
+  const fsMod = await import("node:fs");
+  const {
+    STORAGE_KEY_UNIFIED_SETTINGS,
+    LEGACY_SETTINGS_STORAGE_KEYS,
+    getUnifiedSettings,
+    migrateLegacySettingsIntoUnifiedStore,
+  } = await import("../src/lib/settingsStore");
+  const {
+    saveProviderConfig,
+    getActiveProviderId,
+    getSelectedModelForProvider,
+    streamChat,
+  } = await import("../src/lib/providers");
+  const {
+    OPENROUTER_DEFAULT_PAID_MODEL,
+  } = await import("../src/lib/openRouterLive");
+  const { exportLocalBackupData, importLocalBackupData } = await import("../src/lib/chatStore");
+  const { getContentMode } = await import("../src/lib/contentModeStore");
+
+  // 1. One-time migration of all legacy storage keys into omni_unified_settings_v1
+  localStorage.clear();
+  localStorage.setItem("omni_active_provider", "openai");
+  localStorage.setItem("sierra_explicit_chat_provider_v1", "openai");
+  localStorage.setItem(
+    "omni_providers_config",
+    JSON.stringify({
+      openai: { selectedModel: "gpt-4.1", apiKey: "sk-openai-legacy" },
+      anthropic: { selectedModel: "claude-3-7-sonnet-latest", apiKey: "sk-ant-legacy" },
+      openrouter: { selectedModel: "google/gemma-3-27b-it:free", apiKey: "sk-or-v1-cfg-old" },
+      custom: { selectedModel: "deepseek-ai/DeepSeek-V3", baseUrl: "https://api.together.xyz/v1" },
+      ollama: { selectedModel: "llama3.2", baseUrl: "http://192.168.1.50:11434" },
+    })
+  );
+  localStorage.setItem("omni_provider_keys", JSON.stringify({ gemini: "AIza-legacy-gemini" }));
+  localStorage.setItem("sierra_openrouter_api_key", "  Bearer sk-or-v1-migrated-7777  ");
+  localStorage.setItem("sierra_live_voice_provider", "openrouter");
+  localStorage.setItem("sierra_live_voice_model", "gemini-3.8-live-extended-thinking");
+  localStorage.setItem("sierra_live_voice_custom_model", "gemini-3.8-live-custom");
+  localStorage.setItem("sierra_live_voice_endpoint", "wss://custom-live.example/ws");
+  localStorage.setItem("sierra_gemini_thinking_level", "HIGH");
+  localStorage.setItem(
+    "sierra_openrouter_model_settings_v1",
+    JSON.stringify({
+      selectedModel: "qwen/qwen3-32b:free",
+      customSlug: "custom/slug-v1",
+      tryFreeFirst: true,
+      lastErrorText: "prev error",
+      lastErrorModel: "prev/model",
+    })
+  );
+  localStorage.setItem("sierra_audio_output_mode", "headphones");
+  localStorage.setItem("sierra_bargein_sensitivity", "high");
+  localStorage.setItem("sierra_local_voice_settings_v1", JSON.stringify({ whisperSize: "tiny.en", llmPreset: "large" }));
+  localStorage.setItem("sierra_content_mode", "sfw");
+  localStorage.setItem("sierra_response_speed", "high");
+
+  const migrated = migrateLegacySettingsIntoUnifiedStore();
+  assert.strictEqual(migrated.chat.activeProvider, "openai");
+  assert.strictEqual(migrated.chat.providers.openai.selectedModel, "gpt-4.1");
+  assert.strictEqual(migrated.chat.providers.openrouter.selectedModel, "google/gemma-3-27b-it:free");
+  assert.strictEqual(migrated.keys.openrouter, "sk-or-v1-migrated-7777");
+  assert.strictEqual(migrated.keys.gemini, "AIza-legacy-gemini");
+  assert.strictEqual(migrated.keys.openai, "sk-openai-legacy");
+  assert.strictEqual(migrated.live.provider, "openrouter");
+  assert.strictEqual(migrated.live.geminiModel, "gemini-3.8-live-extended-thinking");
+  assert.strictEqual(migrated.live.geminiCustomModel, "gemini-3.8-live-custom");
+  assert.strictEqual(migrated.live.geminiWsUrl, "wss://custom-live.example/ws");
+  assert.strictEqual(migrated.live.thinkingLevel, "HIGH");
+  assert.strictEqual(migrated.live.openRouterModel, "qwen/qwen3-32b:free");
+  assert.strictEqual(migrated.live.openRouterCustomSlug, "custom/slug-v1");
+  assert.strictEqual(migrated.live.openRouterTryFreeFirst, true);
+  assert.strictEqual(migrated.live.audioOutputMode, "headphones");
+  assert.strictEqual(migrated.live.bargeInSensitivity, "high");
+  assert.strictEqual(migrated.live.local.llmPreset, "large");
+  assert.strictEqual(getContentMode(), "sfw");
+  assert.strictEqual(migrated.responseSpeed, "high");
+
+  // All 19+ legacy keys must be deleted after migration
+  for (const legacyKey of LEGACY_SETTINGS_STORAGE_KEYS) {
+    assert.strictEqual(localStorage.getItem(legacyKey), null, `Legacy key "${legacyKey}" must be deleted after migration`);
+  }
+  assert.ok(localStorage.getItem(STORAGE_KEY_UNIFIED_SETTINGS), "Unified store key must exist in localStorage");
+
+  // 2. Chat executes exact selected provider & model from unified store (never reverts to Dolphin 24B across providers)
+  const originalFetch = globalThis.fetch;
+  try {
+    const dispatchedRequests: Array<{ url: string; provider?: string; model?: string }> = [];
+
+    globalThis.fetch = (async (url: any, init?: RequestInit) => {
+      const urlStr = String(url);
+      let body: any = {};
+      try {
+        body = JSON.parse(String(init?.body || "{}"));
+      } catch (_) {}
+      dispatchedRequests.push({ url: urlStr, provider: body?.provider, model: body?.model });
+
+      const encoder = new TextEncoder();
+      const sseChunk = urlStr.includes("openrouter.ai")
+        ? 'data: {"choices":[{"delta":{"content":"Ok"}}]}\n\ndata: [DONE]\n\n'
+        : 'data: {"chunk":"Ok"}\n\ndata: {"done":true}\n\n';
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(sseChunk));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }) as any;
+
+    const scenarios: Array<{
+      provider: string;
+      model: string;
+      baseUrl?: string;
+      apiKey?: string;
+      expectedUrlPart: string;
+    }> = [
+      { provider: "openai", model: "gpt-4.1", apiKey: "sk-openai-test", expectedUrlPart: "/api/chat/stream" },
+      { provider: "anthropic", model: "claude-3-7-sonnet-latest", apiKey: "sk-ant-test", expectedUrlPart: "/api/chat/stream" },
+      { provider: "custom", model: "deepseek-ai/DeepSeek-V3", baseUrl: "https://api.together.xyz/v1", apiKey: "sk-custom-test", expectedUrlPart: "/api/chat/stream" },
+      { provider: "ollama", model: "llama3.2", baseUrl: "http://192.168.1.50:11434", expectedUrlPart: "/api/chat/stream" },
+      { provider: "gemini", model: "gemini-2.5-pro", apiKey: "AIza-test", expectedUrlPart: "/api/chat/stream" },
+      { provider: "openrouter", model: "google/gemma-3-27b-it:free", apiKey: "sk-or-v1-test-1234", expectedUrlPart: "openrouter.ai" },
+      { provider: "openrouter", model: OPENROUTER_DEFAULT_PAID_MODEL, apiKey: "sk-or-v1-test-1234", expectedUrlPart: "openrouter.ai" },
+    ];
+
+    for (const sc of scenarios) {
+      await saveProviderConfig({
+        activeProvider: sc.provider,
+        providerId: sc.provider,
+        model: sc.model,
+        baseUrl: sc.baseUrl,
+        apiKey: sc.apiKey,
+      });
+      assert.strictEqual(getActiveProviderId(), sc.provider);
+      assert.strictEqual(getSelectedModelForProvider(sc.provider), sc.model);
+
+      let answeredModel = "";
+      await new Promise<void>((resolve, reject) => {
+        streamChat(
+          {
+            // Omit provider and model to verify streamChat reads active choice straight from unified store
+            contentMode: "mature",
+            messages: [{ role: "user", content: "Ping" }],
+          },
+          {
+            onChunk: () => {},
+            onMetadata: (meta) => {
+              answeredModel = meta.answeredModel || "";
+            },
+            onDone: () => resolve(),
+            onError: (err) => reject(err),
+          }
+        );
+      });
+
+      const lastReq = dispatchedRequests[dispatchedRequests.length - 1];
+      assert.ok(lastReq.url.includes(sc.expectedUrlPart), `Expected ${sc.provider} request URL to match ${sc.expectedUrlPart}, got ${lastReq.url}`);
+      if (!lastReq.url.includes("openrouter.ai")) {
+        assert.strictEqual(lastReq.provider, sc.provider, `Web proxy payload must send provider "${sc.provider}"`);
+      }
+      assert.strictEqual(lastReq.model, sc.model, `Provider ${sc.provider} must send exact model "${sc.model}", never Dolphin 24B`);
+      assert.strictEqual(answeredModel, sc.model, `Provider ${sc.provider} must emit answeredModel="${sc.model}"`);
+      if (sc.model !== OPENROUTER_DEFAULT_PAID_MODEL) {
+        assert.notStrictEqual(answeredModel, OPENROUTER_DEFAULT_PAID_MODEL, `${sc.provider} must NOT revert to Dolphin 24B`);
+      }
+    }
+
+    // 3. Transient Ollama fallback must NOT overwrite activeProvider ('ollama') in unified store
+    await saveProviderConfig({
+      activeProvider: "ollama",
+      providerId: "ollama",
+      model: "llama3.2",
+      baseUrl: "http://127.0.0.1:11434",
+    });
+    await saveProviderConfig({
+      providerId: "openrouter",
+      apiKey: "sk-or-v1-fallback-only-8888",
+      model: "meta-llama/llama-3.3-70b-instruct:free",
+    });
+    globalThis.fetch = (async (url: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes("127.0.0.1:11434") || urlStr.includes("/api/chat/stream")) {
+        throw new TypeError("Failed to fetch");
+      }
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Fallback ok"}}]}\n\ndata: [DONE]\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }) as any;
+
+    await new Promise<void>((resolve, reject) => {
+      streamChat(
+        {
+          provider: "ollama",
+          model: "llama3.2",
+          contentMode: "mature",
+          messages: [{ role: "user", content: "Ping unreachable ollama" }],
+        },
+        {
+          onChunk: () => {},
+          onDone: () => resolve(),
+          onError: (err) => reject(err),
+        }
+      );
+    });
+    assert.strictEqual(
+      getUnifiedSettings().chat.activeProvider,
+      "ollama",
+      "Transient Ollama connection fallback must NOT overwrite user's saved activeProvider in unified store"
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 4. Backup export/import strips secrets and preserves non-secret unified settings with zero legacy keys
+  const exportedBackup = exportLocalBackupData();
+  assert.strictEqual(exportedBackup.includes("sk-or-v1-fallback-only-8888"), false, "Backup must never leak API keys");
+  assert.strictEqual(exportedBackup.includes("sk-openai-test"), false, "Backup must never leak OpenAI keys");
+  localStorage.clear();
+  importLocalBackupData(exportedBackup);
+  assert.strictEqual(getUnifiedSettings().chat.activeProvider, "ollama");
+  assert.ok(!getUnifiedSettings().keys.openrouter, "Imported backup must not populate secret keys");
+  for (const legacyKey of LEGACY_SETTINGS_STORAGE_KEYS) {
+    assert.strictEqual(localStorage.getItem(legacyKey), null, `Backup import must not reintroduce legacy key "${legacyKey}"`);
+  }
+
+  // 5. UI Source Contracts: Settings is the only editable location; Chat & Live expose read-only navigable chips
+  const chatTsx = fsMod.readFileSync("src/components/ChatInterface.tsx", "utf8");
+  const liveTsx = fsMod.readFileSync("src/components/LiveVoice.tsx", "utf8");
+  const settingsTsx = fsMod.readFileSync("src/components/Settings.tsx", "utf8");
+  const homeTsx = fsMod.readFileSync("src/components/HomeView.tsx", "utf8");
+
+  assert.ok(chatTsx.includes('data-testid="chat-active-model-chip"'), "ChatInterface must render read-only active model chip");
+  assert.strictEqual(chatTsx.includes('data-testid="chat-provider-select"'), false, "ChatInterface must not render duplicate inline provider picker");
+  assert.strictEqual(chatTsx.includes('data-testid="chat-openrouter-try-free"'), false, "ChatInterface must not render duplicate try-free toggle");
+  assert.strictEqual(chatTsx.includes('data-testid="chat-openrouter-fallback-paid"'), false, "ChatInterface must not render duplicate OpenRouter fallback toggle");
+
+  assert.ok(liveTsx.includes('data-testid="live-active-model-chip"'), "LiveVoice must render read-only active model chip");
+  assert.strictEqual(liveTsx.includes('data-testid="live-provider-select"'), false, "LiveVoice must not render duplicate inline provider picker");
+  assert.strictEqual(liveTsx.includes('data-testid="openrouter-live-model-select"'), false, "LiveVoice must not render duplicate OpenRouter model picker");
+  assert.strictEqual(liveTsx.includes('data-testid="openrouter-try-free-first-toggle"'), false, "LiveVoice must not render duplicate OpenRouter try-free toggle");
+  assert.strictEqual(liveTsx.includes('data-testid="live-voice-thinking-level-selector"'), false, "LiveVoice must not render duplicate thinking level picker");
+
+  assert.ok(settingsTsx.includes("useUnifiedSettings"), "Settings must read/write unified settings store");
+  assert.ok(homeTsx.includes("useUnifiedSettings"), "HomeView must subscribe to unified settings store");
 
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {
@@ -6514,6 +6783,7 @@ test("Combined Fix Regression: OpenRouter Key Sync/401 Fail-Fast, Chat Free Mode
 function capturedSmsUnreadFlag(args: any): boolean {
   return Boolean(args?.unreadOnly);
 }
+
 
 
 
