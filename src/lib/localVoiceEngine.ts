@@ -14,7 +14,7 @@ import {
   type ContentMode,
 } from './persona';
 import { addDebugLog } from './debugLogStore';
-import { getUnifiedSettings, updateUnifiedSettings } from './settingsStore';
+import { getSettings, updateSettings } from './settingsStore';
 
 export type LiveVoiceProviderId = 'gemini' | 'local' | 'openrouter';
 export type LocalLlmPresetId = 'small' | 'default' | 'large' | 'custom';
@@ -239,21 +239,21 @@ export const DEFAULT_LOCAL_VOICE_SETTINGS: LocalVoiceSettings = {
 };
 
 export function getLiveVoiceProvider(): LiveVoiceProviderId {
-  return getUnifiedSettings().live.provider;
+  return getSettings().models.liveProvider;
 }
 
 export function setLiveVoiceProvider(provider: LiveVoiceProviderId): LiveVoiceProviderId {
   const valid: LiveVoiceProviderId =
     provider === 'local' || provider === 'openrouter' ? provider : 'gemini';
-  updateUnifiedSettings((draft) => {
-    draft.live.provider = valid;
+  updateSettings((draft) => {
+    draft.models.liveProvider = valid;
     return draft;
   });
   return valid;
 }
 
 export function getLocalVoiceSettings(): LocalVoiceSettings {
-  const stored = getUnifiedSettings().live.local;
+  const stored = getSettings().live.local;
   return {
     ...DEFAULT_LOCAL_VOICE_SETTINGS,
     ...(stored as Partial<LocalVoiceSettings>),
@@ -271,7 +271,7 @@ export function saveLocalVoiceSettings(patch: Partial<LocalVoiceSettings>): Loca
   if (patch.injectMemory !== undefined) {
     setMemoryInjectionEnabled(Boolean(patch.injectMemory));
   }
-  updateUnifiedSettings((draft) => {
+  updateSettings((draft) => {
     draft.live.local = {
       ...draft.live.local,
       ...next,

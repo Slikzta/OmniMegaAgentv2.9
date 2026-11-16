@@ -20,11 +20,17 @@ import {
   getAllSierraFunctionDeclarations,
   executeSierraToolCall,
 } from './toolRouter';
+import { addDebugLog } from './debugLogStore';
+import {
+  DEFAULT_LIVE_GEMINI_WS_URL,
+  getProviderApiKey,
+  getProviderWsEndpoint,
+} from './settingsStore';
 
 export { isGeminiLiveExtendedThinkingModel };
 
 export const getGeminiApiKey = (): string => {
-  return (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : '') || '';
+  return getProviderApiKey('gemini');
 };
 
 export const getGeminiAI = () => {
@@ -53,8 +59,7 @@ export const LIVE_VOICE_MODELS = LIVE_MODELS.map((m) => ({
   badge: m.badge,
 }));
 
-export const DEFAULT_LIVE_WEBSOCKET_URL =
-  'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+export const DEFAULT_LIVE_WEBSOCKET_URL = DEFAULT_LIVE_GEMINI_WS_URL;
 
 export function isGeminiLiveModel(model?: string): boolean {
   return isLiveModelId(model);
@@ -100,7 +105,9 @@ export async function testGeminiLiveWebSocket(params: {
 
   const baseEndpoint = (params.liveWsUrl && params.liveWsUrl.trim())
     ? params.liveWsUrl.trim()
-    : DEFAULT_LIVE_WEBSOCKET_URL;
+    : getProviderWsEndpoint('gemini');
+
+  addDebugLog('GeminiLive:Connect', `Connecting WebSocket endpoint: ${baseEndpoint.split('?')[0]}`);
 
   let wsUrl = baseEndpoint;
   if (!wsUrl.includes('key=')) {

@@ -11,13 +11,18 @@ import {
 import { getContentMode } from './contentModeStore';
 import { LocalSentenceSplitter } from './localVoiceEngine';
 import { addDebugLog } from './debugLogStore';
-import { getUnifiedSettings, updateUnifiedSettings } from './settingsStore';
+import {
+  DEFAULT_OPENROUTER_PAID_MODEL,
+  DEFAULT_OPENROUTER_PAID_MODEL as OPENROUTER_DEFAULT_PAID_MODEL,
+  DEFAULT_PROVIDER_ENDPOINTS,
+  getProviderHttpEndpoint,
+  getSettings,
+  updateSettings,
+} from './settingsStore';
 
-export const OPENROUTER_DEFAULT_PAID_MODEL =
-  'cognitivecomputations/dolphin-mistral-24b-venice-edition';
-export const OPENROUTER_MODELS_ENDPOINT = 'https://openrouter.ai/api/v1/models';
-export const OPENROUTER_CHAT_COMPLETIONS_ENDPOINT =
-  'https://openrouter.ai/api/v1/chat/completions';
+export { OPENROUTER_DEFAULT_PAID_MODEL };
+export const OPENROUTER_MODELS_ENDPOINT = `${DEFAULT_PROVIDER_ENDPOINTS.openrouter.httpEndpoint}/models`;
+export const OPENROUTER_CHAT_COMPLETIONS_ENDPOINT = `${DEFAULT_PROVIDER_ENDPOINTS.openrouter.httpEndpoint}/chat/completions`;
 
 export const STORAGE_KEY_OPENROUTER_MODEL_SETTINGS =
   'sierra_openrouter_model_settings_v1';
@@ -150,8 +155,11 @@ export async function fetchOpenRouterFreeModels(
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
+  const baseHttp = getProviderHttpEndpoint('openrouter') || DEFAULT_PROVIDER_ENDPOINTS.openrouter.httpEndpoint;
+  const modelsUrl = `${baseHttp.replace(/\/+$/, '')}/models`;
+  addDebugLog('OpenRouter:ModelsRequest', `GET ${modelsUrl}`);
   try {
-    const res = await fetchImpl(OPENROUTER_MODELS_ENDPOINT, {
+    const res = await fetchImpl(modelsUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
       signal: controller.signal,
@@ -183,15 +191,25 @@ export function getCachedOpenRouterFreeModels(): OpenRouterModelOption[] {
 }
 
 export function getOpenRouterModelSettings(): OpenRouterModelSettings {
-  const live = getUnifiedSettings().live;
-  const slug = (live.openRouterCustomSlug || '').trim();
+  const settings = getSettings();
+  const useLiveModels = settings.models.liveProvider === 'openrouter';
+  const slug = (
+    useLiveModels
+      ? settings.models.liveCustomModelSlug || settings.live.openRouterCustomSlug
+      : settings.live.openRouterCustomSlug
+  ).trim();
+  const selected = (
+    useLiveModels
+      ? settings.models.liveModel || settings.live.openRouterModel
+      : settings.live.openRouterModel
+  ).trim();
   return {
-    selectedModel: (live.openRouterModel || '').trim() || OPENROUTER_DEFAULT_PAID_MODEL,
+    selectedModel: selected || DEFAULT_OPENROUTER_PAID_MODEL,
     customSlug: slug,
     customModelSlug: slug,
-    tryFreeFirst: live.openRouterTryFreeFirst === true,
-    lastErrorText: live.openRouterLastErrorText || '',
-    lastErrorModel: live.openRouterLastErrorModel || '',
+    tryFreeFirst: settings.live.openRouterTryFreeFirst === true,
+    lastErrorText: settings.live.openRouterLastErrorText || '',
+    lastErrorModel: settings.live.openRouterLastErrorModel || '',
   };
 }
 
@@ -210,18 +228,22 @@ export function saveOpenRouterModelSettings(
     ...patch,
     selectedModel:
       patch.selectedModel !== undefined
-        ? patch.selectedModel.trim() || OPENROUTER_DEFAULT_PAID_MODEL
+        ? patch.selectedModel.trim() || DEFAULT_OPENROUTER_PAID_MODEL
         : current.selectedModel,
     customSlug: nextSlug,
     customModelSlug: nextSlug,
   };
-  updateUnifiedSettings(
+  updateSettings(
     (draft) => {
       draft.live.openRouterModel = updated.selectedModel;
       draft.live.openRouterCustomSlug = updated.customSlug;
       draft.live.openRouterTryFreeFirst = updated.tryFreeFirst;
       draft.live.openRouterLastErrorText = updated.lastErrorText;
       draft.live.openRouterLastErrorModel = updated.lastErrorModel;
+      if (draft.models.liveProvider === 'openrouter') {
+        draft.models.liveModel = updated.selectedModel;
+        draft.models.liveCustomModelSlug = updated.customSlug;
+      }
       return draft;
     },
     ['sierra_openrouter_settings_updated']
@@ -330,6 +352,9 @@ export function parseOpenRouterErrorResponse(
 
   if (!detail) {
     detail = `HTTP ${status}`;
+  }
+  if (status === 401) {
+    return `Invalid or unrecognized API key for OpenRouter — OpenRouter (401) [${model}]: ${detail}${providerSuffix}`;
   }
   return `OpenRouter (${status}) [${model}]: ${detail}${providerSuffix}`;
 }
@@ -570,6 +595,8 @@ export interface OpenRouterLiveTurnResult {
   completionTokens: number;
   errorMessage?: string;
   errorText?: string;
+  status?: number;
+  auth401Provider?: string;
   usedFallbackModel?: boolean;
 }
 
@@ -704,9 +731,12 @@ export async function streamOpenRouterLiveTurn(
     };
   }
 
+  const baseHttp = getProviderHttpEndpoint('openrouter') || DEFAULT_PROVIDER_ENDPOINTS.openrouter.httpEndpoint;
+  const completionsUrl = `${baseHttp.replace(/\/+$/, '')}/chat/completions`;
+
   addDebugLog(
     'OpenRouterLive:RequestKey',
-    `[Turn #${turnId}] model=${activeModel}, keySource=${keySource}, keyLast4=${keyLast4 || 'none'}`,
+    `[Turn #${turnId}] url=${completionsUrl}, model=${activeModel}, keySource=${keySource}, keyLast4=${keyLast4 || 'none'}`,
   );
 
   const splitter = new LocalSentenceSplitter(25);
@@ -719,7 +749,7 @@ export async function streamOpenRouterLiveTurn(
   const runSingleModelAttempt = async (
     targetModel: string,
   ): Promise<{ ok: boolean; status?: number; errorText?: string }> => {
-    const res = await fetchFn(OPENROUTER_CHAT_COMPLETIONS_ENDPOINT, {
+    const res = await fetchFn(completionsUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -844,30 +874,11 @@ export async function streamOpenRouterLiveTurn(
   };
 
   try {
-    let finalModel = activeModel;
-    let usedFallback = false;
-    let attempt = await runSingleModelAttempt(finalModel);
+    const finalModel = activeModel;
+    const attempt = await runSingleModelAttempt(finalModel);
 
-    // Keep the 429/error fallback to the paid default without overwriting the user's saved model choice.
-    // Skip model fallback on auth failures (401/403) so key errors surface immediately.
-    if (
-      !attempt.ok &&
-      !abortSig?.aborted &&
-      attempt.status !== 401 &&
-      attempt.status !== 403 &&
-      finalModel !== OPENROUTER_DEFAULT_PAID_MODEL
-    ) {
-      const errMsg = attempt.errorText || `Model ${finalModel} failed`;
-      addDebugLog(
-        'OpenRouterLive:FreeModelError',
-        `${errMsg} — auto-falling back to paid default ${OPENROUTER_DEFAULT_PAID_MODEL}`,
-      );
-      params.onModelError?.(errMsg, finalModel);
-      finalModel = OPENROUTER_DEFAULT_PAID_MODEL;
-      usedFallback = true;
-      attempt = await runSingleModelAttempt(finalModel);
-    }
-
+    // NEVER silently fall back to the paid default on API errors.
+    // Surface the real error cleanly so the user can explicitly tap "Use Paid Default" if desired.
     if (!attempt.ok && !abortSig?.aborted) {
       const errMsg = attempt.errorText || `OpenRouter request failed for model "${finalModel}"`;
       saveOpenRouterModelSettings({
@@ -893,7 +904,9 @@ export async function streamOpenRouterLiveTurn(
         completionTokens,
         errorMessage: errMsg,
         errorText: errMsg,
-        usedFallbackModel: usedFallback,
+        status: attempt.status,
+        auth401Provider: attempt.status === 401 ? 'openrouter' : undefined,
+        usedFallbackModel: false,
       };
     }
 
@@ -933,7 +946,7 @@ export async function streamOpenRouterLiveTurn(
       totalMs,
       promptTokens,
       completionTokens,
-      usedFallbackModel: usedFallback,
+      usedFallbackModel: false,
     };
   } catch (err: any) {
     const isAbort =

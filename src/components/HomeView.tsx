@@ -21,7 +21,8 @@ import {
   resolveEffectiveOpenRouterModel,
 } from '../lib/openRouterLive';
 import {
-  useUnifiedSettings,
+  useSettings,
+  trimAndNormalizeApiKey,
   formatShortModelDisplayName,
 } from '../lib/settingsStore';
 import { useActiveIdentityAccent } from '../lib/themeStore';
@@ -34,8 +35,8 @@ interface HomeViewProps {
 
 export default function HomeView({ onNavigateTab }: HomeViewProps) {
   const { identity, accentHex, accentRgb, switchIdentity } = useActiveIdentityAccent();
-  const unified = useUnifiedSettings();
-  const contentMode = unified.contentMode;
+  const settings = useSettings();
+  const contentMode = settings.contentMode;
   const [personaId, setPersonaId] = useState<PersonaId>(() => getActivePersonaId());
   const [serverKeyFlags, setServerKeyFlags] = useState<Record<string, boolean>>({});
   const [isOnline, setIsOnline] = useState<boolean>(() =>
@@ -76,18 +77,18 @@ export default function HomeView({ onNavigateTab }: HomeViewProps) {
         window.removeEventListener('focus', syncStatus);
       }
     };
-  }, [identity, unified]);
+  }, [identity, settings]);
 
-  const chatProv = unified.chat.activeProvider || 'gemini';
-  const chatModel = getSelectedModelForProvider(chatProv);
+  const chatProv = settings.models.chatProvider || 'gemini';
+  const chatModel = settings.models.chatText || getSelectedModelForProvider(chatProv);
   const chatEngineName = PROVIDER_METADATA[chatProv]?.name || chatProv;
-  const liveProv = unified.live.provider;
+  const liveProv = settings.models.liveProvider;
 
   let liveEngineShort = 'Gemini Live';
-  let liveModelDisplay = unified.live.geminiCustomModel.trim() || unified.live.geminiModel;
+  let liveModelDisplay = settings.models.liveCustomModelSlug.trim() || settings.models.liveModel;
   if (liveProv === 'local') {
     liveEngineShort = 'On-Phone Voice';
-    liveModelDisplay = `Local (${unified.live.local.llmPreset.toUpperCase()})`;
+    liveModelDisplay = `Local (${settings.live.local.llmPreset.toUpperCase()})`;
   } else if (liveProv === 'openrouter') {
     liveEngineShort = 'OpenRouter Live';
     const orSlug = resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), undefined, contentMode);
@@ -101,7 +102,8 @@ export default function HomeView({ onNavigateTab }: HomeViewProps) {
 
   const hasChatCreds =
     chatProv === 'ollama' ||
-    Boolean(unified.keys[chatProv]) ||
+    chatProv === 'local' ||
+    Boolean(trimAndNormalizeApiKey(settings.providers[chatProv]?.apiKey)) ||
     (chatProv === 'openrouter' && Boolean(getOpenRouterApiKey())) ||
     Boolean(serverKeyFlags[chatProv]);
   const isConnected = isOnline && hasChatCreds;

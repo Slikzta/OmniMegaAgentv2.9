@@ -1,35 +1,35 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  getProvidersConfig, 
-  saveProviderConfig, 
-  testProviderConnection, 
-  ProviderInfo, 
-  ProvidersConfigResponse 
+import {
+  getProvidersConfig,
+  saveProviderConfig,
+  testProviderConnection,
+  getResponseSpeed,
+  setResponseSpeed,
+  PROVIDER_METADATA,
+  PROVIDER_CONTENT_CAPABILITIES,
+  type ProvidersConfigResponse,
+  type ResponseSpeedLevel,
 } from '../lib/providers';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
-import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from './ui/card';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
-import { 
-  Sparkles, 
-  Settings as SettingsIcon, 
-  Check, 
-  AlertCircle, 
-  Loader2, 
-  Eye, 
-  EyeOff, 
-  Zap, 
-  Cpu, 
-  Smartphone, 
-  ShieldCheck, 
-  Radio, 
-  Layers, 
-  ArrowRight, 
+import { Card, CardHeader, CardTitle, CardDescription, CardContent } from './ui/card';
+import {
+  Sparkles,
+  Settings as SettingsIcon,
+  Check,
+  AlertCircle,
+  Loader2,
+  Eye,
+  EyeOff,
+  Zap,
+  Cpu,
+  Smartphone,
+  ShieldCheck,
+  Radio,
+  ArrowRight,
   RefreshCw,
-  Globe,
   Volume2,
   Flame,
-  Heart,
   Lock,
   MessageCircle,
   Key,
@@ -40,11 +40,14 @@ import {
   Bug,
   Copy,
   Trash2,
-  RotateCcw
+  RotateCcw,
+  ChevronDown,
+  ChevronUp,
+  ClipboardPaste,
+  Sliders,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '../lib/utils';
-import { motion, AnimatePresence } from 'motion/react';
 import Integrations from './Integrations';
 import {
   useActiveIdentityAccent,
@@ -55,19 +58,17 @@ import {
 } from '../lib/themeStore';
 import { useDebugLogs, clearDebugLogs } from '../lib/debugLogStore';
 import { formatDebugLogs } from '../lib/debugLogs';
-import { 
-  CONTENT_MODES, 
-  ContentMode, 
-  SIERRA_CORE_PERSONA, 
-  SIERRA_PERSONAS, 
-  getTtsPitch, 
-  setTtsPitch, 
-  getTtsRate, 
-  setTtsRate, 
-  resetTtsSlidersToDefault,
-  getActiveIdentity, 
-  getActivePersonaId, 
-  UNIFIED_PERSONAS, 
+import {
+  CONTENT_MODES,
+  ContentMode,
+  getTtsPitch,
+  setTtsPitch,
+  getTtsRate,
+  setTtsRate,
+  getActiveIdentity,
+  setActiveIdentity,
+  getActivePersonaId,
+  UNIFIED_PERSONAS,
   IDENTITIES,
   OPEN_VOICE_POOL,
   getLiveVoiceConfig,
@@ -75,10 +76,6 @@ import {
   isChatSpeechEnabled,
   setChatSpeechEnabled,
   migrateVoiceConfigs,
-  getOpenRouterApiKey,
-  setOpenRouterApiKey,
-  normalizeOpenRouterApiKey,
-  OPENROUTER_TTS_MODEL,
   getConversationSummaries,
   MAX_CONVERSATION_SUMMARIES,
   isBackgroundLiveEnabled,
@@ -94,15 +91,12 @@ import {
   WakeWordEngineType,
   CompanionIdentity,
   AudioOutputMode,
-  getAudioOutputMode,
   setAudioOutputMode,
-  ThinkingLevel,
-  VALID_THINKING_LEVELS,
-  getGeminiThinkingLevel,
   setGeminiThinkingLevel,
-  parseThinkingLevel,
   validateThinkingLevel,
-  isGeminiLiveExtendedThinkingModel
+  isGeminiLiveExtendedThinkingModel,
+  getSelectedVoiceProvider,
+  setSelectedVoiceProvider,
 } from '../lib/persona';
 import {
   SierraBackgroundVoice,
@@ -115,30 +109,17 @@ import {
   triggerTestWakeWord,
 } from '../lib/backgroundVoiceService';
 import { exportLocalBackupData, importLocalBackupData } from '../lib/chatStore';
-import { speakTextChatReply, stopSpeaking } from '../lib/ttsService';
+import { stopSpeaking } from '../lib/ttsService';
 import { PersonaVoiceModal } from './PersonaVoiceModal';
 import { LocalVoiceSettingsCard } from './LocalVoiceSettingsCard';
 import { useContentMode } from '../lib/contentModeStore';
-import { 
-  PROVIDER_CONTENT_CAPABILITIES, 
-  PROVIDER_METADATA, 
-  ProviderMeta 
-} from '../lib/providers';
-
-export { PROVIDER_METADATA };
-
-import { DEFAULT_LIVE_WEBSOCKET_URL, isGeminiLiveModel } from '../lib/gemini';
+import { isGeminiLiveModel } from '../lib/gemini';
 import {
-  TEXT_MODELS,
   LIVE_MODELS,
   DEFAULT_TEXT_MODEL,
   DEFAULT_LIVE_MODEL,
-  getStoredLiveModel,
   setStoredLiveModel,
-  getStoredLiveCustomModel,
   setStoredLiveCustomModel,
-  getStoredTextCustomModel,
-  setStoredTextCustomModel,
   doesModelSupportFunctionCalling,
 } from '../config/models';
 import {
@@ -172,130 +153,165 @@ import {
   type EmailActionName,
 } from '../lib/emailTools';
 import {
-  getLiveVoiceProvider,
   setLiveVoiceProvider,
   type LiveVoiceProviderId,
 } from '../lib/localVoiceEngine';
 import {
   OPENROUTER_DEFAULT_PAID_MODEL,
   fetchOpenRouterFreeModels,
-  getOpenRouterModelSettings,
   saveOpenRouterModelSettings,
   formatOpenRouterFreeModelLabel,
   type OpenRouterModelDescriptor,
 } from '../lib/openRouterLive';
 import {
-  useUnifiedSettings,
-  updateUnifiedSettings,
-  getUnifiedSettings,
-  DEFAULT_UNIFIED_PROVIDERS,
+  ALL_PROVIDER_IDS,
+  DEFAULT_OPENROUTER_PAID_MODEL,
+  DEFAULT_PROVIDER_ENDPOINTS,
   formatShortModelDisplayName,
+  trimAndNormalizeApiKey,
+  updateSettings,
+  useSettings,
+  validateHttpEndpoint,
+  validateWsEndpoint,
+  type ProviderId,
 } from '../lib/settingsStore';
 
-export type SettingsSectionId = 'live' | 'chat' | 'persona' | 'keys' | 'appearance' | 'integrations' | 'advanced';
+export { PROVIDER_METADATA };
+
+export type SettingsSectionId = 'providers' | 'models' | 'persona' | 'backup';
 
 interface SettingsProps {
   onNavigateToChat?: () => void;
   initialSection?: SettingsSectionId;
+  initialProviderId?: string;
 }
 
-export default function SettingsView({ onNavigateToChat, initialSection = 'keys' }: SettingsProps) {
+interface ProviderDraftState {
+  apiKey: string;
+  httpEndpoint: string;
+  wsEndpoint: string;
+  showKey: boolean;
+  httpError?: string;
+  wsError?: string;
+  isTesting?: boolean;
+  testResult?: {
+    success: boolean;
+    status?: number;
+    latencyMs?: number;
+    message?: string;
+    error?: string;
+  } | null;
+}
+
+export default function SettingsView({
+  onNavigateToChat,
+  initialSection = 'providers',
+  initialProviderId,
+}: SettingsProps) {
   const { accentHex, accentRgb, accents } = useActiveIdentityAccent();
-  const unified = useUnifiedSettings();
+  const settings = useSettings();
   const debugLogs = useDebugLogs();
   const [copiedLogs, setCopiedLogs] = useState(false);
   const [config, setConfig] = useState<ProvidersConfigResponse | null>(null);
-  // Section 1 credential editor target (decoupled from active Chat provider in Section 2B)
-  const [keysProviderId, setKeysProviderId] = useState<string>(() => unified.chat.activeProvider || 'openrouter');
-  const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
   const [openRouterFreeModels, setOpenRouterFreeModels] = useState<OpenRouterModelDescriptor[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isSaving, setIsSaving] = useState(false);
 
-  const activeChatProvider = unified.chat.activeProvider || 'gemini';
-  const liveProvider = unified.live.provider;
-  const openRouterSettings = getOpenRouterModelSettings();
-  const bargeInSensitivity = unified.live.bargeInSensitivity;
-  const liveVoiceModel = unified.live.geminiModel;
-  const liveVoiceCustomModel = unified.live.geminiCustomModel;
-  const thinkingLevel = unified.live.thinkingLevel;
+  // Top-level collapsible card expansion state (all 4 cards in exact order)
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
+  const [expandedCards, setExpandedCards] = useState<Record<SettingsSectionId, boolean>>({
+    providers: initialSection === 'providers',
+    models: initialSection === 'models',
+    persona: initialSection === 'persona',
+    backup: initialSection === 'backup',
+  });
 
-  // Sierra Content Mode & Directives State (Shared Unified Store)
+  // Expandable provider card inside Providers
+  const [expandedProviderId, setExpandedProviderId] = useState<ProviderId>(() => {
+    if (initialProviderId && ALL_PROVIDER_IDS.includes(initialProviderId as ProviderId)) {
+      return initialProviderId as ProviderId;
+    }
+    return settings.models.chatProvider || 'openrouter';
+  });
+
+  // Per-provider draft inputs + validation + connection test state
+  const [providerDrafts, setProviderDrafts] = useState<Record<ProviderId, ProviderDraftState>>(() => {
+    const init = {} as Record<ProviderId, ProviderDraftState>;
+    for (const pid of ALL_PROVIDER_IDS) {
+      const stored = settings.providers[pid];
+      const defEp = DEFAULT_PROVIDER_ENDPOINTS[pid];
+      init[pid] = {
+        apiKey: stored?.apiKey || '',
+        httpEndpoint: stored?.httpEndpoint || defEp.httpEndpoint,
+        wsEndpoint: stored?.wsEndpoint || defEp.wsEndpoint,
+        showKey: false,
+      };
+    }
+    return init;
+  });
+
+  // Keep draft HTTP/WS/key synced cleanly when store hydrates/updates externally unless actively edited
+  useEffect(() => {
+    setProviderDrafts((prev) => {
+      const next = { ...prev };
+      for (const pid of ALL_PROVIDER_IDS) {
+        const stored = settings.providers[pid];
+        const defEp = DEFAULT_PROVIDER_ENDPOINTS[pid];
+        next[pid] = {
+          ...prev[pid],
+          apiKey: prev[pid]?.apiKey || stored?.apiKey || '',
+          httpEndpoint: stored?.httpEndpoint || defEp.httpEndpoint,
+          wsEndpoint: defEp.supportsWs ? (stored?.wsEndpoint || defEp.wsEndpoint) : '',
+        };
+      }
+      return next;
+    });
+  }, [settings.providers]);
+
+  const activeChatProvider = settings.models.chatProvider || 'gemini';
+  const activeChatModelValue = settings.models.chatText || DEFAULT_TEXT_MODEL;
+  const activeChatMeta = PROVIDER_METADATA[activeChatProvider];
+  const liveProvider = settings.models.liveProvider;
+  const liveVoiceModel =
+    liveProvider === 'gemini' ? settings.models.liveModel || DEFAULT_LIVE_MODEL : DEFAULT_LIVE_MODEL;
+  const liveVoiceCustomModel =
+    liveProvider === 'gemini' ? settings.models.liveCustomModelSlug || '' : '';
+  const openRouterLiveSlug =
+    liveProvider === 'openrouter'
+      ? settings.models.liveModel || DEFAULT_OPENROUTER_PAID_MODEL
+      : settings.live.openRouterModel || DEFAULT_OPENROUTER_PAID_MODEL;
+  const openRouterLiveCustomSlug =
+    liveProvider === 'openrouter'
+      ? settings.models.liveCustomModelSlug || ''
+      : settings.live.openRouterCustomSlug || '';
+  const thinkingLevel = settings.live.thinkingLevel || 'LOW';
+  const bargeInSensitivity = settings.live.bargeInSensitivity;
+  const audioOutputMode = settings.live.audioOutputMode;
+  const responseSpeed = settings.responseSpeed;
+
+  // Content Mode & Custom Directives
   const [contentMode, setContentMode] = useContentMode();
   const [customDirectives, setCustomDirectives] = useState<string>(() => {
     return (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_custom_directives')) || '';
   });
 
-  const handleContentModeSelect = (mode: ContentMode) => {
-    setContentMode(mode);
-    toast.success(`Sierra content mode set to: ${CONTENT_MODES[mode].name}`);
-  };
+  // Sub-panel toggles inside Content Mode & Backup
+  const [showAdvancedDebug, setShowAdvancedDebug] = useState(false);
+  const [showIntegrationsPanel, setShowIntegrationsPanel] = useState(false);
 
-  const handleSaveCustomDirectives = () => {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('sierra_custom_directives', customDirectives);
-    }
-    toast.success("Custom companion directives saved successfully!");
-  };
-
-  // Local Memory & Backup (JSON Export / Import)
+  // Backup state
   const [summariesCount, setSummariesCount] = useState<number>(() => getConversationSummaries().length);
   const backupFileInputRef = React.useRef<HTMLInputElement | null>(null);
 
-  const handleExportBackup = () => {
-    try {
-      const jsonStr = exportLocalBackupData();
-      const blob = new Blob([jsonStr], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      const dateStr = new Date().toISOString().split('T')[0];
-      a.href = url;
-      a.download = `sierra-backup-${dateStr}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      toast.success("Local backup exported as JSON file!");
-    } catch (err: any) {
-      toast.error(`Export failed: ${err?.message || 'Unknown error'}`);
-    }
-  };
+  // Persona & Voice modals / sliders
+  const [ttsPitch, setTtsPitchState] = useState<number>(() => getTtsPitch());
+  const [ttsRate, setTtsRateState] = useState<number>(() => getTtsRate());
+  const [ttsProvider, setTtsProviderState] = useState<'native' | 'openrouter'>(() => getSelectedVoiceProvider());
+  const [chatSpeechEnabled, setChatSpeechEnabledState] = useState<boolean>(() => isChatSpeechEnabled());
+  const [activeModalMode, setActiveModalMode] = useState<'persona' | 'live-voice' | 'chat-voice' | null>(null);
+  const [voiceSettingsTick, setVoiceSettingsTick] = useState<number>(0);
 
-  const handleImportBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const text = String(reader.result || '');
-        const result = importLocalBackupData(text);
-        setSummariesCount(getConversationSummaries().length);
-        if (typeof localStorage !== 'undefined') {
-          setCustomDirectives(localStorage.getItem('sierra_custom_directives') || '');
-        }
-        const configsMsg = result.configsCount ? `, ${result.configsCount} voice/persona configs` : '';
-        toast.success(
-          `Backup restored (${result.summariesCount} memory summaries, ${result.sessionsCount} chat sessions${configsMsg})!`
-        );
-      } catch (err: any) {
-        toast.error(`Failed to import backup JSON: ${err?.message || 'Invalid file'}`);
-      } finally {
-        if (backupFileInputRef.current) {
-          backupFileInputRef.current.value = '';
-        }
-      }
-    };
-    reader.readAsDataURL ? reader.readAsText(file) : reader.readAsText(file);
-  };
-
-  // Form fields for Section 1 credentials/endpoints (for keysProviderId)
-  const [liveVoiceWsUrl, setLiveVoiceWsUrl] = useState<string>(() => {
-    return unified.live.geminiWsUrl || DEFAULT_LIVE_WEBSOCKET_URL;
-  });
-  const [formKey, setFormKey] = useState<string>('');
-  const [formUrl, setFormUrl] = useState<string>('');
-  const [showKey, setShowKey] = useState<boolean>(false);
-
-  // Device Control capabilities & permissions state
+  // Device Control & Email Accounts
   const [deviceCaps, setDeviceCaps] = useState(() => getDeviceCapabilitiesConfig());
   const [devicePerms, setDevicePerms] = useState<DevicePermissionsState>({
     contacts: 'prompt',
@@ -305,8 +321,6 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     callScreeningRole: false,
     alarm: 'granted',
   });
-
-  // Email Accounts (Gmail, Outlook, Yahoo) & Email Tools state (non-secret metadata only)
   const [emailAccounts, setEmailAccounts] = useState(() => getConnectedEmailAccounts());
   const [emailToolsEnabled, setEmailToolsEnabledState] = useState(() => getEmailToolsEnabledConfig());
   const [emailFormProvider, setEmailFormProvider] = useState<EmailProviderType>('gmail');
@@ -321,65 +335,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
   const [showEmailSetupGuides, setShowEmailSetupGuides] = useState(false);
   const googleCredsFileInputRef = React.useRef<HTMLInputElement | null>(null);
 
-  const handleImportGoogleCredentialsJson = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const text = String(reader.result || '');
-        const parsed = parseGoogleCredentialsJson(text);
-        if (!parsed) {
-          toast.error('Invalid Google OAuth credentials JSON — missing client_id.');
-          return;
-        }
-        setEmailFormProvider('gmail');
-        setEmailFormClientId(parsed.clientId);
-        setEmailFormRedirectUri(parsed.redirectUri);
-        toast.success(`Imported Google OAuth Client ID (${parsed.clientId.slice(0, 18)}...)`);
-      } catch (err: any) {
-        toast.error(`Failed to read Google credentials JSON: ${err?.message || 'Invalid file'}`);
-      } finally {
-        if (googleCredsFileInputRef.current) {
-          googleCredsFileInputRef.current.value = '';
-        }
-      }
-    };
-    reader.readAsText(file);
-  };
-
-  // Unified OpenRouter API Key (single source of truth for OpenRouter Live, Chat & HeyGen TTS)
-  const [openRouterKey, setOpenRouterKey] = useState<string>(() => unified.keys.openrouter || getOpenRouterApiKey());
-  const [showOpenRouterKey, setShowOpenRouterKey] = useState<boolean>(false);
-
-  const handleSaveOpenRouterKey = async () => {
-    const cleaned = setOpenRouterApiKey(openRouterKey);
-    setOpenRouterKey(cleaned);
-    await saveProviderConfig({
-      providerId: 'openrouter',
-      apiKey: cleaned || undefined,
-    });
-    await loadConfig(keysProviderId);
-    toast.success(
-      cleaned
-        ? `OpenRouter API key saved (ending in …${cleaned.slice(-4)})!`
-        : 'OpenRouter API key cleared.'
-    );
-  };
-
-  // Persona, Live Voice, and Text Chat Voice (TTS) controls state
-  const [ttsPitch, setTtsPitchState] = useState<number>(() => getTtsPitch());
-  const [ttsRate, setTtsRateState] = useState<number>(() => getTtsRate());
-  const [chatSpeechEnabled, setChatSpeechEnabledState] = useState<boolean>(() => isChatSpeechEnabled());
-  const [activeModalMode, setActiveModalMode] = useState<'persona' | 'live-voice' | 'chat-voice' | null>(null);
-  const [voiceSettingsTick, setVoiceSettingsTick] = useState<number>(0);
-  const audioOutputMode = unified.live.audioOutputMode;
-  const handleSaveAudioOutputMode = (mode: AudioOutputMode) => {
-    setAudioOutputMode(mode);
-    toast.success(`Audio output set to ${mode === 'headphones' ? 'Headphones' : 'Speaker'}`);
-  };
-
-  // Background Live Voice, Wake Word & Default Assistant states (all OFF by default)
+  // Background Live Voice & Wake Word
   const [bgLiveEnabled, setBgLiveEnabledState] = useState<boolean>(() => isBackgroundLiveEnabled());
   const [ignoringBatteryOpt, setIgnoringBatteryOpt] = useState<boolean>(false);
   const [wakeWordEnabled, setWakeWordEnabledState] = useState<boolean>(() => isWakeWordEnabled());
@@ -395,27 +351,58 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     canRead: boolean;
     currentAssistant: string;
   } | null>(null);
-
   const sierraPpnInputRef = React.useRef<HTMLInputElement | null>(null);
   const tylerPpnInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  const loadConfig = async () => {
+    setIsLoading(true);
+    try {
+      const data = await getProvidersConfig();
+      setConfig(data);
+    } catch (err) {
+      console.error('Failed to load settings:', err);
+      toast.error('Could not load AI provider configuration');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadConfig();
+    fetchOpenRouterFreeModels()
+      .then((models) => setOpenRouterFreeModels(models))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (initialSection) {
+      setActiveSection(initialSection);
+      setExpandedCards((prev) => ({ ...prev, [initialSection]: true }));
+      if (typeof document !== 'undefined') {
+        const el = document.getElementById(`settings-section-${initialSection}`);
+        if (el && typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }
+    }
+  }, [initialSection]);
+
+  useEffect(() => {
+    if (initialProviderId && ALL_PROVIDER_IDS.includes(initialProviderId as ProviderId)) {
+      setExpandedProviderId(initialProviderId as ProviderId);
+      setExpandedCards((prev) => ({ ...prev, providers: true }));
+    }
+  }, [initialProviderId]);
 
   useEffect(() => {
     migrateVoiceConfigs();
     getDevicePermissionsStatus()
       .then((res) => setDevicePerms(res))
       .catch(() => {});
-    const onDeviceCapsUpdated = () => {
-      setDeviceCaps(getDeviceCapabilitiesConfig());
-    };
-    const onEmailAccountsUpdated = () => {
-      setEmailAccounts(getConnectedEmailAccounts());
-    };
-    const onOpenRouterKeyUpdated = () => {
-      setOpenRouterKey(getOpenRouterApiKey());
-    };
+    const onDeviceCapsUpdated = () => setDeviceCaps(getDeviceCapabilitiesConfig());
+    const onEmailAccountsUpdated = () => setEmailAccounts(getConnectedEmailAccounts());
     window.addEventListener('sierra_device_capabilities_updated', onDeviceCapsUpdated as EventListener);
     window.addEventListener('sierra_email_accounts_updated', onEmailAccountsUpdated as EventListener);
-    window.addEventListener('sierra_openrouter_key_updated', onOpenRouterKeyUpdated as EventListener);
 
     let oauthListenerHandle: { remove: () => Promise<void> } | null = null;
     const emailPlugin = getSierraEmailPlugin();
@@ -466,15 +453,269 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
         }
       })
       .catch(() => {});
+
     return () => {
       window.removeEventListener('sierra_device_capabilities_updated', onDeviceCapsUpdated as EventListener);
       window.removeEventListener('sierra_email_accounts_updated', onEmailAccountsUpdated as EventListener);
-      window.removeEventListener('sierra_openrouter_key_updated', onOpenRouterKeyUpdated as EventListener);
       if (oauthListenerHandle) {
         oauthListenerHandle.remove().catch(() => {});
       }
     };
   }, []);
+
+  const jumpToSection = (sec: SettingsSectionId) => {
+    setActiveSection(sec);
+    setExpandedCards((prev) => ({ ...prev, [sec]: true }));
+    if (typeof document !== 'undefined') {
+      const el = document.getElementById(`settings-section-${sec}`);
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }
+  };
+
+  const toggleCard = (sec: SettingsSectionId) => {
+    setExpandedCards((prev) => ({ ...prev, [sec]: !prev[sec] }));
+    setActiveSection(sec);
+  };
+
+  const updateDraft = (pid: ProviderId, patch: Partial<ProviderDraftState>) => {
+    setProviderDrafts((prev) => ({
+      ...prev,
+      [pid]: {
+        ...prev[pid],
+        ...patch,
+      },
+    }));
+  };
+
+  const runTestConnectionForProvider = async (
+    pid: ProviderId,
+    overrideApiKey?: string,
+    overrideHttp?: string,
+    overrideWs?: string
+  ) => {
+    const draft = providerDrafts[pid];
+    const httpUrl = (overrideHttp ?? draft?.httpEndpoint ?? '').trim();
+    const wsUrl = (overrideWs ?? draft?.wsEndpoint ?? '').trim();
+    const apiKey = trimAndNormalizeApiKey(overrideApiKey ?? draft?.apiKey);
+
+    const defEp = DEFAULT_PROVIDER_ENDPOINTS[pid];
+    if (httpUrl) {
+      const httpCheck = validateHttpEndpoint(httpUrl);
+      if (!httpCheck.valid) {
+        updateDraft(pid, {
+          httpError: httpCheck.error,
+          testResult: { success: false, error: httpCheck.error },
+        });
+        toast.error(httpCheck.error || 'Invalid HTTP endpoint URL');
+        return;
+      }
+    }
+    if (defEp.supportsWs && wsUrl) {
+      const wsCheck = validateWsEndpoint(wsUrl);
+      if (!wsCheck.valid) {
+        updateDraft(pid, {
+          wsError: wsCheck.error,
+          testResult: { success: false, error: wsCheck.error },
+        });
+        toast.error(wsCheck.error || 'Invalid WebSocket URL');
+        return;
+      }
+    }
+
+    updateDraft(pid, { isTesting: true, testResult: null, httpError: undefined, wsError: undefined });
+    try {
+      const modelToUse =
+        pid === 'gemini' && liveProvider === 'gemini'
+          ? liveVoiceCustomModel.trim() || liveVoiceModel || settings.chatProviders.gemini.selectedModel
+          : settings.chatProviders[pid]?.customModel?.trim() ||
+            settings.chatProviders[pid]?.selectedModel ||
+            PROVIDER_METADATA[pid]?.models[0]?.id ||
+            '';
+
+      const res = await testProviderConnection({
+        providerId: pid,
+        apiKey: apiKey || undefined,
+        baseUrl: httpUrl || undefined,
+        liveWsUrl: defEp.supportsWs ? wsUrl || undefined : undefined,
+        model: modelToUse || undefined,
+        ...(pid === 'gemini' && isGeminiLiveExtendedThinkingModel(modelToUse)
+          ? { thinkingLevel }
+          : {}),
+      });
+
+      updateDraft(pid, { isTesting: false, testResult: res });
+      if (res.success) {
+        toast.success(`${PROVIDER_METADATA[pid]?.name || pid}: ${res.message || 'Connected!'}`);
+      } else {
+        toast.error(`${PROVIDER_METADATA[pid]?.name || pid}: ${res.error || 'Connection failed'}`);
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Connection test failed';
+      updateDraft(pid, {
+        isTesting: false,
+        testResult: { success: false, error: msg },
+      });
+      toast.error(msg);
+    }
+  };
+
+  const handleSaveProviderCard = async (pid: ProviderId) => {
+    const draft = providerDrafts[pid];
+    const defEp = DEFAULT_PROVIDER_ENDPOINTS[pid];
+    const rawHttp = (draft?.httpEndpoint ?? '').trim();
+    const rawWs = (draft?.wsEndpoint ?? '').trim();
+    const cleanedKey = trimAndNormalizeApiKey(draft?.apiKey);
+
+    if (pid !== 'local' || rawHttp) {
+      const httpCheck = validateHttpEndpoint(rawHttp, pid === 'local');
+      if (!httpCheck.valid) {
+        updateDraft(pid, { httpError: httpCheck.error });
+        toast.error(httpCheck.error || 'Invalid HTTP endpoint URL');
+        return;
+      }
+    }
+    if (defEp.supportsWs) {
+      const wsCheck = validateWsEndpoint(rawWs);
+      if (!wsCheck.valid) {
+        updateDraft(pid, { wsError: wsCheck.error });
+        toast.error(wsCheck.error || 'Invalid WebSocket URL');
+        return;
+      }
+    }
+
+    setIsSaving(true);
+    updateDraft(pid, { httpError: undefined, wsError: undefined, apiKey: cleanedKey });
+    try {
+      await saveProviderConfig({
+        providerId: pid,
+        apiKey: cleanedKey,
+        clearApiKey: cleanedKey === '',
+        baseUrl: rawHttp || defEp.httpEndpoint,
+        wsEndpoint: defEp.supportsWs ? rawWs || defEp.wsEndpoint : '',
+      });
+      await loadConfig();
+      toast.success(
+        cleanedKey
+          ? `Saved ${PROVIDER_METADATA[pid]?.name || pid} key (…${cleanedKey.slice(-4)}) & endpoints`
+          : `Saved ${PROVIDER_METADATA[pid]?.name || pid} endpoints (key cleared)`
+      );
+
+      // Automatically run Test Connection on key save for networked providers
+      if (pid !== 'local' && (cleanedKey || pid === 'ollama')) {
+        await runTestConnectionForProvider(pid, cleanedKey, rawHttp || defEp.httpEndpoint, rawWs || defEp.wsEndpoint);
+      }
+    } catch (err: any) {
+      toast.error(`Failed to save ${PROVIDER_METADATA[pid]?.name || pid}: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handlePasteProviderKey = async (pid: ProviderId) => {
+    try {
+      const clipText = await navigator.clipboard.readText();
+      const cleaned = trimAndNormalizeApiKey(clipText);
+      if (!cleaned) {
+        toast.info('Clipboard is empty');
+        return;
+      }
+      updateDraft(pid, { apiKey: cleaned });
+      toast.success(`Pasted key ending in …${cleaned.slice(-4)} — tap Save & Test to apply.`);
+    } catch {
+      toast.error('Clipboard access denied — paste manually into the key field.');
+    }
+  };
+
+  const handleChatProviderChange = async (nextProviderId: string) => {
+    setIsSaving(true);
+    try {
+      await saveProviderConfig({ activeProvider: nextProviderId });
+      await loadConfig();
+      toast.success(`Chat provider set to ${PROVIDER_METADATA[nextProviderId]?.name || nextProviderId}`);
+    } catch (err: any) {
+      toast.error(`Failed to switch Chat provider: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleChatModelChange = async (nextModelId: string) => {
+    setIsSaving(true);
+    try {
+      await saveProviderConfig({
+        activeProvider: activeChatProvider,
+        providerId: activeChatProvider,
+        model: nextModelId,
+        customModel: '',
+      });
+      await loadConfig();
+      toast.success(`Chat model set to ${formatShortModelDisplayName(nextModelId)}`);
+    } catch (err: any) {
+      toast.error(`Failed to update Chat model: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleContentModeSelect = (mode: ContentMode) => {
+    setContentMode(mode);
+    toast.success(`Companion content mode set to: ${CONTENT_MODES[mode].name}`);
+  };
+
+  const handleSaveCustomDirectives = () => {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('sierra_custom_directives', customDirectives);
+    }
+    toast.success('Custom companion directives saved!');
+  };
+
+  const handleExportBackup = () => {
+    try {
+      const jsonStr = exportLocalBackupData();
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const dateStr = new Date().toISOString().split('T')[0];
+      a.href = url;
+      a.download = `sierra-backup-${dateStr}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast.success('Local backup exported as JSON (API keys excluded)!');
+    } catch (err: any) {
+      toast.error(`Export failed: ${err?.message || 'Unknown error'}`);
+    }
+  };
+
+  const handleImportBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const text = String(reader.result || '');
+        const result = importLocalBackupData(text);
+        setSummariesCount(getConversationSummaries().length);
+        if (typeof localStorage !== 'undefined') {
+          setCustomDirectives(localStorage.getItem('sierra_custom_directives') || '');
+        }
+        const configsMsg = result.configsCount ? `, ${result.configsCount} voice/persona configs` : '';
+        toast.success(
+          `Backup restored (${result.summariesCount} memory summaries, ${result.sessionsCount} chat sessions${configsMsg})!`
+        );
+      } catch (err: any) {
+        toast.error(`Failed to import backup JSON: ${err?.message || 'Invalid file'}`);
+      } finally {
+        if (backupFileInputRef.current) {
+          backupFileInputRef.current.value = '';
+        }
+      }
+    };
+    reader.readAsText(file);
+  };
 
   const handleToggleBackgroundLive = async () => {
     const next = !bgLiveEnabled;
@@ -487,8 +728,8 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     setBgLiveEnabledState(next);
     toast.success(
       next
-        ? 'Background Live voice enabled — sessions will stay active when switching apps or locking screen.'
-        : 'Background Live voice disabled — sessions will end when leaving the app.'
+        ? 'Background Live voice enabled — sessions will stay active when switching apps.'
+        : 'Background Live voice disabled.'
     );
   };
 
@@ -497,9 +738,9 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
       await SierraBackgroundVoice.requestBatteryOptimizationExemption();
       const check = await SierraBackgroundVoice.checkBatteryOptimization();
       setIgnoringBatteryOpt(Boolean(check?.isIgnoringBatteryOptimizations));
-      toast.info('Opened Android battery optimization prompt for OmniAgent.');
+      toast.info('Opened Android battery optimization prompt.');
     } catch (err: any) {
-      toast.error(`Could not open battery exemption settings: ${err?.message || 'Unknown error'}`);
+      toast.error(`Could not open battery settings: ${err?.message || 'Unknown error'}`);
     }
   };
 
@@ -548,7 +789,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
       if (!res.started) {
         setWakeWordEnabled(false);
         setWakeWordEnabledState(false);
-        toast.error(res.error || 'Wake word could not start — check setup instructions below.');
+        toast.error(res.error || 'Wake word could not start — check setup instructions.');
         return;
       }
       toast.success(`Wake word listener active for ${activeId === 'tyler' ? 'Tyler' : 'Sierra'}`);
@@ -556,258 +797,77 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
       setWakeWordEnabled(false);
       setWakeWordEnabledState(false);
       await stopWakeWordListener();
-      toast.info('Wake word listener stopped and microphone released.');
+      toast.info('Wake word listener stopped.');
     }
   };
 
-  // Test status
-  const [isTesting, setIsTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{
-    success: boolean;
-    latencyMs?: number;
-    message?: string;
-    error?: string;
-  } | null>(null);
-
-  // Save status
-  const [isSaving, setIsSaving] = useState(false);
-
-  const loadConfig = async (preferredKeysProviderId?: string) => {
-    setIsLoading(true);
-    try {
-      const data = await getProvidersConfig();
-      setConfig(data);
-      if (preferredKeysProviderId) {
-        setKeysProviderId(preferredKeysProviderId);
-      }
-    } catch (err: any) {
-      console.error('Failed to load settings:', err);
-      toast.error('Could not load AI provider configuration');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    loadConfig();
-    fetchOpenRouterFreeModels()
-      .then((models) => setOpenRouterFreeModels(models))
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    if (initialSection) {
-      setActiveSection(initialSection);
-      if (typeof document !== 'undefined') {
-        const el = document.getElementById(`settings-section-${initialSection}`);
-        if (el && typeof el.scrollIntoView === 'function') {
-          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const handleImportGoogleCredentialsJson = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const text = String(reader.result || '');
+        const parsed = parseGoogleCredentialsJson(text);
+        if (!parsed) {
+          toast.error('Invalid Google OAuth credentials JSON — missing client_id.');
+          return;
+        }
+        setEmailFormProvider('gmail');
+        setEmailFormClientId(parsed.clientId);
+        setEmailFormRedirectUri(parsed.redirectUri);
+        toast.success(`Imported Google OAuth Client ID (${parsed.clientId.slice(0, 18)}...)`);
+      } catch (err: any) {
+        toast.error(`Failed to read Google credentials JSON: ${err?.message || 'Invalid file'}`);
+      } finally {
+        if (googleCredsFileInputRef.current) {
+          googleCredsFileInputRef.current.value = '';
         }
       }
-    }
-  }, [initialSection]);
-
-  const jumpToSection = (sec: SettingsSectionId) => {
-    setActiveSection(sec);
-    if (typeof document !== 'undefined') {
-      const el = document.getElementById(`settings-section-${sec}`);
-      if (el && typeof el.scrollIntoView === 'function') {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
-    }
+    };
+    reader.readAsText(file);
   };
 
-  // Sync Section 1 URL/key inputs when keysProviderId changes
-  useEffect(() => {
-    if (!keysProviderId) return;
-    const storedEntry = unified.chat.providers[keysProviderId];
-    const meta = PROVIDER_METADATA[keysProviderId];
-    setFormUrl(storedEntry?.baseUrl || config?.providers[keysProviderId]?.baseUrl || meta?.defaultUrl || '');
-    setFormKey(''); // Keep blank to avoid exposing credentials in password input
-    setTestResult(null);
-    setShowKey(false);
-  }, [keysProviderId, config]);
-
-  const activeChatEntry = unified.chat.providers[activeChatProvider] || DEFAULT_UNIFIED_PROVIDERS[activeChatProvider] || {
-    selectedModel: PROVIDER_METADATA[activeChatProvider]?.models[0]?.id || '',
-    customModel: '',
-    baseUrl: PROVIDER_METADATA[activeChatProvider]?.defaultUrl || '',
-  };
-  const activeChatModelValue =
-    activeChatEntry.customModel?.trim() ||
-    activeChatEntry.selectedModel?.trim() ||
-    PROVIDER_METADATA[activeChatProvider]?.models[0]?.id ||
-    '';
-  const activeChatMeta = PROVIDER_METADATA[activeChatProvider];
-
-  const handleChatProviderChange = async (nextProviderId: string) => {
-    setIsSaving(true);
-    try {
-      await saveProviderConfig({ activeProvider: nextProviderId });
-      await loadConfig();
-      toast.success(`Active Chat provider set to ${PROVIDER_METADATA[nextProviderId]?.name || nextProviderId}`);
-    } catch (err: any) {
-      toast.error(`Failed to switch Chat provider: ${err?.message || 'Unknown error'}`);
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const handleChatModelChange = async (nextModelId: string) => {
-    setIsSaving(true);
-    try {
-      await saveProviderConfig({
-        activeProvider: activeChatProvider,
-        providerId: activeChatProvider,
-        model: nextModelId,
-        customModel: '',
-      });
-      await loadConfig();
-      toast.success(`Chat model set to ${formatShortModelDisplayName(nextModelId)}`);
-    } catch (err: any) {
-      toast.error(`Failed to update Chat model: ${err?.message || 'Unknown error'}`);
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const handleTestConnection = async () => {
-    setIsTesting(true);
-    setTestResult(null);
-
-    const targetEntry = unified.chat.providers[keysProviderId];
-    const modelToUse =
-      keysProviderId === 'gemini' && liveProvider === 'gemini'
-        ? (liveVoiceCustomModel.trim() || liveVoiceModel || targetEntry?.selectedModel || DEFAULT_TEXT_MODEL)
-        : (targetEntry?.customModel?.trim() ||
-          targetEntry?.selectedModel ||
-          PROVIDER_METADATA[keysProviderId]?.models[0]?.id ||
-          '');
-
-    try {
-      const isExtendedThinking = keysProviderId === 'gemini' && isGeminiLiveExtendedThinkingModel(modelToUse);
-      const result = await testProviderConnection({
-        providerId: keysProviderId,
-        apiKey: formKey.trim() || undefined,
-        model: modelToUse || undefined,
-        baseUrl: formUrl.trim() || undefined,
-        liveWsUrl: liveVoiceWsUrl.trim() || undefined,
-        ...(isExtendedThinking ? { thinkingLevel } : {}),
-      });
-
-      setTestResult(result);
-      if (result.success) {
-        toast.success(`Connected to ${PROVIDER_METADATA[keysProviderId]?.name}!`);
-      } else {
-        toast.error(`Connection failed: ${result.error}`);
-      }
-    } catch (err: any) {
-      setTestResult({
-        success: false,
-        error: err.message || 'Unknown network error occurred',
-      });
-      toast.error('Failed to test connection');
-    } finally {
-      setIsTesting(false);
-    }
-  };
-
-  const handleSaveKeyAndEndpoint = async () => {
-    setIsSaving(true);
-    try {
-      if (keysProviderId === 'gemini') {
-        const cleanWs = liveVoiceWsUrl.trim() || DEFAULT_LIVE_WEBSOCKET_URL;
-        setLiveVoiceWsUrl(cleanWs);
-        updateUnifiedSettings((draft) => {
-          draft.live.geminiWsUrl = cleanWs;
-          return draft;
-        }, ['omni_providers_updated']);
-      }
-
-      await saveProviderConfig({
-        providerId: keysProviderId,
-        apiKey: formKey.trim() || undefined,
-        baseUrl: formUrl.trim() || undefined,
-      });
-
-      setFormKey('');
-      await loadConfig(keysProviderId);
-      toast.success(`Credentials & endpoint saved for ${PROVIDER_METADATA[keysProviderId]?.name}`);
-    } catch (err: any) {
-      toast.error(`Failed to save credentials: ${err?.message || 'Unknown error'}`);
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const handleSaveChatConfig = async (setAsActive: boolean = true) => {
-    setIsSaving(true);
-    try {
-      await saveProviderConfig({
-        activeProvider: setAsActive ? activeChatProvider : undefined,
-        providerId: activeChatProvider,
-        model: activeChatModelValue || undefined,
-        customModel: activeChatEntry.customModel?.trim() || undefined,
-      });
-      await loadConfig();
-      toast.success(
-        setAsActive
-          ? `${PROVIDER_METADATA[activeChatProvider]?.name} set as active AI provider!`
-          : `Chat configuration saved for ${PROVIDER_METADATA[activeChatProvider]?.name}`
-      );
-    } catch (err: any) {
-      toast.error(`Failed to save Chat settings: ${err?.message || 'Unknown error'}`);
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const keysProviderMeta = PROVIDER_METADATA[keysProviderId];
-  const keysHasSavedKey = Boolean(
-    unified.keys[keysProviderId] ||
-      (keysProviderId === 'openrouter' && getOpenRouterApiKey()) ||
-      config?.providers[keysProviderId]?.hasKey
-  );
   const activeEngineHasSavedKey =
     activeChatProvider === 'ollama' ||
-    Boolean(unified.keys[activeChatProvider]) ||
-    (activeChatProvider === 'openrouter' && Boolean(getOpenRouterApiKey())) ||
+    activeChatProvider === 'local' ||
+    Boolean(trimAndNormalizeApiKey(settings.providers[activeChatProvider]?.apiKey)) ||
     Boolean(config?.providers[activeChatProvider]?.hasKey);
+
+  // Unified Chat Model Dropdown Options (Single Source of Truth)
+  const chatProviderModels = activeChatMeta?.models || [];
+  const activeChatCustomModel = settings.chatProviders[activeChatProvider]?.customModel || '';
 
   return (
     <div className="flex-1 flex flex-col h-full min-h-0 bg-[#0A0E14] overflow-hidden">
-      {/* Stationary Top Header + Section Nav (Isolated from Scroll Pane so content never scrolls over header) */}
+      {/* Stationary Top Header + 4-Card Nav Bar */}
       <div className="shrink-0 relative z-30 bg-[#0A0E14] border-b border-[#C8CDD3]/15 shadow-[0_8px_24px_rgba(0,0,0,0.45)]">
-        {/* Top Header */}
         <div
           className="px-4 sm:px-6 md:px-8 pb-4 border-b border-[#C8CDD3]/10 bg-[#0A0E14] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
           style={{ paddingTop: 'max(20px, env(safe-area-inset-top))' }}
         >
-          <div>
-            <div className="flex items-center gap-3">
-              <div
-                className="w-11 h-11 rounded-xl flex items-center justify-center border"
-                style={{
-                  backgroundColor: `rgba(${accentRgb}, 0.14)`,
-                  borderColor: `rgba(${accentRgb}, 0.4)`,
-                  color: accentHex,
-                  boxShadow: `0 0 18px rgba(${accentRgb}, 0.18)`,
-                }}
-              >
-                <SettingsIcon className="w-5 h-5" />
-              </div>
-              <div>
-                <h1 className="text-xl md:text-2xl font-display font-bold tracking-tight text-white flex items-center gap-2">
-                  System &amp; AI Settings
-                </h1>
-                <p className="text-xs text-[#C8CDD3]/70 mt-0.5">
-                  Configure API keys, persona &amp; voice, assistant appearance, integrations, and diagnostics.
-                </p>
-              </div>
+          <div className="flex items-center gap-3">
+            <div
+              className="w-11 h-11 rounded-xl flex items-center justify-center border"
+              style={{
+                backgroundColor: `rgba(${accentRgb}, 0.14)`,
+                borderColor: `rgba(${accentRgb}, 0.4)`,
+                color: accentHex,
+                boxShadow: `0 0 18px rgba(${accentRgb}, 0.18)`,
+              }}
+            >
+              <SettingsIcon className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-xl md:text-2xl font-display font-bold tracking-tight text-white">
+                System &amp; AI Settings
+              </h1>
+              <p className="text-xs text-[#C8CDD3]/70 mt-0.5">
+                Single source of truth for providers, models, voice, persona, and backups.
+              </p>
             </div>
           </div>
 
-          {/* Current Active Provider Status Badge (driven directly from Unified Store) */}
           <div className="flex items-center gap-3 sci-card bg-[#0F1520]/90 border border-[#C8CDD3]/15 rounded-xl px-4 py-2.5">
             <div
               className="w-2.5 h-2.5 rounded-full animate-pulse"
@@ -817,2498 +877,1935 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
               }}
             />
             <div className="text-left">
-              <div className="text-[10px] uppercase font-bold text-[#C8CDD3]/60 tracking-wider">Active Chat Engine</div>
+              <div className="text-[10px] uppercase font-bold text-[#C8CDD3]/60 tracking-wider">
+                Active Chat Engine
+              </div>
               <div className="text-xs font-semibold text-white">
-                {activeChatMeta?.name || activeChatProvider} •{' '}
-                <span style={{ color: accentHex }}>{formatShortModelDisplayName(activeChatModelValue)}</span>
+                {activeChatMeta?.name || activeChatProvider} ·{' '}
+                <span style={{ color: accentHex }}>
+                  {formatShortModelDisplayName(activeChatModelValue)}
+                </span>
               </div>
             </div>
             {onNavigateToChat && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={onNavigateToChat}
-                  className="min-h-[48px] text-xs ml-2 text-[#C8CDD3] hover:text-white rounded-xl px-3"
-                >
-                  Chat <ArrowRight className="w-3.5 h-3.5 ml-1" />
-                </Button>
-              )}
-            </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={onNavigateToChat}
+                className="min-h-[44px] text-xs ml-2 text-[#C8CDD3] hover:text-white rounded-xl px-3"
+              >
+                Chat <ArrowRight className="w-3.5 h-3.5 ml-1" />
+              </Button>
+            )}
+          </div>
         </div>
 
-        {/* Unified Reorganized 5-Section Navigation Bar */}
+        {/* 4-Card Section Quick Jump Bar */}
         <div
           data-testid="settings-section-nav"
           className="px-4 sm:px-6 md:px-8 pt-2.5 pb-2.5 flex items-center gap-2 overflow-x-auto bg-[#0A0E14]"
         >
           {([
-            { id: 'keys' as const, label: '1. Account / API Keys', isActive: activeSection === 'keys' },
-            {
-              id: 'persona' as const,
-              label: '2. Persona & Voice',
-              isActive: activeSection === 'persona' || activeSection === 'live' || activeSection === 'chat',
-            },
-            { id: 'appearance' as const, label: '3. Appearance', isActive: activeSection === 'appearance' },
-            { id: 'integrations' as const, label: '4. Integrations', isActive: activeSection === 'integrations' },
-            { id: 'advanced' as const, label: '5. Advanced / Debug', isActive: activeSection === 'advanced' },
-          ]).map((sec) => (
-            <button
-              key={sec.id}
-              type="button"
-              data-testid={`settings-nav-${sec.id}`}
-              onClick={() => jumpToSection(sec.id)}
-              style={
-                sec.isActive
-                  ? {
-                      backgroundColor: `rgba(${accentRgb}, 0.16)`,
-                      borderColor: `rgba(${accentRgb}, 0.45)`,
-                      color: accentHex,
-                      boxShadow: `0 0 14px rgba(${accentRgb}, 0.18)`,
-                    }
-                  : undefined
-              }
-              className={cn(
-                "min-h-[48px] px-4 py-2 text-xs font-display font-bold uppercase tracking-wider rounded-xl border transition-all whitespace-nowrap shrink-0",
-                sec.isActive
-                  ? ""
-                  : "text-[#C8CDD3]/75 hover:text-white hover:bg-[#131A26] border-transparent"
-              )}
-            >
-              {sec.label}
-            </button>
-          ))}
+            { id: 'providers' as const, label: '1. Providers' },
+            { id: 'models' as const, label: '2. Models' },
+            { id: 'persona' as const, label: '3. Voice & Persona' },
+            { id: 'backup' as const, label: '4. Content Mode & Backup' },
+          ]).map((sec) => {
+            const isActive = activeSection === sec.id;
+            return (
+              <button
+                key={sec.id}
+                type="button"
+                data-testid={`settings-nav-${sec.id}`}
+                onClick={() => jumpToSection(sec.id)}
+                style={
+                  isActive
+                    ? {
+                        backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                        borderColor: `rgba(${accentRgb}, 0.45)`,
+                        color: accentHex,
+                        boxShadow: `0 0 14px rgba(${accentRgb}, 0.18)`,
+                      }
+                    : undefined
+                }
+                className={cn(
+                  'min-h-[44px] px-4 py-2 text-xs font-display font-bold uppercase tracking-wider rounded-xl border transition-all whitespace-nowrap shrink-0',
+                  isActive
+                    ? ''
+                    : 'text-[#C8CDD3]/75 hover:text-white hover:bg-[#131A26] border-transparent'
+                )}
+              >
+                {sec.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {/* Dedicated Scrollable Body Pane */}
+      {/* Scrollable Body Pane */}
       <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-        <div className="p-4 sm:p-6 md:p-8 max-w-6xl w-full mx-auto flex flex-col gap-10 pb-24" data-tick={voiceSettingsTick}>
-        {isLoading ? (
-          <div className="flex flex-col items-center justify-center p-16 gap-3 text-[#C8CDD3]/65">
-            <Loader2 className="w-8 h-8 animate-spin" style={{ color: accentHex }} />
-            <span className="text-sm">Loading provider configuration...</span>
-          </div>
-        ) : (
-          <>
-            {/* =====================================================================
-                SECTION 2A: LIVE VOICE (part of Persona & Voice group)
-               ===================================================================== */}
-            <section
-              id="settings-section-live"
-              data-testid="settings-section-live"
-              className="order-2 space-y-6 scroll-mt-4"
-            >
-              <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
-                <div>
-                  <h2 className="text-base font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                    <Radio className="w-4 h-4" style={{ color: accentHex }} />
-                    2A. Live Voice (Provider, Model, Voice, Barge-In &amp; STT)
-                  </h2>
-                  <p className="text-xs text-[#C8CDD3]/70">
-                    Configure real-time Live voice provider, model selection, spoken voice, barge-in gate, and on-device STT.
-                  </p>
-                </div>
-              </div>
-
-              <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 sm:p-6 space-y-5">
-                {/* Live Provider + Live Model Picker */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4" data-testid="settings-live-voice-model-section">
-                  <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
-                      Live Provider
-                    </label>
-                    <select
-                      data-testid="settings-live-provider-select"
-                      value={liveProvider}
-                      onChange={(e) => {
-                        const next = setLiveVoiceProvider(e.target.value as LiveVoiceProviderId);
-                        toast.success(`Live provider set to ${next}`);
-                      }}
-                      className="w-full bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl h-10 px-3 text-xs"
-                    >
-                      <option value="gemini">Gemini Live (Cloud)</option>
-                      <option value="openrouter">OpenRouter (Cloud Uncensored)</option>
-                      <option value="local">Local (on-phone)</option>
-                    </select>
-                  </div>
-
-                  {liveProvider === 'gemini' ? (
-                    <div>
-                      <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
-                        Live Voice Model (Default: <code className="text-zinc-300">{DEFAULT_LIVE_MODEL}</code>)
-                      </label>
-                      <Select
-                        value={liveVoiceModel}
-                        onValueChange={(val) => {
-                          setStoredLiveModel(val);
-                          toast.success(`Live voice model set to ${val}`);
-                        }}
-                      >
-                        <SelectTrigger
-                          data-testid="settings-live-voice-model-trigger"
-                          className="w-full bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl h-10 text-xs"
-                        >
-                          <SelectValue placeholder="Select Live model" />
-                        </SelectTrigger>
-                        <SelectContent className="bg-zinc-900 border-zinc-800 text-zinc-100">
-                          {LIVE_MODELS.map((m) => {
-                            const supportsTools = doesModelSupportFunctionCalling(m.id);
-                            return (
-                              <SelectItem key={m.id} value={m.id} className="text-xs">
-                                {m.label}{!supportsTools ? ' — no tool support' : ''}
-                              </SelectItem>
-                            );
-                          })}
-                        </SelectContent>
-                      </Select>
-                      {!doesModelSupportFunctionCalling(liveVoiceCustomModel.trim() || liveVoiceModel) && (
-                        <p className="text-[10px] font-semibold text-amber-400 mt-1">
-                          no tool support
-                        </p>
-                      )}
-                    </div>
-                  ) : liveProvider === 'openrouter' ? (
-                    <div className="space-y-2">
-                      <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block">
-                        OpenRouter Live Model
-                      </label>
-                      <select
-                        data-testid="settings-openrouter-live-model-select"
-                        value={openRouterSettings.selectedModel}
-                        onChange={(e) => {
-                          const nextSlug = e.target.value;
-                          saveOpenRouterModelSettings({
-                            selectedModel: nextSlug,
-                            customSlug: '',
-                            customModelSlug: '',
-                            tryFreeFirst: nextSlug.endsWith(':free') ? false : openRouterSettings.tryFreeFirst,
-                          });
-                          toast.success(`OpenRouter Live model set to ${nextSlug}`);
-                        }}
-                        className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 px-3 text-xs"
-                      >
-                        <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
-                          Dolphin Mistral 24B Venice (Paid Default)
-                        </option>
-                        {openRouterFreeModels.map((fm) => (
-                          <option key={fm.id} value={fm.id}>
-                            {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
-                          </option>
-                        ))}
-                      </select>
-                      <label className="inline-flex items-center gap-1.5 text-[11px] text-[#C8CDD3]/80 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          data-testid="settings-openrouter-live-try-free-toggle"
-                          checked={contentMode === 'mature' ? false : openRouterSettings.tryFreeFirst}
-                          disabled={contentMode === 'mature'}
-                          onChange={(e) => {
-                            saveOpenRouterModelSettings({
-                              tryFreeFirst: e.target.checked,
-                            });
-                          }}
-                          className="rounded border-[#C8CDD3]/30 bg-[#0A0E14] accent-cyan-400 disabled:opacity-50"
-                        />
-                        <span>
-                          {contentMode === 'mature'
-                            ? 'Try free first (disabled in 18+ Mature mode — free models may refuse adult content)'
-                            : 'Try free first (auto-falls back to paid default on 429/error)'}
-                        </span>
-                      </label>
-                    </div>
-                  ) : (
-                    <div className="flex items-end">
-                      <p className="text-xs text-[#C8CDD3]/70">
-                        Local on-phone LLM &amp; Whisper STT models are managed in the Local Voice card below.
-                      </p>
-                    </div>
-                  )}
-                </div>
-
-                {/* Thinking Level (Exclusively for Gemini 3.8 Live Extended Thinking) */}
-                {isGeminiLiveExtendedThinkingModel(liveVoiceCustomModel.trim() || liveVoiceModel) && (
-                  <div className="space-y-2 pt-2 border-t border-[#C8CDD3]/15">
-                    <label
-                      htmlFor="thinking-level-select"
-                      className="text-xs font-bold text-[#C8CDD3]/75 uppercase tracking-wider block"
-                    >
-                      Thinking Level (Extended Thinking)
-                    </label>
-                    <select
-                      id="thinking-level-select"
-                      aria-label="Thinking Level"
-                      data-testid="thinking-level-select"
-                      value={thinkingLevel}
-                      onChange={(e) => {
-                        const validated = validateThinkingLevel(e.target.value);
-                        setGeminiThinkingLevel(validated);
-                      }}
-                      className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
-                    >
-                      <option value="LOW">LOW</option>
-                      <option value="MEDIUM">MEDIUM</option>
-                      <option value="HIGH">HIGH</option>
-                    </select>
-                  </div>
-                )}
-
-                {/* Live Voice & Audio Output Mode */}
-                <div className="pt-4 border-t border-[#C8CDD3]/15 flex flex-wrap items-center justify-between gap-4">
-                  <div>
-                    <div className="text-xs font-semibold text-slate-200">Live Voice, Accent &amp; Tone</div>
-                    {(() => {
-                      const liveCfg = getLiveVoiceConfig();
-                      return (
-                        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                          <span className="px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/20 text-cyan-300 font-semibold">
-                            Voice: {liveCfg.voiceId}
-                          </span>
-                          <span className="px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15 text-[#C8CDD3]">
-                            Accent: {liveCfg.accent || 'Default (Neutral)'}
-                          </span>
-                          <span className="px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15 text-[#C8CDD3]">
-                            Tone: {liveCfg.tone || 'Natural'}
-                          </span>
+        <div
+          className="p-4 sm:p-6 md:p-8 max-w-5xl w-full mx-auto flex flex-col gap-5 pb-24"
+          data-tick={voiceSettingsTick}
+        >
+          {isLoading ? (
+            <div className="flex flex-col items-center justify-center p-16 gap-3 text-[#C8CDD3]/65">
+              <Loader2 className="w-8 h-8 animate-spin" style={{ color: accentHex }} />
+              <span className="text-sm">Loading settings...</span>
+            </div>
+          ) : (
+            <>
+              {/* ===============================================================
+                  CARD 1: PROVIDERS (Expandable card per provider)
+                 =============================================================== */}
+              <section
+                id="settings-section-providers"
+                data-testid="settings-section-providers"
+                className="scroll-mt-4"
+              >
+                <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl overflow-hidden">
+                  <button
+                    type="button"
+                    data-testid="settings-card-toggle-providers"
+                    onClick={() => toggleCard('providers')}
+                    className="w-full px-5 py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.02] transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Key className="w-5 h-5 shrink-0" style={{ color: accentHex }} />
+                      <div>
+                        <div className="text-base font-display font-bold text-white uppercase tracking-wider">
+                          1. Providers
                         </div>
-                      );
-                    })()}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="flex items-center gap-1 p-1 bg-[#0A0E14] border border-[#C8CDD3]/20 rounded-xl">
-                      <button
-                        type="button"
-                        onClick={() => handleSaveAudioOutputMode('speaker')}
-                        style={
-                          audioOutputMode === 'speaker'
-                            ? { backgroundColor: accentHex, color: '#05080D' }
-                            : undefined
-                        }
-                        className={cn(
-                          "min-h-[40px] px-3 py-1 text-xs font-bold rounded-lg transition-all",
-                          audioOutputMode === 'speaker'
-                            ? "shadow-sm"
-                            : "text-[#C8CDD3]/75 hover:text-white"
-                        )}
-                      >
-                        Speaker
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSaveAudioOutputMode('headphones')}
-                        style={
-                          audioOutputMode === 'headphones'
-                            ? { backgroundColor: accentHex, color: '#05080D' }
-                            : undefined
-                        }
-                        className={cn(
-                          "min-h-[40px] px-3 py-1 text-xs font-bold rounded-lg transition-all",
-                          audioOutputMode === 'headphones'
-                            ? "shadow-sm"
-                            : "text-[#C8CDD3]/75 hover:text-white"
-                        )}
-                      >
-                        Headphones
-                      </button>
-                    </div>
-                    <Button
-                      onClick={() => setActiveModalMode('live-voice')}
-                      style={{ backgroundColor: accentHex, color: '#05080D' }}
-                      className="min-h-[44px] font-bold text-xs px-4 py-2 rounded-xl hover:opacity-90"
-                    >
-                      Live Voice Settings
-                    </Button>
-                  </div>
-                </div>
-
-                {/* Barge-In Sensitivity */}
-                <div className="pt-4 border-t border-[#C8CDD3]/15 space-y-2">
-                  <div className="text-xs font-semibold text-slate-200">Barge-In Sensitivity (Mic RMS Gate)</div>
-                  <div className="grid grid-cols-3 gap-2">
-                    {(['low', 'medium', 'high'] as const).map((sens) => (
-                      <button
-                        key={sens}
-                        type="button"
-                        onClick={() => {
-                          updateUnifiedSettings((draft) => {
-                            draft.live.bargeInSensitivity = sens;
-                            return draft;
-                          });
-                        }}
-                        style={
-                          bargeInSensitivity === sens
-                            ? {
-                                backgroundColor: `rgba(${accentRgb}, 0.16)`,
-                                borderColor: accentHex,
-                                color: accentHex,
-                                boxShadow: `0 0 12px rgba(${accentRgb}, 0.16)`,
-                              }
-                            : undefined
-                        }
-                        className={cn(
-                          "min-h-[44px] py-1.5 rounded-xl text-xs font-semibold uppercase tracking-wider border transition-all",
-                          bargeInSensitivity === sens
-                            ? ""
-                            : "bg-[#0A0E14] border-[#C8CDD3]/15 text-[#C8CDD3]/75 hover:text-white"
-                        )}
-                      >
-                        {sens === 'low' ? 'Low (0.025)' : sens === 'medium' ? 'Med (0.015)' : 'High (0.008)'}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </Card>
-
-              {/* On-Device STT (Whisper + Silero VAD) & Local Models */}
-              <LocalVoiceSettingsCard />
-            </section>
-
-            {/* =====================================================================
-                SECTION 2B: CHAT (provider, model, voice)
-               ===================================================================== */}
-            <section
-              id="settings-section-chat"
-              data-testid="settings-section-chat"
-              className="order-2 space-y-6 scroll-mt-4"
-            >
-              <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
-                <div>
-                  <h2 className="text-base font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                    <MessageCircle className="w-4 h-4" style={{ color: accentHex }} />
-                    2B. Chat (Provider, Model &amp; Voice)
-                  </h2>
-                  <p className="text-xs text-[#C8CDD3]/70">
-                    Choose your active Text Chat provider, model, and spoken-reply voice.
-                  </p>
-                </div>
-              </div>
-
-              <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 sm:p-6 space-y-5">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
-                      Chat AI Provider
-                    </label>
-                    <select
-                      data-testid="settings-chat-provider-select"
-                      value={activeChatProvider}
-                      onChange={(e) => void handleChatProviderChange(e.target.value)}
-                      className="w-full bg-zinc-950 border border-zinc-800 text-white rounded-xl h-10 px-3 text-xs"
-                    >
-                      {Object.entries(PROVIDER_METADATA).map(([id, meta]) => (
-                        <option key={id} value={id}>
-                          {meta.name} {activeChatProvider === id ? '(Active)' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block mb-1">
-                      Chat Model
-                    </label>
-                    {activeChatProvider === 'openrouter' ? (
-                      <div className="space-y-1.5">
-                        <select
-                          data-testid="settings-openrouter-chat-model-select"
-                          value={activeChatModelValue}
-                          onChange={(e) => void handleChatModelChange(e.target.value)}
-                          className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs"
-                        >
-                          <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
-                            Dolphin Mistral 24B Venice (Paid Default)
-                          </option>
-                          {activeChatMeta?.models
-                            .filter((m) => m.id !== OPENROUTER_DEFAULT_PAID_MODEL && m.id !== 'custom-model')
-                            .map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.id.endsWith(':free') ? formatOpenRouterFreeModelLabel(m.name) : m.name}
-                              </option>
-                            ))}
-                          {openRouterFreeModels
-                            .filter((fm) => !activeChatMeta?.models.some((m) => m.id === fm.id))
-                            .map((fm) => (
-                              <option key={fm.id} value={fm.id}>
-                                {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
-                              </option>
-                            ))}
-                          {activeChatEntry.customModel?.trim() &&
-                            !activeChatMeta?.models.some((m) => m.id === activeChatEntry.customModel) &&
-                            !openRouterFreeModels.some((fm) => fm.id === activeChatEntry.customModel) && (
-                              <option value={activeChatEntry.customModel}>
-                                {activeChatEntry.customModel} (Custom)
-                              </option>
-                            )}
-                        </select>
-                        <p className="text-[10.5px] text-[#C8CDD3]/65">
-                          Applies immediately to every Text Chat message. Falls back to Dolphin 24B only on API errors.
+                        <p className="text-xs text-[#C8CDD3]/70">
+                          API keys, HTTP &amp; WebSocket endpoints, enable toggles, and live connection tests.
                         </p>
                       </div>
+                    </div>
+                    {expandedCards.providers ? (
+                      <ChevronUp className="w-5 h-5 text-[#C8CDD3]/70 shrink-0" />
                     ) : (
-                      <Select value={activeChatModelValue} onValueChange={(val) => void handleChatModelChange(val)}>
-                        <SelectTrigger
-                          data-testid="settings-chat-model-select-trigger"
-                          className="w-full bg-[#0A0E14] border-[#C8CDD3]/20 text-white rounded-xl h-10 text-xs"
-                        >
-                          <SelectValue placeholder="Select model" />
-                        </SelectTrigger>
-                        <SelectContent className="bg-[#0F1520] border-[#C8CDD3]/20 text-slate-100">
-                          {activeChatMeta?.models
-                            .filter((m) => m.id !== 'custom-model' && m.id !== 'custom-ollama' && !isGeminiLiveModel(m.id))
-                            .map((m) => {
-                              const supportsTools =
-                                activeChatProvider !== 'gemini' || doesModelSupportFunctionCalling(m.id, 'gemini');
-                              return (
-                                <SelectItem key={m.id} value={m.id}>
-                                  {m.name}{!supportsTools ? ' — no tool support' : ''}
-                                </SelectItem>
-                              );
-                            })}
-                          {activeChatEntry.customModel?.trim() && (
-                            <SelectItem value={activeChatEntry.customModel.trim()}>
-                              {activeChatEntry.customModel.trim()} (Custom)
-                            </SelectItem>
-                          )}
-                        </SelectContent>
-                      </Select>
+                      <ChevronDown className="w-5 h-5 text-[#C8CDD3]/70 shrink-0" />
                     )}
-                  </div>
-                </div>
+                  </button>
 
-                <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#C8CDD3]/15">
-                  <Button
-                    variant="outline"
-                    onClick={() => void handleSaveChatConfig(false)}
-                    disabled={isSaving}
-                    className="min-h-[44px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-[#C8CDD3] hover:text-white px-4 rounded-xl text-xs"
-                  >
-                    Save Configuration
-                  </Button>
-                  <Button
-                    data-testid="settings-set-active-chat-provider-btn"
-                    onClick={() => void handleSaveChatConfig(true)}
-                    disabled={isSaving}
-                    style={{ backgroundColor: accentHex, color: '#05080D' }}
-                    className="min-h-[44px] font-bold px-4 rounded-xl text-xs gap-1.5 hover:opacity-90"
-                  >
-                    {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                    Set as Active Chat Provider
-                  </Button>
-                </div>
+                  {expandedCards.providers && (
+                    <CardContent className="px-5 pb-5 pt-1 space-y-3 border-t border-[#C8CDD3]/10">
+                      {ALL_PROVIDER_IDS.map((pid) => {
+                        const meta = PROVIDER_METADATA[pid];
+                        const defEp = DEFAULT_PROVIDER_ENDPOINTS[pid];
+                        const stored = settings.providers[pid];
+                        const draft = providerDrafts[pid] || {
+                          apiKey: stored?.apiKey || '',
+                          httpEndpoint: stored?.httpEndpoint || defEp.httpEndpoint,
+                          wsEndpoint: stored?.wsEndpoint || defEp.wsEndpoint,
+                          showKey: false,
+                        };
+                        const isOpen = expandedProviderId === pid;
+                        const cleanedKey = trimAndNormalizeApiKey(stored?.apiKey);
+                        const hasKey = Boolean(cleanedKey) || Boolean(config?.providers?.[pid]?.hasKey);
+                        const isEnabled = stored?.enabled !== false;
 
-                {/* Text Chat Voice Controls (No duplicate OpenRouter API Key input here!) */}
-                <div className="pt-4 border-t border-[#C8CDD3]/15 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                      <div className="text-sm font-display font-bold text-white flex items-center gap-2">
-                        <Volume2 className="w-4 h-4" style={{ color: accentHex }} />
-                        Text Chat Voice
-                      </div>
-                      {(() => {
-                        const chatCfg = getChatVoiceConfig();
-                        const vEntry = OPEN_VOICE_POOL.find((v) => v.id === chatCfg.voiceId);
                         return (
-                          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                            <span className="px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/20 text-cyan-300 font-semibold">
-                              Provider: {chatCfg.provider === 'openrouter' ? 'OpenRouter Voice (HeyGen)' : 'Native Device TTS'}
-                            </span>
-                            <span className="px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15 text-[#C8CDD3]">
-                              Voice: {vEntry?.name || chatCfg.voiceId}
-                            </span>
+                          <div
+                            key={pid}
+                            data-testid={`provider-card-${pid}`}
+                            className={cn(
+                              'rounded-xl border transition-colors overflow-hidden',
+                              isOpen
+                                ? 'bg-[#0A0E14] border-cyan-400/40'
+                                : 'bg-[#0A0E14]/70 border-[#C8CDD3]/15 hover:border-[#C8CDD3]/30'
+                            )}
+                          >
+                            {/* Provider Row Header */}
+                            <div className="px-4 py-3 flex items-center justify-between gap-3">
+                              <button
+                                type="button"
+                                data-testid={`provider-expand-${pid}`}
+                                onClick={() => setExpandedProviderId(pid)}
+                                className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                              >
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                                  style={{
+                                    backgroundColor:
+                                      !isEnabled
+                                        ? '#64748b'
+                                        : !defEp.requiresApiKey || hasKey
+                                          ? '#34d399'
+                                          : '#f59e0b',
+                                  }}
+                                />
+                                <div className="min-w-0">
+                                  <div className="text-sm font-display font-bold text-white flex items-center gap-2 flex-wrap">
+                                    <span>{meta?.name || pid}</span>
+                                    {activeChatProvider === pid && (
+                                      <span
+                                        className="text-[10px] px-2 py-0.5 rounded-full border font-semibold"
+                                        style={{
+                                          borderColor: `rgba(${accentRgb}, 0.5)`,
+                                          backgroundColor: `rgba(${accentRgb}, 0.14)`,
+                                          color: accentHex,
+                                        }}
+                                      >
+                                        Chat Active
+                                      </span>
+                                    )}
+                                    {liveProvider === pid && (
+                                      <span className="text-[10px] px-2 py-0.5 rounded-full border border-emerald-400/40 bg-emerald-500/10 text-emerald-300 font-semibold">
+                                        Live Active
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[11px] font-mono text-[#C8CDD3]/65 truncate">
+                                    {pid === 'local'
+                                      ? 'On-device GGUF LLM + Whisper STT + Piper/Android TTS'
+                                      : defEp.requiresApiKey
+                                        ? hasKey
+                                          ? `Key …${cleanedKey.slice(-4) || 'saved'} • ${stored?.httpEndpoint || defEp.httpEndpoint}`
+                                          : `No key set • ${stored?.httpEndpoint || defEp.httpEndpoint}`
+                                        : stored?.httpEndpoint || defEp.httpEndpoint}
+                                  </div>
+                                </div>
+                              </button>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  data-testid={`provider-enabled-toggle-${pid}`}
+                                  onClick={() => {
+                                    const nextEnabled = !isEnabled;
+                                    updateSettings((d) => {
+                                      d.providers[pid].enabled = nextEnabled;
+                                      return d;
+                                    });
+                                    toast.info(`${meta?.name || pid} ${nextEnabled ? 'enabled' : 'disabled'}`);
+                                  }}
+                                  className={cn(
+                                    'min-h-[36px] px-2.5 rounded-lg border text-[11px] font-bold transition-colors',
+                                    isEnabled
+                                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                                      : 'bg-[#0F1520] border-[#C8CDD3]/20 text-[#C8CDD3]/60'
+                                  )}
+                                >
+                                  {isEnabled ? 'Enabled' : 'Disabled'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedProviderId(pid)}
+                                  className="p-2 text-[#C8CDD3]/70 hover:text-white"
+                                  aria-label={`Toggle ${meta?.name || pid}`}
+                                >
+                                  {isOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Provider Card Body */}
+                            {isOpen && (
+                              <div className="px-4 pb-4 pt-3 border-t border-[#C8CDD3]/10 space-y-4">
+                                {pid === 'local' ? (
+                                  <div className="space-y-3">
+                                    <p className="text-xs text-[#C8CDD3]/80 leading-relaxed">
+                                      On-Phone Local runs Whisper STT, Silero VAD, and local GGUF models directly on Android — no API key or remote URL required.
+                                    </p>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => jumpToSection('models')}
+                                      className="border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/10 text-xs rounded-xl"
+                                    >
+                                      Configure Local Models in Section 2
+                                    </Button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    {/* API Key Input (shown for providers with keys) */}
+                                    {(defEp.requiresApiKey || pid === 'custom') && (
+                                      <div className="space-y-1.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
+                                            API Key {defEp.requiresApiKey ? '(Required)' : '(Optional)'}
+                                          </label>
+                                          <div className="flex items-center gap-2">
+                                            <button
+                                              type="button"
+                                              data-testid={`provider-paste-key-${pid}`}
+                                              onClick={() => void handlePasteProviderKey(pid)}
+                                              className="text-[11px] text-cyan-400 hover:underline inline-flex items-center gap-1"
+                                            >
+                                              <ClipboardPaste className="w-3 h-3" /> Paste
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => updateDraft(pid, { apiKey: '' })}
+                                              className="text-[11px] text-[#C8CDD3]/65 hover:text-white"
+                                            >
+                                              Reset to default
+                                            </button>
+                                          </div>
+                                        </div>
+                                        <div className="relative">
+                                          <Input
+                                            data-testid={`provider-api-key-input-${pid}`}
+                                            type={draft.showKey ? 'text' : 'password'}
+                                            value={draft.apiKey}
+                                            onChange={(e) => updateDraft(pid, { apiKey: e.target.value })}
+                                            placeholder={
+                                              pid === 'openrouter'
+                                                ? 'sk-or-v1-... (shared across Live, Chat & TTS)'
+                                                : `Enter ${meta?.name || pid} API key...`
+                                            }
+                                            className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-11 pr-10 font-mono text-xs"
+                                          />
+                                          <button
+                                            type="button"
+                                            aria-label={draft.showKey ? 'Hide API key' : 'Show API key'}
+                                            onClick={() => updateDraft(pid, { showKey: !draft.showKey })}
+                                            className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3]/55 hover:text-white"
+                                          >
+                                            {draft.showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    {/* HTTP Endpoint URL */}
+                                    <div className="space-y-1.5">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
+                                          HTTP Endpoint URL
+                                        </label>
+                                        <button
+                                          type="button"
+                                          data-testid={`provider-reset-http-${pid}`}
+                                          onClick={() =>
+                                            updateDraft(pid, {
+                                              httpEndpoint: defEp.httpEndpoint,
+                                              httpError: undefined,
+                                            })
+                                          }
+                                          className="text-[11px] text-cyan-400 hover:underline"
+                                        >
+                                          Reset to default
+                                        </button>
+                                      </div>
+                                      <Input
+                                        data-testid={`provider-http-endpoint-input-${pid}`}
+                                        value={draft.httpEndpoint}
+                                        onChange={(e) =>
+                                          updateDraft(pid, {
+                                            httpEndpoint: e.target.value,
+                                            httpError: undefined,
+                                          })
+                                        }
+                                        placeholder={defEp.httpEndpoint}
+                                        className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 font-mono text-xs"
+                                      />
+                                      {draft.httpError && (
+                                        <p
+                                          data-testid={`provider-http-error-${pid}`}
+                                          className="text-xs text-red-400 font-medium"
+                                        >
+                                          {draft.httpError}
+                                        </p>
+                                      )}
+                                    </div>
+
+                                    {/* WebSocket URL (ONLY rendered when provider supports WebSockets) */}
+                                    {defEp.supportsWs && (
+                                      <div
+                                        className="space-y-1.5"
+                                        data-testid={`provider-ws-field-${pid}`}
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
+                                            WebSocket URL
+                                          </label>
+                                          <button
+                                            type="button"
+                                            data-testid={`provider-reset-ws-${pid}`}
+                                            onClick={() =>
+                                              updateDraft(pid, {
+                                                wsEndpoint: defEp.wsEndpoint,
+                                                wsError: undefined,
+                                              })
+                                            }
+                                            className="text-[11px] text-cyan-400 hover:underline"
+                                          >
+                                            Reset to default
+                                          </button>
+                                        </div>
+                                        <Input
+                                          data-testid={`provider-ws-endpoint-input-${pid}`}
+                                          value={draft.wsEndpoint}
+                                          onChange={(e) =>
+                                            updateDraft(pid, {
+                                              wsEndpoint: e.target.value,
+                                              wsError: undefined,
+                                            })
+                                          }
+                                          placeholder={defEp.wsEndpoint}
+                                          className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 font-mono text-xs"
+                                        />
+                                        {draft.wsError && (
+                                          <p
+                                            data-testid={`provider-ws-error-${pid}`}
+                                            className="text-xs text-red-400 font-medium"
+                                          >
+                                            {draft.wsError}
+                                          </p>
+                                        )}
+                                      </div>
+                                    )}
+
+                                    {/* Test Connection Result Banner */}
+                                    {draft.testResult && (
+                                      <div
+                                        data-testid={`provider-test-result-${pid}`}
+                                        className={cn(
+                                          'p-3 rounded-xl border text-xs flex items-start gap-2',
+                                          draft.testResult.success
+                                            ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                                            : 'bg-red-500/10 border-red-500/35 text-red-300'
+                                        )}
+                                      >
+                                        {draft.testResult.success ? (
+                                          <Check className="w-4 h-4 shrink-0 mt-0.5" />
+                                        ) : (
+                                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                                        )}
+                                        <div className="flex-1 min-w-0">
+                                          <div className="font-semibold">
+                                            {draft.testResult.success ? 'Connection Verified' : 'Connection Failed'}
+                                            {typeof draft.testResult.status === 'number' && draft.testResult.status > 0
+                                              ? ` (HTTP ${draft.testResult.status})`
+                                              : ''}
+                                            {draft.testResult.latencyMs ? ` • ${draft.testResult.latencyMs}ms` : ''}
+                                          </div>
+                                          <div className="text-[11px] opacity-90 break-words">
+                                            {draft.testResult.message || draft.testResult.error}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    {/* Actions */}
+                                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                      <Button
+                                        type="button"
+                                        variant="outline"
+                                        data-testid={`test-connection-${pid}`}
+                                        disabled={Boolean(draft.isTesting)}
+                                        onClick={() => void runTestConnectionForProvider(pid)}
+                                        className="min-h-[44px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 px-3.5 rounded-xl gap-1.5 text-xs"
+                                      >
+                                        {draft.isTesting ? (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <Radio className="w-3.5 h-3.5 text-cyan-400" />
+                                        )}
+                                        Test connection
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        data-testid={`provider-save-btn-${pid}`}
+                                        disabled={isSaving}
+                                        onClick={() => void handleSaveProviderCard(pid)}
+                                        style={{ backgroundColor: accentHex, color: '#05080D' }}
+                                        className="min-h-[44px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
+                                      >
+                                        Save Key &amp; Endpoints
+                                      </Button>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            )}
                           </div>
                         );
-                      })()}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        size="sm"
-                        variant={chatSpeechEnabled ? 'default' : 'outline'}
-                        onClick={() => {
-                          const next = !chatSpeechEnabled;
-                          setChatSpeechEnabledState(next);
-                          setChatSpeechEnabled(next);
-                          if (!next) {
-                            stopSpeaking('Disabled in Settings');
-                          }
-                          toast.success(next ? 'Text chat spoken replies enabled' : 'Text chat spoken replies muted');
-                        }}
-                        style={
-                          chatSpeechEnabled
-                            ? {
-                                backgroundColor: `rgba(${accentRgb}, 0.16)`,
-                                borderColor: accentHex,
-                                color: accentHex,
-                              }
-                            : undefined
-                        }
-                        className={cn(
-                          'min-h-[44px] text-xs px-3.5 rounded-xl border',
-                          chatSpeechEnabled ? '' : 'border-[#C8CDD3]/20 text-[#C8CDD3]'
-                        )}
-                      >
-                        {chatSpeechEnabled ? 'Spoken Replies: ON' : 'Spoken Replies: OFF'}
-                      </Button>
-                      <Button
-                        onClick={() => setActiveModalMode('chat-voice')}
-                        style={{ backgroundColor: accentHex, color: '#05080D' }}
-                        className="min-h-[44px] font-bold text-xs px-3.5 rounded-xl hover:opacity-90"
-                      >
-                        Chat Voice Settings
-                      </Button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div className="space-y-1.5 bg-[#0A0E14]/80 p-3 rounded-xl border border-[#C8CDD3]/15">
-                      <div className="flex justify-between text-xs">
-                        <span className="font-medium text-[#C8CDD3]">Pitch (Native TTS)</span>
-                        <span className="font-mono text-cyan-300">{ttsPitch.toFixed(2)}x</span>
-                      </div>
-                      <input
-                        type="range"
-                        min="0.5"
-                        max="1.8"
-                        step="0.05"
-                        value={ttsPitch}
-                        onChange={(e) => {
-                          const val = parseFloat(e.target.value);
-                          setTtsPitchState(val);
-                          setTtsPitch(val);
-                        }}
-                        className="w-full accent-cyan-400 cursor-pointer"
-                      />
-                    </div>
-                    <div className="space-y-1.5 bg-[#0A0E14]/80 p-3 rounded-xl border border-[#C8CDD3]/15">
-                      <div className="flex justify-between text-xs">
-                        <span className="font-medium text-[#C8CDD3]">Speed / Rate (Native TTS Fallback Only)</span>
-                        <span className="font-mono text-cyan-300">{ttsRate.toFixed(2)}x</span>
-                      </div>
-                      <input
-                        type="range"
-                        min="0.6"
-                        max="1.8"
-                        step="0.05"
-                        value={ttsRate}
-                        onChange={(e) => {
-                          const val = parseFloat(e.target.value);
-                          setTtsRateState(val);
-                          setTtsRate(val);
-                        }}
-                        className="w-full accent-cyan-400 cursor-pointer"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </Card>
-            </section>
-
-            {/* =====================================================================
-                SECTION 2: PERSONA & VOICE
-               ===================================================================== */}
-            <section
-              id="settings-section-persona"
-              data-testid="settings-section-persona"
-              className="order-2 space-y-6 scroll-mt-4"
-            >
-              <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
-                <div>
-                  <h2 className="text-base font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                    <Flame className="w-4 h-4 text-rose-400" />
-                    2. Persona &amp; Content Mode
-                  </h2>
-                  <p className="text-xs text-[#C8CDD3]/70">
-                    Companion identity (Sierra / Tyler), 5-persona lineup, SFW vs Mature 18+ mode, and custom directives.
-                  </p>
-                </div>
-              </div>
-
-              <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 sm:p-6 space-y-6">
-                <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-[#C8CDD3]/15">
-                  <div>
-                    <CardTitle className="text-base font-display font-bold text-white flex items-center gap-2">
-                      <Sparkles className="w-4 h-4" style={{ color: accentHex }} />
-                      Companion Identity &amp; Persona
-                    </CardTitle>
-                    <div className="mt-2 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0A0E14] border border-[#C8CDD3]/20 text-xs text-[#C8CDD3]">
-                      <span>{IDENTITIES[getActiveIdentity()]?.avatar}</span>
-                      <span className="font-bold text-white">{IDENTITIES[getActiveIdentity()]?.name}</span>
-                      <span className="text-[#C8CDD3]/40">•</span>
-                      <span className="font-semibold text-cyan-300">{UNIFIED_PERSONAS[getActivePersonaId()]?.name}</span>
-                    </div>
-                  </div>
-                  <Button
-                    onClick={() => setActiveModalMode('persona')}
-                    style={{ backgroundColor: accentHex, color: '#05080D' }}
-                    className="min-h-[44px] font-bold text-xs px-4 py-2 rounded-xl hover:opacity-90"
-                  >
-                    Manage Persona
-                  </Button>
-                </div>
-
-                {/* SFW vs Mature 18+ Content Mode */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div
-                    onClick={() => handleContentModeSelect('sfw')}
-                    className={cn(
-                      "p-4 rounded-2xl border cursor-pointer transition-all space-y-2",
-                      contentMode === 'sfw'
-                        ? "bg-cyan-500/12 border-cyan-400/50 shadow-lg ring-1 ring-cyan-400/20"
-                        : "bg-[#0A0E14]/70 border-[#C8CDD3]/15 hover:border-[#C8CDD3]/30"
-                    )}
-                  >
-                    <div className="flex items-center justify-between">
-                      <h4 className="font-display font-bold text-sm text-white">SFW Mode</h4>
-                      {contentMode === 'sfw' && (
-                        <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-400/35">
-                          Active Mode
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-[#C8CDD3]/80 leading-relaxed">
-                      Natural, intelligent everyday conversation, coding, science, philosophy, and creative writing.
-                    </p>
-                  </div>
-
-                  <div
-                    onClick={() => handleContentModeSelect('mature')}
-                    className={cn(
-                      "p-4 rounded-2xl border cursor-pointer transition-all space-y-2",
-                      contentMode === 'mature'
-                        ? "bg-rose-950/25 border-rose-500/50 shadow-lg ring-1 ring-rose-500/20"
-                        : "bg-[#0A0E14]/70 border-[#C8CDD3]/15 hover:border-[#C8CDD3]/30"
-                    )}
-                  >
-                    <div className="flex items-center justify-between">
-                      <h4 className="font-display font-bold text-sm text-white">Mature / Adult Mode (18+)</h4>
-                      {contentMode === 'mature' && (
-                        <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                          Active Mode
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-[#C8CDD3]/80 leading-relaxed">
-                      Adult-oriented discussions, flirtation, emotional intimacy, and consensual creative roleplay. Free models are not auto-picked in 18+ mode.
-                    </p>
-                  </div>
-                </div>
-
-                {/* Custom Directives */}
-                <div className="space-y-2 pt-2 border-t border-[#C8CDD3]/15">
-                  <label className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider flex items-center gap-1.5">
-                    <MessageCircle className="w-3.5 h-3.5" style={{ color: accentHex }} />
-                    Custom Directives &amp; Boundaries for Sierra
-                  </label>
-                  <textarea
-                    value={customDirectives}
-                    onChange={(e) => setCustomDirectives(e.target.value)}
-                    placeholder="Add custom preferences, nicknames, intimacy pacing, or specific topics..."
-                    className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-xl p-3 text-xs focus:ring-1 focus:ring-cyan-400 focus:outline-none min-h-[80px] resize-y font-sans"
-                  />
-                  <div className="flex justify-end">
-                    <Button
-                      size="sm"
-                      onClick={handleSaveCustomDirectives}
-                      style={{ backgroundColor: accentHex, color: '#05080D' }}
-                      className="min-h-[44px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
-                    >
-                      Save Custom Directives
-                    </Button>
-                  </div>
-                </div>
-
-                {/* Multi-Provider & Model Compatibility Matrix */}
-                <div className="pt-2 border-t border-[#C8CDD3]/15 space-y-2">
-                  <h3 className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider">
-                    Multi-Provider &amp; Model Compatibility Matrix
-                  </h3>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                    {Object.entries(PROVIDER_CONTENT_CAPABILITIES).map(([pId, cap]) => (
-                      <div key={pId} className="p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 space-y-1">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold text-xs text-white capitalize">{pId}</span>
-                          <span className="text-[9px] font-bold px-2 py-0.5 rounded-full border border-[#C8CDD3]/20 text-[#C8CDD3]">
-                            {cap.matureBadge}
-                          </span>
-                        </div>
-                        <p className="text-[10.5px] text-[#C8CDD3]/70 leading-snug">{cap.notes}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </Card>
-            </section>
-
-            {/* =====================================================================
-                SECTION 1: ACCOUNT / API KEYS & ENDPOINTS (Single source of truth)
-               ===================================================================== */}
-            <section
-              id="settings-section-keys"
-              data-testid="settings-section-keys"
-              className="order-1 space-y-6 scroll-mt-4"
-            >
-              <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
-                <div>
-                  <h2 className="text-base font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                    <Key className="w-4 h-4" style={{ color: accentHex }} />
-                    1. Account / API Keys &amp; Endpoints
-                  </h2>
-                  <p className="text-xs text-[#C8CDD3]/70">
-                    Single source of truth for API keys and provider endpoints. Only fields relevant to the selected provider are shown.
-                  </p>
-                </div>
-              </div>
-
-              <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 sm:p-6 space-y-5">
-                {/* Unified OpenRouter Key (Single field for Live, Chat, and HeyGen TTS) */}
-                <div className="space-y-2 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <span className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
-                        <Key className="w-3.5 h-3.5" style={{ color: accentHex }} />
-                        OpenRouter API Key (Shared by OpenRouter Live, Chat &amp; HeyGen Voice)
-                      </span>
-                      <p className="text-[10.5px] text-[#C8CDD3]/70 mt-0.5">
-                        Stored once and shared across OpenRouter Live, OpenRouter Chat, and HeyGen TTS ({OPENROUTER_TTS_MODEL}).
-                      </p>
-                    </div>
-                    {openRouterKey || config?.providers?.openrouter?.hasKey ? (
-                      <span className="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full flex items-center gap-1 font-medium shrink-0">
-                        <Check className="w-3 h-3" /> Key Configured
-                      </span>
-                    ) : (
-                      <span className="text-[10px] text-[#C8CDD3]/50 shrink-0">Not set</span>
-                    )}
-                  </div>
-                  <div className="flex gap-2">
-                    <div className="relative flex-1">
-                      <Input
-                        data-testid="settings-openrouter-api-key-input"
-                        type={showOpenRouterKey ? 'text' : 'password'}
-                        value={openRouterKey}
-                        onChange={(e) => setOpenRouterKey(e.target.value)}
-                        placeholder="sk-or-v1-... (shared across Live, Chat & HeyGen TTS)"
-                        className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-11 pr-10 font-mono text-xs"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowOpenRouterKey(!showOpenRouterKey)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3]/50 hover:text-white"
-                      >
-                        {showOpenRouterKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                    <Button
-                      size="sm"
-                      data-testid="settings-save-openrouter-key-btn"
-                      onClick={() => void handleSaveOpenRouterKey()}
-                      style={{ backgroundColor: accentHex, color: '#05080D' }}
-                      className="min-h-[44px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
-                    >
-                      Save Key
-                    </Button>
-                  </div>
-                </div>
-
-                {/* Provider-Specific Key & Endpoint Configuration */}
-                <div className="space-y-4 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider">
-                      Configure Provider Credentials &amp; Endpoint
-                    </label>
-                    <select
-                      data-testid="settings-keys-provider-select"
-                      value={keysProviderId}
-                      onChange={(e) => setKeysProviderId(e.target.value)}
-                      className="bg-[#0F1520] border border-[#C8CDD3]/20 text-white rounded-lg h-9 px-2.5 text-xs"
-                    >
-                      {Object.entries(PROVIDER_METADATA).map(([id, meta]) => (
-                        <option key={id} value={id}>
-                          {meta.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {/* API Key input for non-OpenRouter providers (since OpenRouter key is above) */}
-                  {keysProviderId !== 'openrouter' && (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
-                          {keysProviderMeta?.name} API Key {keysProviderMeta?.needsKey ? '(Required)' : '(Optional)'}
-                        </label>
-                        {keysHasSavedKey && (
-                          <span className="text-[10px] text-emerald-400 flex items-center gap-1">
-                            <ShieldCheck className="w-3 h-3" /> Configured
-                          </span>
-                        )}
-                      </div>
-                      <div className="relative">
-                        <Input
-                          data-testid="settings-provider-api-key-input"
-                          type={showKey ? 'text' : 'password'}
-                          value={formKey}
-                          onChange={(e) => setFormKey(e.target.value)}
-                          placeholder={
-                            keysHasSavedKey
-                              ? '•••••••••••••••••••••••• (Leave blank to keep saved key)'
-                              : `Enter ${keysProviderMeta?.name || ''} API key...`
-                          }
-                          className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-11 pr-10 font-mono text-xs"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowKey(!showKey)}
-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3]/50 hover:text-white"
-                        >
-                          {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                        </button>
-                      </div>
-                    </div>
+                      })}
+                    </CardContent>
                   )}
+                </Card>
+              </section>
 
-                  {/* Show Gemini Live WebSocket Endpoint URL ONLY when Gemini Live / Gemini is selected */}
-                  {(liveProvider === 'gemini' || keysProviderId === 'gemini') && (
-                    <div className="space-y-1.5" data-testid="settings-gemini-ws-url-field">
-                      <div className="flex items-center justify-between">
-                        <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
-                          Gemini Live WebSocket Endpoint URL
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() => setLiveVoiceWsUrl(DEFAULT_LIVE_WEBSOCKET_URL)}
-                          className="text-[10px] text-cyan-400 hover:underline"
-                        >
-                          Reset to default
-                        </button>
-                      </div>
-                      <Input
-                        value={liveVoiceWsUrl}
-                        onChange={(e) => setLiveVoiceWsUrl(e.target.value)}
-                        placeholder={DEFAULT_LIVE_WEBSOCKET_URL}
-                        className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 font-mono text-xs"
-                      />
-                    </div>
-                  )}
-
-                  {/* Show API Base URL ONLY when custom/Ollama/OpenAI/Anthropic is selected */}
-                  {(keysProviderId === 'ollama' ||
-                    keysProviderId === 'custom' ||
-                    keysProviderId === 'openai' ||
-                    keysProviderId === 'anthropic') &&
-                    keysProviderMeta?.defaultUrl && (
-                      <div className="space-y-1.5" data-testid="settings-provider-base-url-field">
-                        <div className="flex items-center justify-between">
-                          <label className="text-[11px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
-                            {keysProviderMeta.name} API Base URL / Endpoint
-                          </label>
-                          <button
-                            type="button"
-                            onClick={() => setFormUrl(keysProviderMeta.defaultUrl || '')}
-                            className="text-[10px] text-cyan-400 hover:underline"
-                          >
-                            Reset to default
-                          </button>
-                        </div>
-                        <Input
-                          value={formUrl}
-                          onChange={(e) => setFormUrl(e.target.value)}
-                          placeholder={keysProviderMeta.urlPlaceholder}
-                          className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 font-mono text-xs"
-                        />
-                      </div>
-                    )}
-
-                  {testResult && (
-                    <div
-                      className={cn(
-                        "p-3 rounded-xl border text-xs flex items-start gap-2",
-                        testResult.success
-                          ? "bg-green-500/10 border-green-500/30 text-green-300"
-                          : "bg-red-500/10 border-red-500/30 text-red-300"
-                      )}
-                    >
-                      <div className="flex-1">
-                        <div className="font-semibold">
-                          {testResult.success ? 'Connection Verified' : 'Connection Failed'}
-                        </div>
-                        <div className="text-[11px] opacity-90">{testResult.message || testResult.error}</div>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-                    <Button
-                      variant="outline"
-                      onClick={handleTestConnection}
-                      disabled={isTesting}
-                      className="min-h-[44px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 px-3.5 rounded-xl gap-1.5 text-xs"
-                    >
-                      {isTesting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Radio className="w-3.5 h-3.5 text-cyan-400" />}
-                      Test Connection
-                    </Button>
-                    <Button
-                      onClick={() => void handleSaveKeyAndEndpoint()}
-                      disabled={isSaving}
-                      style={{ backgroundColor: accentHex, color: '#05080D' }}
-                      className="min-h-[44px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
-                    >
-                      Save Key &amp; Endpoint
-                    </Button>
-                  </div>
-                </div>
-              </Card>
-            </section>
-
-            {/* =====================================================================
-                SECTION 3: ASSISTANT APPEARANCE (Independent Sierra & Tyler Accents)
-               ===================================================================== */}
-            <section
-              id="settings-section-appearance"
-              data-testid="settings-section-appearance"
-              className="order-3 space-y-6 scroll-mt-4"
-            >
-              <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2 flex-wrap gap-3">
-                <div>
-                  <h2 className="text-base font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                    <Palette className="w-4 h-4" style={{ color: accentHex }} />
-                    3. Assistant Appearance
-                  </h2>
-                  <p className="text-xs text-[#C8CDD3]/70">
-                    Customize independent glow &amp; accent colors for Sierra and Tyler (both default to Electric Cyan #00E5FF).
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  data-testid="appearance-reset-btn"
-                  onClick={() => {
-                    resetAssistantAccents();
-                    toast.success('Reset Sierra & Tyler accents to Electric Cyan (#00E5FF)');
-                  }}
-                  className="min-h-[48px] border-[#C8CDD3]/20 text-[#C8CDD3] hover:text-white hover:bg-[#151D2B] rounded-xl text-xs gap-1.5 px-4"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Reset Both to #00E5FF
-                </Button>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {(['sierra', 'tyler'] as const).map((assistantId) => {
-                  const idMeta = IDENTITIES[assistantId];
-                  const colorVal = assistantId === 'tyler' ? accents.tyler : accents.sierra;
-                  return (
-                    <Card
-                      key={assistantId}
-                      data-testid={`appearance-card-${assistantId}`}
-                      className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 space-y-4"
-                    >
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-3">
-                          <div
-                            className="w-11 h-11 rounded-full flex items-center justify-center text-lg border transition-all"
-                            style={{
-                              borderColor: colorVal,
-                              backgroundColor: '#0A0E14',
-                              boxShadow: `0 0 18px ${colorVal}44`,
-                            }}
-                          >
-                            {idMeta.avatar}
-                          </div>
-                          <div>
-                            <CardTitle className="text-base font-display font-bold text-white">
-                              {idMeta.name} Accent
-                            </CardTitle>
-                            <CardDescription className="text-xs text-[#C8CDD3]/70">
-                              Active across orb, mic glow, badges &amp; borders
-                            </CardDescription>
-                          </div>
-                        </div>
-                        <span
-                          className="text-[11px] font-mono font-bold px-2.5 py-1 rounded-full border"
-                          style={{
-                            borderColor: `${colorVal}66`,
-                            backgroundColor: `${colorVal}1A`,
-                            color: colorVal,
-                          }}
-                        >
-                          {colorVal}
-                        </span>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        {ASSISTANT_ACCENT_PRESETS.map((preset) => {
-                          const isChosen = colorVal.toUpperCase() === preset.hex.toUpperCase();
-                          return (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              aria-label={`${idMeta.name} ${preset.label}`}
-                              title={`${preset.label} (${preset.hex})`}
-                              onClick={() => {
-                                setAccentColorForIdentity(assistantId, preset.hex);
-                                toast.success(`${idMeta.name} accent set to ${preset.label}`);
-                              }}
-                              className={cn(
-                                'min-h-[48px] min-w-[48px] rounded-xl border flex items-center justify-center transition-all',
-                                isChosen ? 'scale-105' : 'opacity-80 hover:opacity-100'
-                              )}
-                              style={{
-                                backgroundColor: '#0A0E14',
-                                borderColor: isChosen ? preset.hex : 'rgba(200, 205, 211, 0.2)',
-                                boxShadow: isChosen ? `0 0 14px ${preset.hex}55` : undefined,
-                              }}
-                            >
-                              <span
-                                className="w-5 h-5 rounded-full border border-white/25"
-                                style={{ backgroundColor: preset.hex }}
-                              />
-                            </button>
-                          );
-                        })}
-
-                        <label
-                          className="min-h-[48px] px-3 rounded-xl border border-[#C8CDD3]/20 bg-[#0A0E14] flex items-center gap-2 text-xs text-[#C8CDD3] cursor-pointer hover:border-[#C8CDD3]/40"
-                          title={`Custom color picker for ${idMeta.name}`}
-                        >
-                          <input
-                            type="color"
-                            aria-label={`${idMeta.name} custom color`}
-                            value={colorVal}
-                            onChange={(e) => setAccentColorForIdentity(assistantId, e.target.value)}
-                            className="w-6 h-6 bg-transparent border-0 cursor-pointer"
-                          />
-                          <span>Custom</span>
-                        </label>
-                      </div>
-                    </Card>
-                  );
-                })}
-              </div>
-            </section>
-
-            {/* =====================================================================
-                SECTION 5: ADVANCED / DEBUG (manual model overrides, backup, diagnostics)
-               ===================================================================== */}
-            <section
-              id="settings-section-advanced"
-              data-testid="settings-section-advanced"
-              className="order-5 space-y-6 scroll-mt-4"
-            >
-              <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
-                <div>
-                  <h2 className="text-base font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                    <Cpu className="w-4 h-4 text-amber-400" />
-                    5. Advanced / Debug (Model Overrides, Backup, Background Voice &amp; Logs)
-                  </h2>
-                  <p className="text-xs text-[#C8CDD3]/70">
-                    Manual model overrides, JSON backup export/import, background listening, wake word, and live diagnostic logs.
-                  </p>
-                </div>
-              </div>
-
-              {/* Manual Model Overrides & Custom Slugs Card */}
-              <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 sm:p-6 space-y-4">
-                <CardTitle className="text-sm font-display font-bold text-white uppercase tracking-wider">
-                  Manual Model Overrides &amp; Custom Slugs
-                </CardTitle>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  <div>
-                    <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
-                      OpenRouter Custom Model Slug
-                    </label>
-                    <Input
-                      data-testid="settings-openrouter-custom-slug-input"
-                      placeholder="e.g. nousresearch/hermes-3-llama-3.1-70b"
-                      value={openRouterSettings.customModelSlug}
-                      onChange={(e) => {
-                        saveOpenRouterModelSettings({
-                          customSlug: e.target.value,
-                          customModelSlug: e.target.value,
-                        });
-                      }}
-                      className="bg-[#0A0E14] border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
-                      Gemini Live Custom Model Override
-                    </label>
-                    <Input
-                      data-testid="settings-live-voice-custom-model-input"
-                      placeholder={DEFAULT_LIVE_MODEL}
-                      value={liveVoiceCustomModel}
-                      onChange={(e) => {
-                        setStoredLiveCustomModel(e.target.value);
-                      }}
-                      className="bg-[#0A0E14] border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
-                      Chat Provider Custom Model ID ({activeChatMeta?.name || activeChatProvider})
-                    </label>
-                    <Input
-                      data-testid="settings-chat-custom-model-input"
-                      placeholder="Optional custom model ID"
-                      value={activeChatEntry.customModel || ''}
-                      onChange={(e) => {
-                        void saveProviderConfig({
-                          providerId: activeChatProvider,
-                          customModel: e.target.value,
-                        });
-                      }}
-                      className="bg-[#0A0E14] border-[#C8CDD3]/20 text-slate-100 rounded-xl h-10 text-xs font-mono"
-                    />
-                  </div>
-                </div>
-              </Card>
-
-              {/* Local On-Device Memory & Backup (JSON Export / Import) */}
-              <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h4 className="text-xs font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                      <Sparkles className="w-3.5 h-3.5" style={{ color: accentHex }} />
-                      Local On-Device Memory &amp; Backup (JSON)
-                    </h4>
-                    <p className="text-[11px] text-[#C8CDD3]/70 mt-1">
-                      Per-conversation summaries ({summariesCount}/{MAX_CONVERSATION_SUMMARIES} stored) and chat history are kept on-device.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      ref={backupFileInputRef}
-                      type="file"
-                      accept=".json,application/json"
-                      onChange={handleImportBackup}
-                      className="hidden"
-                    />
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={handleExportBackup}
-                      className="min-h-[44px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs px-3.5 rounded-xl gap-1.5"
-                    >
-                      <Download className="w-3.5 h-3.5 text-cyan-400" />
-                      Export Backup
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => backupFileInputRef.current?.click()}
-                      className="min-h-[44px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs px-3.5 rounded-xl gap-1.5"
-                    >
-                      <Upload className="w-3.5 h-3.5 text-cyan-400" />
-                      Import Backup
-                    </Button>
-                  </div>
-                </div>
-              </Card>
-
-            {/* 4. Background Live Voice Section (Part 1 - Opt-in, Default OFF) */}
-            <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <CardTitle className="text-lg font-display font-bold text-white flex items-center gap-2">
-                    <Smartphone className="w-5 h-5 text-cyan-400" />
-                    Keep Live voice running in the background
-                  </CardTitle>
-                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
-                    Keep talking with Sierra or Tyler while you switch tabs, open other Android apps, or turn off your screen. Uses an Android foreground service with an ongoing &quot;Sierra Live is active&quot; notification and Stop button.
-                  </CardDescription>
-                </div>
-                <Button
-                  data-testid="toggle-background-live-btn"
-                  onClick={handleToggleBackgroundLive}
-                  variant={bgLiveEnabled ? 'default' : 'outline'}
-                  style={
-                    bgLiveEnabled
-                      ? { backgroundColor: accentHex, color: '#05080D' }
-                      : undefined
-                  }
-                  className={cn(
-                    'min-h-[44px] text-xs font-bold px-4 py-2 rounded-xl',
-                    bgLiveEnabled
-                      ? 'hover:opacity-90'
-                      : 'border-[#C8CDD3]/25 text-[#C8CDD3] hover:bg-[#151E2E]'
-                  )}
-                >
-                  {bgLiveEnabled ? 'Background Live: ON' : 'Background Live: OFF (Default)'}
-                </Button>
-              </div>
-
-              <div className="p-4 rounded-xl bg-zinc-950/60 border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-1 max-w-xl">
-                  <div className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
-                    <span>Android Battery Optimization Exemption</span>
-                    <span
-                      className={cn(
-                        'text-[10px] px-2 py-0.5 rounded-full border font-medium',
-                        ignoringBatteryOpt
-                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                          : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                      )}
-                    >
-                      {ignoringBatteryOpt ? 'Unrestricted (Active)' : 'Optimized (May Throttle)'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    Android aggressively suspends background network sockets and microphone streams after a few minutes to save battery. Allowing OmniAgent to run unrestricted prevents Android from cutting off your Live conversation while the screen is off.
-                  </p>
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={handleRequestBatteryExemption}
-                  className="border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-xs h-9 px-3.5 rounded-xl shrink-0"
-                >
-                  {ignoringBatteryOpt ? 'Re-check Battery Settings' : 'Allow Unrestricted Battery'}
-                </Button>
-              </div>
-            </Card>
-
-            {/* 5. Wake Word Section (Part 2 - Opt-in, Default OFF) */}
-            <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <CardTitle className="text-lg font-display font-bold text-white flex items-center gap-2">
-                    <Zap className="w-5 h-5 text-amber-400" />
-                    Wake word
-                  </CardTitle>
-                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
-                    Lightweight on-device wake word listener inside the foreground service (&quot;Listening for wake word&quot;). Audio is processed locally and never leaves your phone until the wake word is detected. Only one identity listener runs at a time (currently <strong className="text-cyan-300">{getActiveIdentity() === 'tyler' ? 'Tyler' : 'Sierra'}</strong>).
-                  </CardDescription>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    data-testid="test-wake-word-btn"
-                    size="sm"
-                    variant="outline"
-                    onClick={async () => {
-                      await triggerTestWakeWord(getActiveIdentity());
-                    }}
-                    className="border-amber-500/40 bg-amber-950/30 hover:bg-amber-900/40 text-amber-200 text-xs h-9 px-3.5 rounded-xl"
-                  >
-                    Test wake word
-                  </Button>
-                  <Button
-                    data-testid="toggle-wake-word-btn"
-                    onClick={handleToggleWakeWord}
-                    variant={wakeWordEnabled ? 'default' : 'outline'}
-                    className={cn(
-                      'text-xs font-semibold px-4 py-2 rounded-xl h-9',
-                      wakeWordEnabled
-                        ? 'bg-amber-600 hover:bg-amber-500 text-white'
-                        : 'border-[#C8CDD3]/25 text-[#C8CDD3] hover:bg-[#151E2E]'
-                    )}
-                  >
-                    {wakeWordEnabled ? 'Wake Word: ON' : 'Wake Word: OFF (Default)'}
-                  </Button>
-                </div>
-              </div>
-
-              {/* Engine Selection */}
-              <div className="space-y-2 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
-                <label className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider block">
-                  Wake Word Engine
-                </label>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-2">
-                  <div
-                    onClick={async () => {
-                      setWakeWordEngineType('porcupine');
-                      setWakeWordEngineState('porcupine');
-                      if (wakeWordEnabled) {
-                        const res = await startWakeWordListener(getActiveIdentity());
-                        if (!res.started) {
-                          setWakeWordEnabled(false);
-                          setWakeWordEnabledState(false);
-                          toast.error(res.error || 'Porcupine requires AccessKey and .ppn file.');
-                        }
-                      }
-                    }}
-                    className={cn(
-                      'p-3.5 rounded-xl border cursor-pointer transition-all',
-                      wakeWordEngine === 'porcupine'
-                        ? 'bg-cyan-500/12 border-cyan-400/50 text-white'
-                        : 'bg-[#0F1520]/80 border-[#C8CDD3]/15 text-[#C8CDD3]/75 hover:border-[#C8CDD3]/30'
-                    )}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-white">Picovoice Porcupine (.ppn)</span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-400/35 font-semibold">
-                        Default • Low Battery
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-[#C8CDD3]/70 mt-1">
-                      Dedicated on-device neural wake-word engine using your Picovoice AccessKey and custom &quot;Sierra&quot; or &quot;Tyler&quot; .ppn keyword models.
-                    </p>
-                  </div>
-
-                  <div
-                    onClick={async () => {
-                      setWakeWordEngineType('speech_recognizer');
-                      setWakeWordEngineState('speech_recognizer');
-                      if (wakeWordEnabled) {
-                        await startWakeWordListener(getActiveIdentity());
-                      }
-                    }}
-                    className={cn(
-                      'p-3.5 rounded-xl border cursor-pointer transition-all',
-                      wakeWordEngine === 'speech_recognizer'
-                        ? 'bg-amber-950/30 border-amber-500/50 text-white'
-                        : 'bg-[#0F1520]/80 border-[#C8CDD3]/15 text-[#C8CDD3]/75 hover:border-[#C8CDD3]/30'
-                    )}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-white">Android SpeechRecognizer Fallback</span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 font-semibold">
-                        experimental, uses more battery
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-[#C8CDD3]/70 mt-1">
-                      Matches &quot;Sierra&quot; / &quot;Hey Sierra&quot; or &quot;Tyler&quot; / &quot;Hey Tyler&quot; without a .ppn file. Experimental, uses more battery.
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Picovoice Porcupine Configuration (AccessKey + .ppn per Identity) */}
-              {wakeWordEngine === 'porcupine' && (
-                <div className="space-y-4 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                        <Key className="w-3.5 h-3.5 text-cyan-400" />
-                        Picovoice AccessKey (Stored Locally, Never Logged)
-                      </label>
-                      {porcupineKey.trim() ? (
-                        <span className="text-[10px] text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-full">
-                          AccessKey Saved
-                        </span>
-                      ) : (
-                        <span className="text-[10px] text-amber-400 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded-full">
-                          Required for Porcupine
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex gap-2">
-                      <div className="relative flex-1">
-                        <Input
-                          type={showPorcupineKey ? 'text' : 'password'}
-                          value={porcupineKey}
-                          onChange={(e) => setPorcupineKeyState(e.target.value)}
-                          placeholder="Paste your Picovoice Console AccessKey..."
-                          className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 pr-10 font-mono text-xs"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowPorcupineKey(!showPorcupineKey)}
-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-[#C8CDD3]/50 hover:text-white"
-                        >
-                          {showPorcupineKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                        </button>
-                      </div>
-                      <Button
-                        size="sm"
-                        onClick={() => {
-                          setPicovoiceAccessKey(porcupineKey);
-                          toast.success('Picovoice AccessKey saved locally on device.');
-                        }}
-                        style={{ backgroundColor: accentHex, color: '#05080D' }}
-                        className="min-h-[40px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
-                      >
-                        Save AccessKey
-                      </Button>
-                    </div>
-                  </div>
-
-                  {/* Per-identity .ppn keyword file imports */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[#C8CDD3]/15">
-                    {/* Sierra .ppn */}
-                    <div className="p-3 rounded-xl bg-[#0F1520]/80 border border-[#C8CDD3]/15 flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                          <span>✨ Sierra Keyword (.ppn)</span>
-                          {getActiveIdentity() === 'sierra' && (
-                            <span className="text-[9px] px-1.5 py-0.2 bg-cyan-500/20 text-cyan-300 rounded">Active Identity</span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-[#C8CDD3]/70 truncate mt-0.5">
-                          {sierraPpnFile ? `Loaded: ${sierraPpnFile.fileName}` : 'No .ppn file imported'}
-                        </div>
-                      </div>
-                      <input
-                        ref={sierraPpnInputRef}
-                        type="file"
-                        accept=".ppn"
-                        onChange={(e) => handleImportPpnFile('sierra', e)}
-                        className="hidden"
-                      />
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => sierraPpnInputRef.current?.click()}
-                        className="border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs h-8 px-3 rounded-lg shrink-0"
-                      >
-                        <Upload className="w-3 h-3 mr-1.5 text-cyan-400" />
-                        Import .ppn
-                      </Button>
-                    </div>
-
-                    {/* Tyler .ppn */}
-                    <div className="p-3 rounded-xl bg-[#0F1520]/80 border border-[#C8CDD3]/15 flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                          <span>⚡ Tyler Keyword (.ppn)</span>
-                          {getActiveIdentity() === 'tyler' && (
-                            <span className="text-[9px] px-1.5 py-0.2 bg-cyan-500/20 text-cyan-300 rounded">Active Identity</span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-[#C8CDD3]/70 truncate mt-0.5">
-                          {tylerPpnFile ? `Loaded: ${tylerPpnFile.fileName}` : 'No .ppn file imported'}
-                        </div>
-                      </div>
-                      <input
-                        ref={tylerPpnInputRef}
-                        type="file"
-                        accept=".ppn"
-                        onChange={(e) => handleImportPpnFile('tyler', e)}
-                        className="hidden"
-                      />
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => tylerPpnInputRef.current?.click()}
-                        className="border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs h-8 px-3 rounded-lg shrink-0"
-                      >
-                        <Upload className="w-3 h-3 mr-1.5 text-cyan-400" />
-                        Import .ppn
-                      </Button>
-                    </div>
-                  </div>
-
-                  {/* Setup instructions when key or .ppn is missing */}
-                  {(!porcupineKey.trim() || !(getActiveIdentity() === 'tyler' ? tylerPpnFile : sierraPpnFile)) && (
-                    <div
-                      data-testid="porcupine-setup-instructions"
-                      className="p-3 rounded-xl bg-amber-950/25 border border-amber-500/30 text-[11px] text-amber-200 space-y-1 leading-relaxed"
-                    >
-                      <div className="font-bold flex items-center gap-1.5">
-                        <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        Setup required before enabling Porcupine Wake Word:
-                      </div>
-                      <ol className="list-decimal list-inside space-y-0.5 text-amber-200/90">
-                        <li>Create a free account at <strong>console.picovoice.ai</strong> and copy your <strong>AccessKey</strong> above.</li>
-                        <li>Train a custom wake word (&quot;Sierra&quot; or &quot;Tyler&quot;) for Web (WASM) or Android and download the <strong>.ppn</strong> file.</li>
-                        <li>Tap <strong>Import .ppn</strong> for your active identity above, then toggle Wake Word ON.</li>
-                      </ol>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Sensitivity Slider */}
-              <div className="space-y-2 bg-zinc-950/60 p-4 rounded-xl border border-zinc-800">
-                <div className="flex justify-between text-xs">
-                  <span className="font-medium text-zinc-300">Wake Word Sensitivity</span>
-                  <span className="font-mono text-amber-400">{Math.round(wakeWordSensitivity * 100)}%</span>
-                </div>
-                <input
-                  type="range"
-                  min="0.1"
-                  max="1.0"
-                  step="0.05"
-                  value={wakeWordSensitivity}
-                  onChange={async (e) => {
-                    const val = parseFloat(e.target.value);
-                    setWakeWordSensitivityState(val);
-                    setWakeWordSensitivity(val);
-                    if (wakeWordEnabled) {
-                      await startWakeWordListener(getActiveIdentity());
-                    }
-                  }}
-                  className="w-full accent-amber-500 cursor-pointer"
-                />
-                <div className="flex justify-between text-[10px] text-zinc-500">
-                  <span>Fewer false alarms (10%)</span>
-                  <span>Balanced (50%)</span>
-                  <span>More responsive (100%)</span>
-                </div>
-              </div>
-            </Card>
-
-            {/* Diagnostic Debug Logs Card */}
-            <Card
-              data-testid="settings-debug-logs-card"
-              className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-5 sm:p-6 space-y-4"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <CardTitle className="text-base font-display font-bold text-white flex items-center gap-2">
-                    <Bug className="w-4 h-4" style={{ color: accentHex }} />
-                    Diagnostic Debug Logs ({debugLogs.length})
-                  </CardTitle>
-                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
-                    In-app telemetry across Live voice, Whisper STT, Local LLM, OpenRouter, Chat, and Tool execution.
-                  </CardDescription>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    data-testid="settings-copy-debug-logs-btn"
-                    onClick={async () => {
-                      const text = formatDebugLogs(debugLogs);
-                      try {
-                        await navigator.clipboard.writeText(text);
-                        setCopiedLogs(true);
-                        setTimeout(() => setCopiedLogs(false), 1800);
-                        toast.success('Copied diagnostic logs to clipboard');
-                      } catch {
-                        toast.error('Clipboard unavailable');
-                      }
-                    }}
-                    className="min-h-[48px] border-[#C8CDD3]/20 text-[#C8CDD3] hover:text-white rounded-xl text-xs gap-1.5 px-3.5"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    {copiedLogs ? 'Copied' : 'Copy All'}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    data-testid="settings-clear-debug-logs-btn"
-                    onClick={() => {
-                      clearDebugLogs();
-                      toast.info('Cleared diagnostic debug logs');
-                    }}
-                    className="min-h-[48px] border-red-500/30 text-red-300 hover:bg-red-950/30 rounded-xl text-xs gap-1.5 px-3.5"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Clear
-                  </Button>
-                </div>
-              </div>
-
-              <div className="max-h-64 overflow-y-auto rounded-xl bg-[#0A0E14] border border-[#C8CDD3]/15 p-3 font-mono text-[11px] space-y-1.5">
-                {debugLogs.length === 0 ? (
-                  <p className="text-[#C8CDD3]/50 py-4 text-center">No pipeline events recorded yet.</p>
-                ) : (
-                  debugLogs.slice(-150).map((entry, idx) => (
-                    <div key={entry.id || `${entry.time}-${idx}`} className="text-[#C8CDD3]/85 break-words leading-relaxed">
-                      <span className="text-[#C8CDD3]/45">[{entry.time}]</span>{' '}
-                      <span style={{ color: accentHex }}>[{entry.stage}]</span>{' '}
-                      <span>{entry.detail}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </Card>
-
-            {/* Plain-Language Privacy & Listening Explanation */}
-            <Card
-              data-testid="voice-privacy-explanation-card"
-              className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6"
-            >
-              <div className="flex items-start gap-3">
-                <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0 text-emerald-400 mt-0.5">
-                  <ShieldCheck className="w-5 h-5" />
-                </div>
-                <div className="space-y-2 text-xs text-[#C8CDD3]/85 leading-relaxed">
-                  <h4 className="text-sm font-display font-bold text-white">
-                    How Listening &amp; Privacy Work (Plain Summary)
-                  </h4>
-                  <ul className="list-disc list-inside space-y-1.5 text-[11px] text-[#C8CDD3]/70">
-                    <li>
-                      <strong className="text-white">Everything is OFF by default:</strong> Background Live voice, Wake word, and Android Assistant mode are strictly opt-in.
-                    </li>
-                    <li>
-                      <strong className="text-white">Wake word mode (&quot;Listening for wake word&quot;):</strong> Only listens locally on your device for the wake word (&quot;Sierra&quot; or &quot;Tyler&quot;). <strong>No audio leaves your phone</strong> during wake-word listening until the wake word is detected and a Live session starts.
-                    </li>
-                    <li>
-                      <strong className="text-white">Active Live session (&quot;Sierra Live is active&quot;):</strong> Audio is streamed to the selected Live engine only while a Live session is running. When Background Live is enabled, an ongoing notification with a one-tap <strong>Stop</strong> button is always shown whenever the microphone is live.
-                    </li>
-                    <li>
-                      <strong className="text-white">Default Android Assistant:</strong> Never listens in the background on its own — it only starts a Live session when you invoke the Android system assistant gesture.
-                    </li>
-                    <li>
-                      <strong className="text-white">How to turn each off:</strong> Toggle off <em>Keep Live voice running in the background</em> or <em>Wake word</em> above, tap <strong>Stop</strong> in the Android notification at any time, or change your Default digital assistant in Android Settings.
-                    </li>
-                  </ul>
-                </div>
-              </div>
-            </Card>
-            </section>
-
-            {/* =====================================================================
-                SECTION 4: INTEGRATIONS (Cloud Integrations, Assistant, Device Control & Email)
-               ===================================================================== */}
-            <section
-              id="settings-section-integrations"
-              data-testid="settings-section-integrations"
-              className="order-4 space-y-6 scroll-mt-4"
-            >
-              <div className="flex items-center justify-between border-b border-[#C8CDD3]/15 pb-2">
-                <div>
-                  <h2 className="text-base font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                    <Plug className="w-4 h-4" style={{ color: accentHex }} />
-                    4. Integrations (GitHub, Supabase, Email &amp; Android Device Control)
-                  </h2>
-                  <p className="text-xs text-[#C8CDD3]/70">
-                    External cloud accounts, Android Assistant integration, device permissions, and unified email layer.
-                  </p>
-                </div>
-              </div>
-
-              <Integrations embedded />
-
-            {/* Default Android Assistant Section */}
-            <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <CardTitle className="text-lg font-display font-bold text-white flex items-center gap-2">
-                    <Cpu className="w-5 h-5" style={{ color: accentHex }} />
-                    Default Android Assistant
-                  </CardTitle>
-                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
-                    Launch Sierra or Tyler hands-free with your phone&apos;s system assistant gesture (long-press power button or corner swipe). Opens the Live tab and immediately starts a Live voice session with your saved identity, persona, and voice.
-                  </CardDescription>
-                </div>
-                <div className="flex items-center gap-2">
-                  {defaultAssistantStatus?.canRead && (
-                    <span
-                      data-testid="default-assistant-status-badge"
-                      className={cn(
-                        'text-[10px] px-2.5 py-1 rounded-full border font-semibold',
-                        defaultAssistantStatus.isDefault
-                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                          : 'bg-[#0A0E14] text-[#C8CDD3]/70 border-[#C8CDD3]/20'
-                      )}
-                    >
-                      {defaultAssistantStatus.isDefault
-                        ? 'Current Default Assistant'
-                        : 'Not Default Assistant'}
-                    </span>
-                  )}
-                  <Button
-                    data-testid="toggle-assistant-mode-btn"
-                    variant={assistantModeEnabled ? 'default' : 'outline'}
-                    onClick={() => {
-                      const next = !assistantModeEnabled;
-                      setAssistantModeEnabled(next);
-                      setAssistantModeEnabledState(next);
-                      toast.success(
-                        next
-                          ? 'Android Assistant mode enabled in Sierra.'
-                          : 'Android Assistant mode disabled.'
-                      );
-                    }}
-                    style={
-                      assistantModeEnabled
-                        ? { backgroundColor: accentHex, color: '#05080D' }
-                        : undefined
-                    }
-                    className={cn(
-                      'min-h-[44px] text-xs font-bold px-3.5 py-2 rounded-xl',
-                      assistantModeEnabled
-                        ? 'hover:opacity-90'
-                        : 'border-[#C8CDD3]/25 text-[#C8CDD3] hover:bg-[#151E2E]'
-                    )}
-                  >
-                    {assistantModeEnabled ? 'Assistant Mode: ON' : 'Assistant Mode: OFF'}
-                  </Button>
-                </div>
-              </div>
-
-              <div className="p-4 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-1 max-w-xl">
-                  <div className="text-xs font-semibold text-slate-200">
-                    Choose OmniAgent / Sierra in Android System Settings
-                  </div>
-                  <p className="text-[11px] text-[#C8CDD3]/70 leading-relaxed">
-                    Tap the button to open Android&apos;s <strong>Default digital assistant app</strong> screen, then select <strong>OmniAgent</strong>. Once selected, holding the power button or swiping from the bottom corner will launch Sierra Live immediately.
-                  </p>
-                </div>
-                <Button
-                  data-testid="set-default-assistant-btn"
-                  size="sm"
-                  onClick={async () => {
-                    try {
-                      setAssistantModeEnabled(true);
-                      setAssistantModeEnabledState(true);
-                      await SierraBackgroundVoice.openDefaultAssistantSettings();
-                      setTimeout(() => {
-                        SierraBackgroundVoice.checkDefaultAssistantStatus()
-                          .then((res) => {
-                            if (res) setDefaultAssistantStatus(res);
-                          })
-                          .catch(() => {});
-                      }, 1500);
-                    } catch (err: any) {
-                      toast.error(`Could not open Android Assistant settings: ${err?.message || 'Unknown error'}`);
-                    }
-                  }}
-                  style={{ backgroundColor: accentHex, color: '#05080D' }}
-                  className="min-h-[44px] font-bold text-xs px-4 rounded-xl shrink-0 hover:opacity-90"
-                >
-                  Set Sierra as default assistant
-                </Button>
-              </div>
-            </Card>
-
-            {/* 6B. Android Device Control & Permissions Section (Tasks 3 & 4) */}
-            <Card
-              data-testid="device-control-settings-card"
-              className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6 space-y-5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <CardTitle className="text-lg font-display font-bold text-white flex items-center gap-2">
-                    <Smartphone className="w-5 h-5 text-cyan-400" />
-                    Android Device Control &amp; Permissions
-                  </CardTitle>
-                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
-                    Control which phone actions Sierra and Tyler are allowed to run via voice or chat tools. Actions marked <strong className="text-amber-300">Confirmation Required</strong> always read back the details and wait for you to say yes before executing.
-                  </CardDescription>
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={async () => {
-                    const updated = await getDevicePermissionsStatus();
-                    setDevicePerms(updated);
-                    toast.success('Device permission statuses refreshed');
-                  }}
-                  className="border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs h-9 px-3 rounded-xl"
-                >
-                  <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> Refresh Status
-                </Button>
-              </div>
-
-              {/* Single Toggle: "Let Sierra read my messages and call log" (on by default once permissions are granted) */}
-              <div className="p-4 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-1 max-w-xl">
-                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                    <span>Let Sierra read my messages and call log</span>
-                    <span
-                      className={cn(
-                        'text-[10px] px-2 py-0.5 rounded-full border font-medium',
-                        deviceCaps.readMessagesAndCallLogEnabled
-                          ? 'bg-cyan-500/15 text-cyan-300 border-cyan-400/35'
-                          : 'bg-[#0F1520] text-[#C8CDD3]/70 border-[#C8CDD3]/20'
-                      )}
-                    >
-                      {deviceCaps.readMessagesAndCallLogEnabled ? 'ON (Default)' : 'OFF'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-[#C8CDD3]/70 leading-relaxed">
-                    Allows Sierra to read your incoming SMS messages (<code className="text-cyan-300">read_messages</code>) and recent phone call history (<code className="text-cyan-300">read_call_log</code>) aloud when you ask. Switch this off at any time without revoking Android system permissions.
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    data-testid="toggle-read-messages-call-log-btn"
-                    size="sm"
-                    variant={deviceCaps.readMessagesAndCallLogEnabled ? 'default' : 'outline'}
-                    onClick={() => {
-                      const next = !deviceCaps.readMessagesAndCallLogEnabled;
-                      const updated = setReadMessagesAndCallLogEnabled(next);
-                      setDeviceCaps(updated);
-                      toast.success(
-                        next
-                          ? 'Sierra can now read your messages and call log when permitted.'
-                          : 'Turned off reading messages and call log.'
-                      );
-                    }}
-                    style={
-                      deviceCaps.readMessagesAndCallLogEnabled
-                        ? { backgroundColor: accentHex, color: '#05080D' }
-                        : undefined
-                    }
-                    className={cn(
-                      'min-h-[40px] text-xs font-bold px-3.5 rounded-xl',
-                      deviceCaps.readMessagesAndCallLogEnabled
-                        ? 'hover:opacity-90'
-                        : 'border-[#C8CDD3]/25 text-[#C8CDD3] hover:bg-[#151E2E]'
-                    )}
-                  >
-                    {deviceCaps.readMessagesAndCallLogEnabled ? 'Enabled (ON)' : 'Disabled (OFF)'}
-                  </Button>
-                </div>
-              </div>
-
-              {/* Assistant Permissions Summary & Quick Request Row */}
-              <div
-                data-testid="assistant-permissions-summary"
-                className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 space-y-2.5"
+              {/* ===============================================================
+                  CARD 2: MODELS (Chat Provider/Model + Live Provider/Model + Local/STT)
+                 =============================================================== */}
+              <section
+                id="settings-section-models"
+                data-testid="settings-section-models"
+                className="scroll-mt-4"
               >
-                <div className="text-xs font-bold text-zinc-200 uppercase tracking-wider">
-                  Assistant Android Permissions Status
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {[
-                    {
-                      key: 'read_sms',
-                      label: 'READ_SMS (Read Texts)',
-                      status: devicePerms.readSms || 'prompt',
-                      group: 'read_sms' as const,
-                    },
-                    {
-                      key: 'call_log',
-                      label: 'READ_CALL_LOG (Call History)',
-                      status: devicePerms.callLog || 'prompt',
-                      group: 'call_log' as const,
-                    },
-                    {
-                      key: 'contacts',
-                      label: 'READ_CONTACTS (Contacts)',
-                      status: devicePerms.contacts,
-                      group: 'contacts' as const,
-                    },
-                    {
-                      key: 'phone',
-                      label: 'CALL_PHONE (Direct Calls)',
-                      status: devicePerms.phone,
-                      group: 'phone' as const,
-                    },
-                    {
-                      key: 'sms',
-                      label: 'SEND_SMS (Direct SMS)',
-                      status: devicePerms.sms,
-                      group: 'sms' as const,
-                    },
-                    {
-                      key: 'calendar',
-                      label: 'READ/WRITE_CALENDAR',
-                      status: devicePerms.calendar,
-                      group: 'calendar' as const,
-                    },
-                  ].map((permItem) => {
-                    const isGranted = permItem.status === 'granted';
-                    return (
-                      <div
-                        key={permItem.key}
-                        data-testid={`permission-status-${permItem.key}`}
-                        className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-zinc-900/80 border border-zinc-800"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-[11px] font-semibold text-zinc-200 truncate">
-                            {permItem.label}
-                          </div>
-                          <div
-                            className={cn(
-                              'text-[10px] font-mono',
-                              isGranted ? 'text-emerald-400' : 'text-amber-400'
-                            )}
-                          >
-                            {isGranted ? 'Granted' : `Status: ${permItem.status}`}
-                          </div>
-                        </div>
-                        {!isGranted && (
-                          <Button
-                            data-testid={`request-assistant-perm-${permItem.key}`}
-                            size="sm"
-                            variant="outline"
-                            onClick={async () => {
-                              const nextPerms = await requestDeviceCapabilityPermission(permItem.group);
-                              setDevicePerms(nextPerms);
-                              toast.info(`Updated ${permItem.label} permission status`);
-                            }}
-                            className="border-cyan-400/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 text-[10px] h-8 px-3 rounded-lg shrink-0"
-                          >
-                            Request
-                          </Button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Optional Direct SMS Toggle (off by default) */}
-              <div className="p-4 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-1 max-w-xl">
-                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
-                    <span>Direct SMS Sending (SEND_SMS Permission)</span>
-                    <span
-                      className={cn(
-                        'text-[10px] px-2 py-0.5 rounded-full border font-medium',
-                        deviceCaps.directSmsEnabled
-                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                          : 'bg-[#0F1520] text-[#C8CDD3]/70 border-[#C8CDD3]/20'
-                      )}
-                    >
-                      {deviceCaps.directSmsEnabled ? 'Direct SMS: ON' : 'Default: Pre-fill SMS App'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-[#C8CDD3]/70 leading-relaxed">
-                    By default, <code className="text-cyan-300">send_text</code> opens your default messaging app with the recipient and message pre-filled so you can press send yourself. Turn this on to allow sending SMS directly via Android <code className="text-cyan-300">SmsManager</code> after verbal confirmation.
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    data-testid="toggle-direct-sms-btn"
-                    size="sm"
-                    variant={deviceCaps.directSmsEnabled ? 'default' : 'outline'}
-                    onClick={() => {
-                      const next = !deviceCaps.directSmsEnabled;
-                      const updated = setDirectSmsEnabled(next);
-                      setDeviceCaps(updated);
-                      toast.success(
-                        next
-                          ? 'Direct SMS enabled (requires SEND_SMS permission and verbal confirmation).'
-                          : 'Direct SMS disabled — send_text will open your SMS app pre-filled.'
-                      );
-                    }}
-                    className={cn(
-                      'text-xs font-semibold h-9 px-3 rounded-xl',
-                      deviceCaps.directSmsEnabled
-                        ? 'bg-amber-600 hover:bg-amber-500 text-white'
-                        : 'border-[#C8CDD3]/25 text-[#C8CDD3] hover:bg-[#151E2E]'
-                    )}
+                <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl overflow-hidden">
+                  <button
+                    type="button"
+                    data-testid="settings-card-toggle-models"
+                    onClick={() => toggleCard('models')}
+                    className="w-full px-5 py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.02] transition-colors"
                   >
-                    {deviceCaps.directSmsEnabled ? 'Direct SMS: ON' : 'Direct SMS: OFF (Default)'}
-                  </Button>
-                </div>
-              </div>
-
-              {/* Per-Capability List */}
-              <div className="space-y-2.5">
-                {DEVICE_CAPABILITIES.map((cap) => {
-                  const isEnabled = deviceCaps.enabled[cap.id] !== false;
-                  let permGranted = true;
-                  let permLabel = 'No Runtime Permission Needed';
-                  if (cap.requiredPermissionGroup === 'contacts') {
-                    permGranted = devicePerms.contacts === 'granted';
-                    permLabel = permGranted ? 'READ_CONTACTS: Granted' : `READ_CONTACTS: ${devicePerms.contacts}`;
-                  } else if (cap.requiredPermissionGroup === 'read_sms') {
-                    permGranted = devicePerms.readSms === 'granted';
-                    permLabel = permGranted ? 'READ_SMS: Granted' : `READ_SMS: ${devicePerms.readSms || 'prompt'}`;
-                  } else if (cap.requiredPermissionGroup === 'call_log') {
-                    permGranted = devicePerms.callLog === 'granted';
-                    permLabel = permGranted ? 'READ_CALL_LOG: Granted' : `READ_CALL_LOG: ${devicePerms.callLog || 'prompt'}`;
-                  } else if (cap.requiredPermissionGroup === 'phone') {
-                    permGranted = devicePerms.phone === 'granted';
-                    permLabel = permGranted ? 'CALL_PHONE: Granted' : `CALL_PHONE: ${devicePerms.phone} (falls back to dialer)`;
-                  } else if (cap.requiredPermissionGroup === 'sms') {
-                    permGranted = !deviceCaps.directSmsEnabled || devicePerms.sms === 'granted';
-                    permLabel = deviceCaps.directSmsEnabled
-                      ? (devicePerms.sms === 'granted' ? 'SEND_SMS: Granted' : `SEND_SMS: ${devicePerms.sms}`)
-                      : 'Pre-filled SMS Intent (No permission needed)';
-                  } else if (cap.requiredPermissionGroup === 'calendar') {
-                    permGranted = devicePerms.calendar === 'granted';
-                    permLabel = permGranted ? 'CALENDAR: Granted' : `CALENDAR: ${devicePerms.calendar}`;
-                  } else if (cap.requiredPermissionGroup === 'call_screening') {
-                    permGranted = Boolean(devicePerms.callScreeningRole);
-                    permLabel = permGranted
-                      ? 'Call Screening Role: Active'
-                      : 'Call Screening Role: Not Granted (local list still saved)';
-                  } else if (cap.requiredPermissionGroup === 'alarm') {
-                    permGranted = true;
-                    permLabel = 'SET_ALARM (Install-time)';
-                  }
-
-                  const needsPermissionButton =
-                    cap.requiredPermissionGroup !== 'none' &&
-                    cap.requiredPermissionGroup !== 'alarm' &&
-                    !(cap.requiredPermissionGroup === 'sms' && !deviceCaps.directSmsEnabled);
-
-                  return (
-                    <div
-                      key={cap.id}
-                      data-testid={`device-capability-row-${cap.id}`}
-                      className="p-3.5 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                    >
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-bold text-white">{cap.label}</span>
-                          <code className="text-[10px] px-1.5 py-0.5 rounded bg-[#0F1520] border border-[#C8CDD3]/20 text-cyan-300 font-mono">
-                            {cap.id}
-                          </code>
-                          {cap.requiresConfirmation ? (
-                            <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
-                              Confirmation Required
-                            </span>
-                          ) : (
-                            <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-[#0F1520] text-[#C8CDD3]/70 border border-[#C8CDD3]/20 font-medium">
-                              No Confirmation Needed
-                            </span>
-                          )}
-                          <span
-                            className={cn(
-                              'text-[9.5px] px-2 py-0.5 rounded-full border font-medium',
-                              permGranted
-                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                                : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                            )}
-                          >
-                            {permLabel}
-                          </span>
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Cpu className="w-5 h-5 shrink-0" style={{ color: accentHex }} />
+                      <div>
+                        <div className="text-base font-display font-bold text-white uppercase tracking-wider">
+                          2. Models
                         </div>
-                        <p className="text-[11px] text-[#C8CDD3]/70 leading-relaxed">{cap.description}</p>
-                        <p className="text-[10px] text-[#C8CDD3]/55 leading-relaxed">
-                          <strong>Rationale:</strong> {cap.rationale}
+                        <p className="text-xs text-[#C8CDD3]/70">
+                          Chat &amp; Live provider and model selection, audio output, barge-in gate, and TTS/STT engines.
                         </p>
                       </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        {needsPermissionButton && (
-                          <Button
-                            data-testid={`request-permission-${cap.id}`}
-                            size="sm"
-                            variant="outline"
-                            onClick={async () => {
-                              const nextPerms = await requestDeviceCapabilityPermission(cap.requiredPermissionGroup);
-                              setDevicePerms(nextPerms);
-                              toast.info(`Updated permission status for ${cap.label}`);
-                            }}
-                            className="border-cyan-400/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 text-[11px] h-9 px-3 rounded-lg"
-                          >
-                            {cap.requiredPermissionGroup === 'call_screening'
-                              ? 'Grant Call Screening Role'
-                              : 'Request Permission'}
-                          </Button>
-                        )}
-                        <Button
-                          data-testid={`toggle-capability-${cap.id}`}
-                          size="sm"
-                          variant={isEnabled ? 'default' : 'outline'}
-                          onClick={() => {
-                            const next = !isEnabled;
-                            const updated = setDeviceCapabilityEnabled(cap.id as DeviceCapabilityId, next);
-                            setDeviceCaps(updated);
-                            toast.success(`${cap.label} ${next ? 'enabled' : 'disabled'}`);
-                          }}
-                          style={
-                            isEnabled
-                              ? { backgroundColor: accentHex, color: '#05080D' }
-                              : undefined
-                          }
-                          className={cn(
-                            'text-[11px] font-bold h-9 px-3 rounded-lg',
-                            isEnabled
-                              ? 'hover:opacity-90'
-                              : 'border-[#C8CDD3]/25 text-[#C8CDD3]/70 hover:bg-[#151E2E]'
-                          )}
-                        >
-                          {isEnabled ? 'Enabled' : 'Disabled'}
-                        </Button>
-                      </div>
                     </div>
-                  );
-                })}
-              </div>
-            </Card>
+                    {expandedCards.models ? (
+                      <ChevronUp className="w-5 h-5 text-[#C8CDD3]/70 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-5 h-5 text-[#C8CDD3]/70 shrink-0" />
+                    )}
+                  </button>
 
-            {/* 6b. Unified Email Layer (Gmail, Outlook, Yahoo — Android Keystore Encrypted) */}
-            <Card
-              data-testid="email-accounts-settings-card"
-              className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl p-6 space-y-5"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <CardTitle className="text-lg font-display font-bold text-white flex items-center gap-2">
-                    <Lock className="w-5 h-5 text-cyan-400" />
-                    Unified Email Layer (Gmail, Outlook, Yahoo)
-                  </CardTitle>
-                  <CardDescription className="text-xs text-[#C8CDD3]/70 mt-1">
-                    100% on-device email access across Gmail (REST OAuth), Outlook (Microsoft Graph OAuth), and Yahoo (SSL IMAP/SMTP App Password). OAuth tokens and Yahoo app passwords are stored strictly in Android Keystore encrypted storage—never in localStorage and never logged.
-                  </CardDescription>
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setShowEmailSetupGuides(!showEmailSetupGuides)}
-                  className="border-[#C8CDD3]/25 hover:bg-[#151E2E] text-xs text-slate-200 h-9 rounded-xl"
-                >
-                  {showEmailSetupGuides ? 'Hide OAuth & Yahoo Setup Steps' : 'Show OAuth & Yahoo Setup Steps'}
-                </Button>
-              </div>
-
-              {showEmailSetupGuides && (
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 rounded-xl bg-[#0A0E14] border border-[#C8CDD3]/15 text-xs">
-                  {(['gmail', 'outlook', 'yahoo'] as const).map((prov) => {
-                    const guide = EMAIL_PROVIDER_SETUP_GUIDES[prov];
-                    return (
-                      <div key={prov} className="space-y-2 p-3 rounded-lg bg-[#0F1520] border border-[#C8CDD3]/15">
-                        <div className="font-bold text-slate-100">{guide.title}</div>
-                        <ul className="space-y-1 text-[11px] text-[#C8CDD3]/70 leading-relaxed">
-                          {guide.steps.map((step, idx) => (
-                            <li key={idx}>{step}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Connected Email Accounts List */}
-              <div className="space-y-2">
-                <div className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider">
-                  Connected Accounts ({emailAccounts.length})
-                </div>
-                {emailAccounts.length === 0 ? (
-                  <p className="text-xs text-[#C8CDD3]/60 bg-[#0A0E14]/80 border border-[#C8CDD3]/15 rounded-xl p-3">
-                    No email accounts connected yet. Connect Gmail, Outlook, or Yahoo below.
-                  </p>
-                ) : (
-                  <div className="space-y-2">
-                    {emailAccounts.map((acc) => (
-                      <div
-                        key={acc.id}
-                        className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15"
-                      >
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-400/35">
-                            {acc.provider}
+                  {expandedCards.models && (
+                    <CardContent className="px-5 pb-5 pt-4 border-t border-[#C8CDD3]/10 space-y-6">
+                      {/* Chat Provider & Chat Text Model */}
+                      <div className="space-y-3 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-xs font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                            <MessageCircle className="w-4 h-4" style={{ color: accentHex }} />
+                            Text Chat Engine
+                          </div>
+                          <span className="text-[11px] font-mono text-cyan-300 truncate">
+                            {activeChatProvider} · {activeChatModelValue}
                           </span>
-                          <span className="text-xs font-semibold text-white">{acc.displayName}</span>
-                          <span className="text-xs font-mono text-zinc-400">&lt;{acc.email}&gt;</span>
-                          <span className="text-[10px] text-emerald-400 font-mono">Keystore-Vaulted</span>
                         </div>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={async () => {
-                            await disconnectEmailAccount(acc.id);
-                            setEmailAccounts(getConnectedEmailAccounts());
-                            toast.info(`Disconnected ${acc.email} and wiped Keystore credentials.`);
-                          }}
-                          className="border-red-800/60 text-red-300 hover:bg-red-950/50 text-[11px] h-7 px-2.5 rounded-lg"
-                        >
-                          Disconnect
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
 
-              {/* Connect Account Form */}
-              <div className="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-bold text-zinc-200 uppercase tracking-wider">
-                    Connect Email Account (Stored in Android Keystore)
-                  </div>
-                  {emailFormProvider === 'gmail' && (
-                    <div>
-                      <input
-                        ref={googleCredsFileInputRef}
-                        type="file"
-                        accept=".json,application/json"
-                        onChange={handleImportGoogleCredentialsJson}
-                        className="hidden"
-                      />
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        data-testid="gmail-import-credentials-json-btn"
-                        onClick={() => googleCredsFileInputRef.current?.click()}
-                        className="border-zinc-700 text-zinc-200 hover:bg-zinc-900 text-[11px] h-7 px-2.5 rounded-lg"
-                      >
-                        <Upload className="w-3.5 h-3.5 mr-1.5" />
-                        Import Google Credentials JSON
-                      </Button>
-                    </div>
-                  )}
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div>
-                    <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">Provider</label>
-                    <select
-                      value={emailFormProvider}
-                      onChange={(e) => {
-                        const next = e.target.value as EmailProviderType;
-                        setEmailFormProvider(next);
-                        if (next === 'gmail') {
-                          const cid = emailFormClientId.trim() || DEFAULT_GMAIL_OAUTH_CLIENT_ID;
-                          setEmailFormClientId(cid);
-                          setEmailFormRedirectUri(deriveGoogleAndroidRedirectUri(cid));
-                        } else if (next === 'outlook') {
-                          setEmailFormRedirectUri(EMAIL_PROVIDER_SETUP_GUIDES.outlook.redirectUri);
-                        }
-                      }}
-                      className="w-full bg-zinc-900 border border-zinc-800 text-white rounded-lg h-9 px-2.5 text-xs"
-                    >
-                      <option value="gmail">Gmail (Google OAuth)</option>
-                      <option value="outlook">Outlook (Microsoft Graph OAuth)</option>
-                      <option value="yahoo">Yahoo Mail (IMAP/SMTP App Password)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">Email Address</label>
-                    <Input
-                      placeholder="you@example.com"
-                      value={emailFormAddress}
-                      onChange={(e) => setEmailFormAddress(e.target.value)}
-                      className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">Display Label</label>
-                    <Input
-                      placeholder="Personal Gmail"
-                      value={emailFormDisplayName}
-                      onChange={(e) => setEmailFormDisplayName(e.target.value)}
-                      className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs"
-                    />
-                  </div>
-                </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <div>
+                            <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                              Chat Provider
+                            </label>
+                            <select
+                              data-testid="settings-chat-provider-select"
+                              value={activeChatProvider}
+                              onChange={(e) => void handleChatProviderChange(e.target.value)}
+                              className="w-full bg-[#0F1520] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs"
+                            >
+                              {ALL_PROVIDER_IDS.map((pid) => (
+                                <option key={pid} value={pid}>
+                                  {PROVIDER_METADATA[pid]?.name || pid}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
 
-                {emailFormProvider === 'yahoo' ? (
-                  <div>
-                    <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
-                      Yahoo 16-Character App Password (Saved Only to Android Keystore)
-                    </label>
-                    <Input
-                      type="password"
-                      placeholder="xxxx xxxx xxxx xxxx"
-                      value={emailFormYahooAppPassword}
-                      onChange={(e) => setEmailFormYahooAppPassword(e.target.value)}
-                      className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
-                    />
-                  </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
-                          OAuth Client ID
-                        </label>
-                        <Input
-                          placeholder={emailFormProvider === 'gmail' ? 'xxxx.apps.googleusercontent.com' : 'Microsoft Application (client) ID'}
-                          value={emailFormClientId}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setEmailFormClientId(val);
-                            if (emailFormProvider === 'gmail') {
-                              setEmailFormRedirectUri(deriveGoogleAndroidRedirectUri(val));
-                            }
-                          }}
-                          className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
-                          Redirect URI
-                        </label>
-                        <Input
-                          value={emailFormRedirectUri}
-                          onChange={(e) => setEmailFormRedirectUri(e.target.value)}
-                          className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
-                        />
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      <div>
-                        <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
-                          OAuth Auth Code (Optional if pasting token)
-                        </label>
-                        <Input
-                          type="password"
-                          placeholder="Authorization code"
-                          value={emailFormAuthCode}
-                          onChange={(e) => setEmailFormAuthCode(e.target.value)}
-                          className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
-                          Access Token (Keystore Only)
-                        </label>
-                        <Input
-                          type="password"
-                          placeholder="ya29... / eyJ..."
-                          value={emailFormAccessToken}
-                          onChange={(e) => setEmailFormAccessToken(e.target.value)}
-                          className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-zinc-400 uppercase font-semibold block mb-1">
-                          Refresh Token (Keystore Only)
-                        </label>
-                        <Input
-                          type="password"
-                          placeholder="1//... / M.C..."
-                          value={emailFormRefreshToken}
-                          onChange={(e) => setEmailFormRefreshToken(e.target.value)}
-                          className="bg-zinc-900 border-zinc-800 text-white h-9 text-xs font-mono"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  {emailFormProvider === 'gmail' && (
-                    <Button
-                      size="sm"
-                      data-testid="gmail-native-oauth-signin-btn"
-                      onClick={async () => {
-                        const res = await startNativeGmailOAuthSignIn({
-                          clientId: emailFormClientId.trim() || DEFAULT_GMAIL_OAUTH_CLIENT_ID,
-                          redirectUri: emailFormRedirectUri.trim() || DEFAULT_GMAIL_REDIRECT_URI,
-                          email: emailFormAddress.trim() || undefined,
-                          displayName: emailFormDisplayName.trim() || undefined,
-                        });
-                        if (!res.ok) {
-                          toast.error(res.reason || 'Could not launch Google Sign-In.');
-                          return;
-                        }
-                        toast.info('Opened Google Sign-In — approve Gmail access to return to OmniAgent.');
-                      }}
-                      className="min-h-[40px] font-bold text-xs px-3.5 rounded-lg hover:opacity-90"
-                      style={{ backgroundColor: accentHex, color: '#05080D' }}
-                    >
-                      Sign in with Google (Gmail)
-                    </Button>
-                  )}
-                  {emailFormProvider !== 'yahoo' && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        if (!emailFormClientId.trim()) {
-                          toast.error('Enter your OAuth Client ID first.');
-                          return;
-                        }
-                        const url = buildOAuthAuthorizeUrl({
-                          provider: emailFormProvider,
-                          clientId: emailFormClientId,
-                          redirectUri: emailFormRedirectUri,
-                          loginHint: emailFormAddress,
-                        });
-                        window.open(url, '_blank', 'noopener,noreferrer');
-                      }}
-                      className="border-cyan-400/40 text-cyan-200 hover:bg-cyan-500/15 text-xs h-9 rounded-lg"
-                    >
-                      Open {emailFormProvider === 'gmail' ? 'Google' : 'Microsoft'} OAuth URL
-                    </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    onClick={async () => {
-                      let cleanEmail = emailFormAddress.trim();
-                      let accountId = cleanEmail ? `${emailFormProvider}-${cleanEmail.toLowerCase()}` : '';
-                      if (emailFormProvider !== 'yahoo' && emailFormAuthCode.trim() && !emailFormAccessToken.trim()) {
-                        try {
-                          const ex = await getSierraEmailPlugin().exchangeOAuthCode({
-                            accountId,
-                            provider: emailFormProvider,
-                            email: cleanEmail,
-                            code: emailFormAuthCode.trim(),
-                            clientId: emailFormClientId.trim() || DEFAULT_GMAIL_OAUTH_CLIENT_ID,
-                            redirectUri: emailFormRedirectUri.trim() || DEFAULT_GMAIL_REDIRECT_URI,
-                          });
-                          if (!ex.ok) {
-                            toast.error(ex.reason || 'OAuth code exchange failed.');
-                            return;
-                          }
-                          if (ex.email && !cleanEmail) {
-                            cleanEmail = ex.email;
-                            setEmailFormAddress(cleanEmail);
-                          }
-                          if (ex.accountId && !accountId) {
-                            accountId = ex.accountId;
-                          }
-                        } catch (err: any) {
-                          toast.error(err?.message || 'OAuth code exchange failed.');
-                          return;
-                        }
-                      }
-
-                      if (!cleanEmail) {
-                        toast.error('Please enter your email address (or use Sign in with Google).');
-                        return;
-                      }
-                      if (!accountId) {
-                        accountId = `${emailFormProvider}-${cleanEmail.toLowerCase()}`;
-                      }
-
-                      const res = await connectEmailAccountWithKeystore(
-                        {
-                          id: accountId,
-                          provider: emailFormProvider,
-                          email: cleanEmail,
-                          displayName: emailFormDisplayName.trim() || cleanEmail,
-                          oauthClientId: emailFormClientId.trim() || undefined,
-                          redirectUri: emailFormRedirectUri.trim() || undefined,
-                          enabled: true,
-                        },
-                        {
-                          accessToken: emailFormAccessToken.trim() || undefined,
-                          refreshToken: emailFormRefreshToken.trim() || undefined,
-                          appPassword: emailFormYahooAppPassword.trim() || undefined,
-                          clientId: emailFormClientId.trim() || undefined,
-                        },
-                      );
-                      if (!res.ok) {
-                        toast.error(res.reason || 'Failed to save credentials to Android Keystore.');
-                        return;
-                      }
-                      setEmailAccounts(getConnectedEmailAccounts());
-                      setEmailFormAuthCode('');
-                      setEmailFormAccessToken('');
-                      setEmailFormRefreshToken('');
-                      setEmailFormYahooAppPassword('');
-                      toast.success(`Connected ${cleanEmail} (${emailFormProvider}) in Android Keystore!`);
-                    }}
-                    className="bg-cyan-500 hover:bg-cyan-400 text-[#05080D] text-xs font-bold h-9 px-3.5 rounded-lg"
-                  >
-                    Save Account to Keystore
-                  </Button>
-                </div>
-              </div>
-
-              {/* Email Actions Enable/Disable Toggles */}
-              <div className="space-y-2">
-                <div className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider">
-                  Unified Email Actions (All Live &amp; Text Models)
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {EMAIL_TOOL_NAMES.map((toolName: EmailActionName) => {
-                    const enabled = emailToolsEnabled[toolName] !== false;
-                    const needsConfirm = toolName === 'email_send' || toolName === 'email_delete';
-                    return (
-                      <div
-                        key={toolName}
-                        className="p-2.5 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex items-center justify-between gap-2"
-                      >
-                        <div>
-                          <div className="text-xs font-mono font-semibold text-white">{toolName}</div>
-                          <div className="text-[10px] text-[#C8CDD3]/65">
-                            {needsConfirm ? 'App Confirm Dialog' : 'No Confirm Needed'}
+                          <div>
+                            <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                              Chat Text Model
+                            </label>
+                            <select
+                              data-testid={
+                                activeChatProvider === 'openrouter'
+                                  ? 'settings-openrouter-chat-model-select'
+                                  : 'settings-chat-model-select'
+                              }
+                              value={activeChatModelValue}
+                              onChange={(e) => void handleChatModelChange(e.target.value)}
+                              className="w-full bg-[#0F1520] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs"
+                            >
+                              {activeChatProvider === 'openrouter' && (
+                                <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
+                                  Dolphin Mistral 24B Venice (Paid Default)
+                                </option>
+                              )}
+                              {chatProviderModels
+                                .filter(
+                                  (m) =>
+                                    m.id !== OPENROUTER_DEFAULT_PAID_MODEL &&
+                                    m.id !== 'custom-model' &&
+                                    m.id !== 'custom-ollama' &&
+                                    !isGeminiLiveModel(m.id)
+                                )
+                                .map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.id.endsWith(':free')
+                                      ? formatOpenRouterFreeModelLabel(m.name)
+                                      : m.name}
+                                  </option>
+                                ))}
+                              {activeChatProvider === 'openrouter' &&
+                                openRouterFreeModels
+                                  .filter((fm) => !chatProviderModels.some((m) => m.id === fm.id))
+                                  .map((fm) => (
+                                    <option key={fm.id} value={fm.id}>
+                                      {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
+                                    </option>
+                                  ))}
+                              {activeChatModelValue &&
+                                !chatProviderModels.some((m) => m.id === activeChatModelValue) &&
+                                !openRouterFreeModels.some((fm) => fm.id === activeChatModelValue) &&
+                                activeChatModelValue !== OPENROUTER_DEFAULT_PAID_MODEL && (
+                                  <option value={activeChatModelValue}>
+                                    {activeChatModelValue} (Custom)
+                                  </option>
+                                )}
+                            </select>
                           </div>
                         </div>
-                        <Button
-                          size="sm"
-                          variant={enabled ? 'default' : 'outline'}
-                          onClick={() => {
-                            const next = !enabled;
-                            setEmailToolEnabled(toolName, next);
-                            setEmailToolsEnabledState(getEmailToolsEnabledConfig());
-                          }}
-                          style={
-                            enabled
-                              ? { backgroundColor: accentHex, color: '#05080D' }
-                              : undefined
-                          }
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                          <div>
+                            <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                              Custom Chat Model ID ({activeChatMeta?.name || activeChatProvider})
+                            </label>
+                            <Input
+                              data-testid="settings-chat-custom-model-input"
+                              placeholder="Optional custom model slug"
+                              value={activeChatCustomModel}
+                              onChange={(e) => {
+                                void saveProviderConfig({
+                                  activeProvider: activeChatProvider,
+                                  providerId: activeChatProvider,
+                                  customModel: e.target.value,
+                                });
+                              }}
+                              className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 text-xs font-mono"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                              Response Speed / Thinking Budget
+                            </label>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {(['low', 'medium', 'high'] as ResponseSpeedLevel[]).map((lvl) => (
+                                <button
+                                  key={lvl}
+                                  type="button"
+                                  onClick={() => setResponseSpeed(lvl)}
+                                  style={
+                                    responseSpeed === lvl
+                                      ? {
+                                          backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                                          borderColor: accentHex,
+                                          color: accentHex,
+                                        }
+                                      : undefined
+                                  }
+                                  className={cn(
+                                    'h-10 rounded-xl text-xs font-semibold uppercase border transition-all',
+                                    responseSpeed === lvl
+                                      ? ''
+                                      : 'bg-[#0F1520] border-[#C8CDD3]/20 text-[#C8CDD3]/75 hover:text-white'
+                                  )}
+                                >
+                                  {lvl}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Live Provider & Live Model */}
+                      <div className="space-y-4 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="text-xs font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                            <Radio className="w-4 h-4" style={{ color: accentHex }} />
+                            Live Voice Engine
+                          </div>
+                          {liveProvider === 'openrouter' && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                fetchOpenRouterFreeModels(true)
+                                  .then((models) => {
+                                    setOpenRouterFreeModels(models);
+                                    toast.success(`Refreshed ${models.length} OpenRouter free models`);
+                                  })
+                                  .catch(() => toast.error('Could not refresh OpenRouter free models'));
+                              }}
+                              className="h-8 px-2.5 text-[11px] border-[#C8CDD3]/20 text-[#C8CDD3]"
+                            >
+                              <RefreshCw className="w-3 h-3 mr-1" /> Refresh Free Models
+                            </Button>
+                          )}
+                        </div>
+
+                        <div
+                          className="grid grid-cols-1 md:grid-cols-2 gap-4"
+                          data-testid="settings-live-voice-model-section"
+                        >
+                          <div>
+                            <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                              Live Provider
+                            </label>
+                            <select
+                              data-testid="settings-live-provider-select"
+                              value={liveProvider}
+                              onChange={(e) => {
+                                const next = setLiveVoiceProvider(e.target.value as LiveVoiceProviderId);
+                                toast.success(`Live provider set to ${next}`);
+                              }}
+                              className="w-full bg-[#0F1520] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs"
+                            >
+                              <option value="gemini">Gemini Live (Cloud)</option>
+                              <option value="openrouter">OpenRouter (Cloud Uncensored)</option>
+                              <option value="local">Local (On-Phone)</option>
+                            </select>
+                          </div>
+
+                          {liveProvider === 'gemini' ? (
+                            <div>
+                              <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                                Live Voice Model (Default: <code className="text-cyan-300">{DEFAULT_LIVE_MODEL}</code>)
+                              </label>
+                              <select
+                                data-testid="settings-live-voice-model-trigger"
+                                value={liveVoiceModel}
+                                onChange={(e) => {
+                                  setStoredLiveModel(e.target.value);
+                                  toast.success(`Live voice model set to ${e.target.value}`);
+                                }}
+                                className="w-full bg-[#0F1520] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs"
+                              >
+                                {LIVE_MODELS.map((m) => {
+                                  const supportsTools = doesModelSupportFunctionCalling(m.id);
+                                  return (
+                                    <option key={m.id} value={m.id}>
+                                      {m.label}{!supportsTools ? ' — no tool support' : ''}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                            </div>
+                          ) : liveProvider === 'openrouter' ? (
+                            <div>
+                              <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                                OpenRouter Live Model
+                              </label>
+                              <select
+                                data-testid="settings-openrouter-live-model-select"
+                                value={openRouterLiveSlug}
+                                onChange={(e) => {
+                                  const nextSlug = e.target.value;
+                                  saveOpenRouterModelSettings({
+                                    selectedModel: nextSlug,
+                                    customSlug: '',
+                                    customModelSlug: '',
+                                    tryFreeFirst: false,
+                                  });
+                                  toast.success(`OpenRouter Live model set to ${nextSlug}`);
+                                }}
+                                className="w-full bg-[#0F1520] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs"
+                              >
+                                <option value={OPENROUTER_DEFAULT_PAID_MODEL}>
+                                  Dolphin Mistral 24B Venice (Paid Default)
+                                </option>
+                                {PROVIDER_METADATA.openrouter.models
+                                  .filter((m) => m.id !== OPENROUTER_DEFAULT_PAID_MODEL && m.id !== 'custom-model')
+                                  .map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                      {m.id.endsWith(':free') ? formatOpenRouterFreeModelLabel(m.name) : m.name}
+                                    </option>
+                                  ))}
+                                {openRouterFreeModels
+                                  .filter((fm) => !PROVIDER_METADATA.openrouter.models.some((m) => m.id === fm.id))
+                                  .map((fm) => (
+                                    <option key={fm.id} value={fm.id}>
+                                      {formatOpenRouterFreeModelLabel(fm.name)} ({fm.id}) [FREE]
+                                    </option>
+                                  ))}
+                              </select>
+                            </div>
+                          ) : (
+                            <div className="flex items-end">
+                              <p className="text-xs text-[#C8CDD3]/70">
+                                Local on-phone GGUF &amp; Whisper STT models are managed directly below.
+                              </p>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Live Custom Model Slug + Extended Thinking */}
+                        {liveProvider !== 'local' && (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div>
+                              <label className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1">
+                                Live Custom Model Slug
+                              </label>
+                              <Input
+                                data-testid="settings-live-voice-custom-model-input"
+                                placeholder={
+                                  liveProvider === 'openrouter'
+                                    ? 'e.g. nousresearch/hermes-3-llama-3.1-70b'
+                                    : DEFAULT_LIVE_MODEL
+                                }
+                                value={liveProvider === 'openrouter' ? openRouterLiveCustomSlug : liveVoiceCustomModel}
+                                onChange={(e) => {
+                                  if (liveProvider === 'openrouter') {
+                                    saveOpenRouterModelSettings({
+                                      customSlug: e.target.value,
+                                      customModelSlug: e.target.value,
+                                    });
+                                  } else {
+                                    setStoredLiveCustomModel(e.target.value);
+                                  }
+                                }}
+                                className="bg-[#0F1520] border-[#C8CDD3]/20 text-white rounded-xl h-10 text-xs font-mono"
+                              />
+                            </div>
+
+                            {liveProvider === 'gemini' &&
+                              isGeminiLiveExtendedThinkingModel(liveVoiceCustomModel.trim() || liveVoiceModel) && (
+                                <div>
+                                  <label
+                                    htmlFor="thinking-level-select"
+                                    className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider block mb-1"
+                                  >
+                                    Thinking Level (Extended Thinking)
+                                  </label>
+                                  <select
+                                    id="thinking-level-select"
+                                    data-testid="thinking-level-select"
+                                    value={thinkingLevel}
+                                    onChange={(e) => setGeminiThinkingLevel(validateThinkingLevel(e.target.value))}
+                                    className="w-full bg-[#0F1520] border border-[#C8CDD3]/20 text-white rounded-xl h-10 px-3 text-xs"
+                                  >
+                                    <option value="LOW">LOW</option>
+                                    <option value="MEDIUM">MEDIUM</option>
+                                    <option value="HIGH">HIGH</option>
+                                  </select>
+                                </div>
+                              )}
+                          </div>
+                        )}
+
+                        {/* Audio Output Mode & Barge-In Sensitivity */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-[#C8CDD3]/10">
+                          <div>
+                            <div className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider mb-1.5">
+                              Audio Output Mode
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              {(['speaker', 'headphones'] as AudioOutputMode[]).map((mode) => (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  onClick={() => {
+                                    setAudioOutputMode(mode);
+                                    toast.success(`Audio output set to ${mode}`);
+                                  }}
+                                  style={
+                                    audioOutputMode === mode
+                                      ? { backgroundColor: accentHex, color: '#05080D' }
+                                      : undefined
+                                  }
+                                  className={cn(
+                                    'min-h-[40px] rounded-xl text-xs font-bold capitalize border transition-all',
+                                    audioOutputMode === mode
+                                      ? 'border-transparent'
+                                      : 'bg-[#0F1520] border-[#C8CDD3]/20 text-[#C8CDD3]/75 hover:text-white'
+                                  )}
+                                >
+                                  {mode}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div>
+                            <div className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider mb-1.5">
+                              Barge-In Sensitivity (Mic RMS Gate)
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {(['low', 'medium', 'high'] as const).map((sens) => (
+                                <button
+                                  key={sens}
+                                  type="button"
+                                  onClick={() => {
+                                    updateSettings((draft) => {
+                                      draft.live.bargeInSensitivity = sens;
+                                      return draft;
+                                    });
+                                  }}
+                                  style={
+                                    bargeInSensitivity === sens
+                                      ? {
+                                          backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                                          borderColor: accentHex,
+                                          color: accentHex,
+                                        }
+                                      : undefined
+                                  }
+                                  className={cn(
+                                    'min-h-[40px] rounded-xl text-[11px] font-semibold uppercase border transition-all',
+                                    bargeInSensitivity === sens
+                                      ? ''
+                                      : 'bg-[#0F1520] border-[#C8CDD3]/20 text-[#C8CDD3]/75 hover:text-white'
+                                  )}
+                                >
+                                  {sens === 'low' ? 'Low' : sens === 'medium' ? 'Med' : 'High'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Text Chat Speech (TTS Provider) */}
+                      <div className="space-y-3 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="text-xs font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                            <Volume2 className="w-4 h-4" style={{ color: accentHex }} />
+                            Text-to-Speech (TTS Provider)
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <select
+                              data-testid="settings-tts-provider-select"
+                              value={ttsProvider}
+                              onChange={(e) => {
+                                const next = setSelectedVoiceProvider(e.target.value as 'native' | 'openrouter');
+                                setTtsProviderState(next);
+                                toast.success(`TTS provider set to ${next}`);
+                              }}
+                              className="bg-[#0F1520] border border-[#C8CDD3]/20 text-white rounded-xl h-9 px-3 text-xs"
+                            >
+                              <option value="native">Native Device TTS</option>
+                              <option value="openrouter">OpenRouter Voice (HeyGen)</option>
+                            </select>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={chatSpeechEnabled ? 'default' : 'outline'}
+                              onClick={() => {
+                                const next = !chatSpeechEnabled;
+                                setChatSpeechEnabledState(next);
+                                setChatSpeechEnabled(next);
+                                if (!next) stopSpeaking('Disabled in Settings');
+                              }}
+                              style={
+                                chatSpeechEnabled
+                                  ? {
+                                      backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                                      borderColor: accentHex,
+                                      color: accentHex,
+                                    }
+                                  : undefined
+                              }
+                              className="h-9 text-xs px-3 rounded-xl border"
+                            >
+                              {chatSpeechEnabled ? 'Spoken Replies: ON' : 'Spoken Replies: OFF'}
+                            </Button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div className="space-y-1 bg-[#0F1520]/80 p-3 rounded-xl border border-[#C8CDD3]/15">
+                            <div className="flex justify-between text-xs">
+                              <span className="font-medium text-[#C8CDD3]">Pitch</span>
+                              <span className="font-mono text-cyan-300">{ttsPitch.toFixed(2)}x</span>
+                            </div>
+                            <input
+                              type="range"
+                              min="0.5"
+                              max="1.8"
+                              step="0.05"
+                              value={ttsPitch}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                setTtsPitchState(val);
+                                setTtsPitch(val);
+                              }}
+                              className="w-full accent-cyan-400 cursor-pointer"
+                            />
+                          </div>
+                          <div className="space-y-1 bg-[#0F1520]/80 p-3 rounded-xl border border-[#C8CDD3]/15">
+                            <div className="flex justify-between text-xs">
+                              <span className="font-medium text-[#C8CDD3]">Speed / Rate</span>
+                              <span className="font-mono text-cyan-300">{ttsRate.toFixed(2)}x</span>
+                            </div>
+                            <input
+                              type="range"
+                              min="0.6"
+                              max="1.8"
+                              step="0.05"
+                              value={ttsRate}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                setTtsRateState(val);
+                                setTtsRate(val);
+                              }}
+                              className="w-full accent-cyan-400 cursor-pointer"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Local Model Manager & Whisper/Silero STT */}
+                      <LocalVoiceSettingsCard />
+                    </CardContent>
+                  )}
+                </Card>
+              </section>
+
+              {/* ===============================================================
+                  CARD 3: VOICE & PERSONA (Identity Switcher, PersonaVoiceModal, Appearance)
+                 =============================================================== */}
+              <section
+                id="settings-section-persona"
+                data-testid="settings-section-persona"
+                className="scroll-mt-4"
+              >
+                <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl overflow-hidden">
+                  <button
+                    type="button"
+                    data-testid="settings-card-toggle-persona"
+                    onClick={() => toggleCard('persona')}
+                    className="w-full px-5 py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.02] transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Sparkles className="w-5 h-5 shrink-0" style={{ color: accentHex }} />
+                      <div>
+                        <div className="text-base font-display font-bold text-white uppercase tracking-wider">
+                          3. Voice &amp; Persona
+                        </div>
+                        <p className="text-xs text-[#C8CDD3]/70">
+                          Sierra / Tyler identity switcher, persona lineup, live &amp; chat voice configurators, and accents.
+                        </p>
+                      </div>
+                    </div>
+                    {expandedCards.persona ? (
+                      <ChevronUp className="w-5 h-5 text-[#C8CDD3]/70 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-5 h-5 text-[#C8CDD3]/70 shrink-0" />
+                    )}
+                  </button>
+
+                  {expandedCards.persona && (
+                    <CardContent className="px-5 pb-5 pt-4 border-t border-[#C8CDD3]/10 space-y-5">
+                      {/* Identity Switcher + Active Persona Summary */}
+                      <div className="flex flex-wrap items-center justify-between gap-4 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
+                        <div className="space-y-2">
+                          <div className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider">
+                            Companion Identity
+                          </div>
+                          <div className="inline-flex items-center gap-2">
+                            {(['sierra', 'tyler'] as CompanionIdentity[]).map((idKey) => {
+                              const isSelected = settings.activeIdentity === idKey;
+                              return (
+                                <button
+                                  key={idKey}
+                                  type="button"
+                                  data-testid={`settings-identity-${idKey}`}
+                                  onClick={() => {
+                                    setActiveIdentity(idKey);
+                                    notifyIdentityChanged(idKey);
+                                    toast.success(`Switched active companion to ${IDENTITIES[idKey].name}`);
+                                  }}
+                                  style={
+                                    isSelected
+                                      ? { backgroundColor: accentHex, color: '#05080D' }
+                                      : undefined
+                                  }
+                                  className={cn(
+                                    'min-h-[44px] px-4 rounded-xl border text-xs font-bold flex items-center gap-2 transition-all',
+                                    isSelected
+                                      ? 'border-transparent'
+                                      : 'bg-[#0F1520] border-[#C8CDD3]/20 text-[#C8CDD3] hover:text-white'
+                                  )}
+                                >
+                                  <span>{IDENTITIES[idKey].avatar}</span>
+                                  <span>{IDENTITIES[idKey].name}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="text-xs text-[#C8CDD3]/75">
+                            Active Persona:{' '}
+                            <span className="font-semibold text-white">
+                              {UNIFIED_PERSONAS[getActivePersonaId()]?.name}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            type="button"
+                            onClick={() => setActiveModalMode('persona')}
+                            style={{ backgroundColor: accentHex, color: '#05080D' }}
+                            className="min-h-[44px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
+                          >
+                            Manage Persona
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() => setActiveModalMode('live-voice')}
+                            className="min-h-[44px] border-[#C8CDD3]/25 text-white hover:bg-white/5 text-xs px-4 rounded-xl"
+                          >
+                            Live Voice ({getLiveVoiceConfig().voiceId})
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() => setActiveModalMode('chat-voice')}
+                            className="min-h-[44px] border-[#C8CDD3]/25 text-white hover:bg-white/5 text-xs px-4 rounded-xl"
+                          >
+                            Chat Voice ({OPEN_VOICE_POOL.find((v) => v.id === getChatVoiceConfig().voiceId)?.name || getChatVoiceConfig().voiceId})
+                          </Button>
+                        </div>
+                      </div>
+
+                      {/* Assistant Accent Presets */}
+                      <div className="space-y-3 bg-[#0A0E14]/80 p-4 rounded-xl border border-[#C8CDD3]/15">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="text-xs font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                            <Palette className="w-4 h-4" style={{ color: accentHex }} />
+                            Assistant Accent Colors
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid="appearance-reset-btn"
+                            onClick={() => {
+                              resetAssistantAccents();
+                              toast.success('Reset Sierra & Tyler accents to Electric Cyan (#00E5FF)');
+                            }}
+                            className="h-8 border-[#C8CDD3]/20 text-[#C8CDD3] hover:text-white rounded-lg text-xs gap-1"
+                          >
+                            <RotateCcw className="w-3 h-3" /> Reset Both to #00E5FF
+                          </Button>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          {(['sierra', 'tyler'] as const).map((assistantId) => {
+                            const idMeta = IDENTITIES[assistantId];
+                            const colorVal = assistantId === 'tyler' ? accents.tyler : accents.sierra;
+                            return (
+                              <div
+                                key={assistantId}
+                                data-testid={`appearance-card-${assistantId}`}
+                                className="p-3 rounded-xl bg-[#0F1520] border border-[#C8CDD3]/15 space-y-2.5"
+                              >
+                                <div className="flex items-center justify-between">
+                                  <span className="text-xs font-bold text-white">
+                                    {idMeta.avatar} {idMeta.name}
+                                  </span>
+                                  <span className="text-[11px] font-mono" style={{ color: colorVal }}>
+                                    {colorVal}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {ASSISTANT_ACCENT_PRESETS.map((preset) => {
+                                    const isChosen = colorVal.toUpperCase() === preset.hex.toUpperCase();
+                                    return (
+                                      <button
+                                        key={preset.id}
+                                        type="button"
+                                        aria-label={`${idMeta.name} ${preset.label}`}
+                                        onClick={() => {
+                                          setAccentColorForIdentity(assistantId, preset.hex);
+                                          toast.success(`${idMeta.name} accent set to ${preset.label}`);
+                                        }}
+                                        className={cn(
+                                          'min-h-[40px] min-w-[40px] rounded-xl border flex items-center justify-center transition-all',
+                                          isChosen ? 'scale-105' : 'opacity-80 hover:opacity-100'
+                                        )}
+                                        style={{
+                                          backgroundColor: '#0A0E14',
+                                          borderColor: isChosen ? preset.hex : 'rgba(200, 205, 211, 0.2)',
+                                        }}
+                                      >
+                                        <span
+                                          className="w-4 h-4 rounded-full border border-white/25"
+                                          style={{ backgroundColor: preset.hex }}
+                                        />
+                                      </button>
+                                    );
+                                  })}
+                                  <label className="min-h-[40px] px-2.5 rounded-xl border border-[#C8CDD3]/20 bg-[#0A0E14] flex items-center gap-1.5 text-xs text-[#C8CDD3] cursor-pointer">
+                                    <input
+                                      type="color"
+                                      aria-label={`${idMeta.name} custom color`}
+                                      value={colorVal}
+                                      onChange={(e) => setAccentColorForIdentity(assistantId, e.target.value)}
+                                      className="w-5 h-5 bg-transparent border-0 cursor-pointer"
+                                    />
+                                    <span>Custom</span>
+                                  </label>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </CardContent>
+                  )}
+                </Card>
+              </section>
+
+              {/* ===============================================================
+                  CARD 4: CONTENT MODE & BACKUP (+ Collapsible Integrations & Logs)
+                 =============================================================== */}
+              <section
+                id="settings-section-backup"
+                data-testid="settings-section-backup"
+                className="scroll-mt-4"
+              >
+                <Card className="sci-card bg-[#0F1520]/90 border-[#C8CDD3]/15 rounded-2xl overflow-hidden">
+                  <button
+                    type="button"
+                    data-testid="settings-card-toggle-backup"
+                    onClick={() => toggleCard('backup')}
+                    className="w-full px-5 py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.02] transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <Flame className="w-5 h-5 text-rose-400 shrink-0" />
+                      <div>
+                        <div className="text-base font-display font-bold text-white uppercase tracking-wider">
+                          4. Content Mode &amp; Backup
+                        </div>
+                        <p className="text-xs text-[#C8CDD3]/70">
+                          SFW vs Mature 18+ mode, custom directives, JSON backup export/import, device permissions, and logs.
+                        </p>
+                      </div>
+                    </div>
+                    {expandedCards.backup ? (
+                      <ChevronUp className="w-5 h-5 text-[#C8CDD3]/70 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-5 h-5 text-[#C8CDD3]/70 shrink-0" />
+                    )}
+                  </button>
+
+                  {expandedCards.backup && (
+                    <CardContent className="px-5 pb-5 pt-4 border-t border-[#C8CDD3]/10 space-y-6">
+                      {/* SFW vs Mature 18+ Toggle */}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div
+                          data-testid="settings-content-mode-sfw"
+                          onClick={() => handleContentModeSelect('sfw')}
                           className={cn(
-                            'text-[10px] font-bold h-8 px-2.5 rounded-lg',
-                            enabled ? 'hover:opacity-90' : 'border-[#C8CDD3]/25 text-[#C8CDD3]/70'
+                            'p-4 rounded-2xl border cursor-pointer transition-all space-y-2',
+                            contentMode === 'sfw'
+                              ? 'bg-cyan-500/12 border-cyan-400/50 shadow-lg ring-1 ring-cyan-400/20'
+                              : 'bg-[#0A0E14]/70 border-[#C8CDD3]/15 hover:border-[#C8CDD3]/30'
                           )}
                         >
-                          {enabled ? 'ON' : 'OFF'}
-                        </Button>
+                          <div className="flex items-center justify-between">
+                            <h4 className="font-display font-bold text-sm text-white">SFW Mode</h4>
+                            {contentMode === 'sfw' && (
+                              <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-400/35">
+                                Active
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-[#C8CDD3]/80 leading-relaxed">
+                            Natural everyday conversation, coding, science, philosophy, and creative writing.
+                          </p>
+                        </div>
+
+                        <div
+                          data-testid="settings-content-mode-mature"
+                          onClick={() => handleContentModeSelect('mature')}
+                          className={cn(
+                            'p-4 rounded-2xl border cursor-pointer transition-all space-y-2',
+                            contentMode === 'mature'
+                              ? 'bg-rose-950/25 border-rose-500/50 shadow-lg ring-1 ring-rose-500/20'
+                              : 'bg-[#0A0E14]/70 border-[#C8CDD3]/15 hover:border-[#C8CDD3]/30'
+                          )}
+                        >
+                          <div className="flex items-center justify-between">
+                            <h4 className="font-display font-bold text-sm text-white">
+                              Mature / Adult Mode (18+)
+                            </h4>
+                            {contentMode === 'mature' && (
+                              <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                                Active
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-[#C8CDD3]/80 leading-relaxed">
+                            Adult discussions, flirtation, emotional intimacy, and consensual creative roleplay.
+                          </p>
+                        </div>
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </Card>
-            </section>
-          </>
-        )}
+
+                      {/* Custom Directives */}
+                      <div className="space-y-2">
+                        <label className="text-xs font-bold text-[#C8CDD3] uppercase tracking-wider flex items-center gap-1.5">
+                          <MessageCircle className="w-3.5 h-3.5" style={{ color: accentHex }} />
+                          Custom Companion Directives
+                        </label>
+                        <textarea
+                          value={customDirectives}
+                          onChange={(e) => setCustomDirectives(e.target.value)}
+                          placeholder="Add custom preferences, nicknames, intimacy pacing, or specific topics..."
+                          className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-xl p-3 text-xs focus:ring-1 focus:ring-cyan-400 focus:outline-none min-h-[80px] resize-y font-sans"
+                        />
+                        <div className="flex justify-end">
+                          <Button
+                            size="sm"
+                            onClick={handleSaveCustomDirectives}
+                            style={{ backgroundColor: accentHex, color: '#05080D' }}
+                            className="min-h-[40px] font-bold text-xs px-4 rounded-xl hover:opacity-90"
+                          >
+                            Save Custom Directives
+                          </Button>
+                        </div>
+                      </div>
+
+                      {/* JSON Backup Export / Import (Settings stripped of API keys) */}
+                      <div className="p-4 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="text-xs font-display font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                            <Sparkles className="w-3.5 h-3.5" style={{ color: accentHex }} />
+                            Local Memory &amp; Settings Backup (JSON)
+                          </div>
+                          <p className="text-[11px] text-[#C8CDD3]/70 mt-1">
+                            Exports v3 settings (with API keys stripped), {summariesCount}/{MAX_CONVERSATION_SUMMARIES} summaries, and chat history.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <input
+                            ref={backupFileInputRef}
+                            type="file"
+                            accept=".json,application/json"
+                            onChange={handleImportBackup}
+                            className="hidden"
+                          />
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={handleExportBackup}
+                            className="min-h-[40px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs px-3.5 rounded-xl gap-1.5"
+                          >
+                            <Download className="w-3.5 h-3.5 text-cyan-400" /> Export Backup
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => backupFileInputRef.current?.click()}
+                            className="min-h-[40px] border-[#C8CDD3]/25 hover:bg-[#151E2E] text-slate-200 text-xs px-3.5 rounded-xl gap-1.5"
+                          >
+                            <Upload className="w-3.5 h-3.5 text-cyan-400" /> Import Backup
+                          </Button>
+                        </div>
+                      </div>
+
+                      {/* Compatibility Matrix */}
+                      <div className="space-y-2.5">
+                        <div className="text-xs font-display font-bold text-[#C8CDD3] uppercase tracking-wider">
+                          {'Multi-Provider & Model Compatibility Matrix'}
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                          {Object.entries(PROVIDER_CONTENT_CAPABILITIES).map(([pId, cap]) => (
+                            <div key={pId} className="p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 space-y-1">
+                              <div className="flex items-center justify-between">
+                                <span className="font-semibold text-xs text-white capitalize">{pId}</span>
+                                <span className="text-[9px] font-bold px-2 py-0.5 rounded-full border border-[#C8CDD3]/20 text-[#C8CDD3]">
+                                  {cap.matureBadge}
+                                </span>
+                              </div>
+                              <p className="text-[10.5px] text-[#C8CDD3]/70 leading-snug">{cap.notes}</p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Collapsible Integrations, Device Permissions & Email Layer */}
+                      <div className="rounded-xl border border-[#C8CDD3]/15 bg-[#0A0E14]/70 overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => setShowIntegrationsPanel((p) => !p)}
+                          className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-display font-bold text-white uppercase tracking-wider hover:bg-white/[0.02]"
+                        >
+                          <span className="flex items-center gap-2">
+                            <Plug className="w-4 h-4" style={{ color: accentHex }} />
+                            Integrations, Android Assistant &amp; Device Permissions
+                          </span>
+                          {showIntegrationsPanel ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                        </button>
+
+                        {showIntegrationsPanel && (
+                          <div className="p-4 border-t border-[#C8CDD3]/10 space-y-5">
+                            <Integrations embedded />
+
+                            {/* Default Android Assistant */}
+                            <div className="p-4 rounded-xl bg-[#0F1520] border border-[#C8CDD3]/15 space-y-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="text-xs font-bold text-white">Default Android Assistant</div>
+                                <div className="flex items-center gap-2">
+                                  {defaultAssistantStatus?.canRead && (
+                                    <span className="text-[10px] px-2 py-0.5 rounded-full border border-[#C8CDD3]/20 text-[#C8CDD3]">
+                                      {defaultAssistantStatus.isDefault ? 'Default' : 'Not Default'}
+                                    </span>
+                                  )}
+                                  <Button
+                                    size="sm"
+                                    variant={assistantModeEnabled ? 'default' : 'outline'}
+                                    onClick={() => {
+                                      const next = !assistantModeEnabled;
+                                      setAssistantModeEnabled(next);
+                                      setAssistantModeEnabledState(next);
+                                    }}
+                                    className="h-8 text-xs rounded-lg"
+                                  >
+                                    {assistantModeEnabled ? 'Assistant Mode: ON' : 'Assistant Mode: OFF'}
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    onClick={() => void SierraBackgroundVoice.openDefaultAssistantSettings()}
+                                    style={{ backgroundColor: accentHex, color: '#05080D' }}
+                                    className="h-8 text-xs font-bold rounded-lg"
+                                  >
+                                    Set as Default
+                                  </Button>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Android Device Control & Permissions */}
+                            <div
+                              data-testid="device-control-settings-card"
+                              className="p-4 rounded-xl bg-[#0F1520] border border-[#C8CDD3]/15 space-y-3"
+                            >
+                              <div className="flex items-center justify-between">
+                                <div className="text-xs font-bold text-white flex items-center gap-2">
+                                  <Smartphone className="w-4 h-4 text-cyan-400" />
+                                  Android Device Control &amp; Permissions
+                                </div>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={async () => {
+                                    const updated = await getDevicePermissionsStatus();
+                                    setDevicePerms(updated);
+                                  }}
+                                  className="h-8 text-xs rounded-lg"
+                                >
+                                  <RefreshCw className="w-3 h-3 mr-1" /> Refresh
+                                </Button>
+                              </div>
+
+                              <div className="flex flex-wrap gap-2">
+                                <Button
+                                  size="sm"
+                                  variant={deviceCaps.readMessagesAndCallLogEnabled ? 'default' : 'outline'}
+                                  onClick={() =>
+                                    setDeviceCaps(setReadMessagesAndCallLogEnabled(!deviceCaps.readMessagesAndCallLogEnabled))
+                                  }
+                                  className="h-8 text-xs rounded-lg"
+                                >
+                                  Read SMS &amp; Call Log: {deviceCaps.readMessagesAndCallLogEnabled ? 'ON' : 'OFF'}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant={deviceCaps.directSmsEnabled ? 'default' : 'outline'}
+                                  onClick={() => setDeviceCaps(setDirectSmsEnabled(!deviceCaps.directSmsEnabled))}
+                                  className="h-8 text-xs rounded-lg"
+                                >
+                                  Direct SMS: {deviceCaps.directSmsEnabled ? 'ON' : 'OFF'}
+                                </Button>
+                              </div>
+
+                              <div className="space-y-2">
+                                {DEVICE_CAPABILITIES.map((cap) => {
+                                  const isEnabled = deviceCaps.enabled[cap.id] !== false;
+                                  return (
+                                    <div
+                                      key={cap.id}
+                                      className="p-2.5 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15 flex items-center justify-between gap-2"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-bold text-white">{cap.label}</div>
+                                        <div className="text-[10px] text-[#C8CDD3]/65 truncate">{cap.description}</div>
+                                      </div>
+                                      <div className="flex items-center gap-2 shrink-0">
+                                        {cap.requiredPermissionGroup !== 'none' &&
+                                          cap.requiredPermissionGroup !== 'alarm' && (
+                                            <Button
+                                              size="sm"
+                                              variant="outline"
+                                              onClick={async () => {
+                                                const nextPerms = await requestDeviceCapabilityPermission(
+                                                  cap.requiredPermissionGroup
+                                                );
+                                                setDevicePerms(nextPerms);
+                                              }}
+                                              className="h-7 text-[10px] px-2 rounded-md border-cyan-400/35 text-cyan-200"
+                                            >
+                                              Permission
+                                            </Button>
+                                          )}
+                                        <Button
+                                          size="sm"
+                                          variant={isEnabled ? 'default' : 'outline'}
+                                          onClick={() =>
+                                            setDeviceCaps(setDeviceCapabilityEnabled(cap.id as DeviceCapabilityId, !isEnabled))
+                                          }
+                                          className="h-7 text-[10px] px-2.5 rounded-md"
+                                        >
+                                          {isEnabled ? 'ON' : 'OFF'}
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            {/* Unified Email Layer */}
+                            <div
+                              data-testid="email-accounts-settings-card"
+                              className="p-4 rounded-xl bg-[#0F1520] border border-[#C8CDD3]/15 space-y-3"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="text-xs font-bold text-white flex items-center gap-2">
+                                  <Lock className="w-4 h-4 text-cyan-400" />
+                                  Unified Email Layer ({emailAccounts.length} connected)
+                                </div>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => setShowEmailSetupGuides(!showEmailSetupGuides)}
+                                  className="h-8 text-xs rounded-lg"
+                                >
+                                  {showEmailSetupGuides ? 'Hide Guide' : 'Setup Guide'}
+                                </Button>
+                              </div>
+
+                              {showEmailSetupGuides && (
+                                <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
+                                  {(['gmail', 'outlook', 'yahoo'] as const).map((prov) => (
+                                    <div key={prov} className="p-2.5 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15">
+                                      <div className="font-bold text-white mb-1">
+                                        {EMAIL_PROVIDER_SETUP_GUIDES[prov].title}
+                                      </div>
+                                      <ul className="space-y-0.5 text-[#C8CDD3]/70">
+                                        {EMAIL_PROVIDER_SETUP_GUIDES[prov].steps.map((s, idx) => (
+                                          <li key={idx}>{s}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {emailAccounts.map((acc) => (
+                                <div
+                                  key={acc.id}
+                                  className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15 text-xs"
+                                >
+                                  <span className="text-white truncate">
+                                    {acc.provider.toUpperCase()} · {acc.email}
+                                  </span>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={async () => {
+                                      await disconnectEmailAccount(acc.id);
+                                      setEmailAccounts(getConnectedEmailAccounts());
+                                    }}
+                                    className="h-7 text-[10px] border-red-800/60 text-red-300"
+                                  >
+                                    Disconnect
+                                  </Button>
+                                </div>
+                              ))}
+
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <select
+                                  value={emailFormProvider}
+                                  onChange={(e) => {
+                                    const next = e.target.value as EmailProviderType;
+                                    setEmailFormProvider(next);
+                                    if (next === 'gmail') {
+                                      const cid = emailFormClientId.trim() || DEFAULT_GMAIL_OAUTH_CLIENT_ID;
+                                      setEmailFormClientId(cid);
+                                      setEmailFormRedirectUri(deriveGoogleAndroidRedirectUri(cid));
+                                    } else if (next === 'outlook') {
+                                      setEmailFormRedirectUri(EMAIL_PROVIDER_SETUP_GUIDES.outlook.redirectUri);
+                                    }
+                                  }}
+                                  className="bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-lg h-9 px-2.5 text-xs"
+                                >
+                                  <option value="gmail">Gmail</option>
+                                  <option value="outlook">Outlook</option>
+                                  <option value="yahoo">Yahoo</option>
+                                </select>
+                                <Input
+                                  placeholder="you@example.com"
+                                  value={emailFormAddress}
+                                  onChange={(e) => setEmailFormAddress(e.target.value)}
+                                  className="bg-[#0A0E14] border-[#C8CDD3]/20 text-white h-9 text-xs"
+                                />
+                                <Input
+                                  placeholder="Display label"
+                                  value={emailFormDisplayName}
+                                  onChange={(e) => setEmailFormDisplayName(e.target.value)}
+                                  className="bg-[#0A0E14] border-[#C8CDD3]/20 text-white h-9 text-xs"
+                                />
+                              </div>
+
+                              {emailFormProvider === 'yahoo' ? (
+                                <Input
+                                  type="password"
+                                  placeholder="Yahoo 16-char App Password"
+                                  value={emailFormYahooAppPassword}
+                                  onChange={(e) => setEmailFormYahooAppPassword(e.target.value)}
+                                  className="bg-[#0A0E14] border-[#C8CDD3]/20 text-white h-9 text-xs font-mono"
+                                />
+                              ) : (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  <Input
+                                    placeholder="OAuth Client ID"
+                                    value={emailFormClientId}
+                                    onChange={(e) => {
+                                      setEmailFormClientId(e.target.value);
+                                      if (emailFormProvider === 'gmail') {
+                                        setEmailFormRedirectUri(deriveGoogleAndroidRedirectUri(e.target.value));
+                                      }
+                                    }}
+                                    className="bg-[#0A0E14] border-[#C8CDD3]/20 text-white h-9 text-xs font-mono"
+                                  />
+                                  <Input
+                                    type="password"
+                                    placeholder="Access Token / Auth Code"
+                                    value={emailFormAccessToken || emailFormAuthCode}
+                                    onChange={(e) => {
+                                      setEmailFormAccessToken(e.target.value);
+                                      setEmailFormAuthCode('');
+                                    }}
+                                    className="bg-[#0A0E14] border-[#C8CDD3]/20 text-white h-9 text-xs font-mono"
+                                  />
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <input
+                                  ref={googleCredsFileInputRef}
+                                  type="file"
+                                  accept=".json,application/json"
+                                  onChange={handleImportGoogleCredentialsJson}
+                                  className="hidden"
+                                />
+                                {emailFormProvider === 'gmail' && (
+                                  <>
+                                    <Button
+                                      size="sm"
+                                      onClick={async () => {
+                                        const res = await startNativeGmailOAuthSignIn({
+                                          clientId: emailFormClientId.trim() || DEFAULT_GMAIL_OAUTH_CLIENT_ID,
+                                          redirectUri: emailFormRedirectUri.trim() || DEFAULT_GMAIL_REDIRECT_URI,
+                                          email: emailFormAddress.trim() || undefined,
+                                          displayName: emailFormDisplayName.trim() || undefined,
+                                        });
+                                        if (!res.ok) toast.error(res.reason || 'Could not start Google Sign-In');
+                                      }}
+                                      style={{ backgroundColor: accentHex, color: '#05080D' }}
+                                      className="h-8 text-xs font-bold rounded-lg"
+                                    >
+                                      Sign in with Google
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => googleCredsFileInputRef.current?.click()}
+                                      className="h-8 text-xs rounded-lg"
+                                    >
+                                      Import Credentials JSON
+                                    </Button>
+                                  </>
+                                )}
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={async () => {
+                                    const cleanEmail = emailFormAddress.trim();
+                                    if (!cleanEmail) {
+                                      toast.error('Enter an email address');
+                                      return;
+                                    }
+                                    const res = await connectEmailAccountWithKeystore(
+                                      {
+                                        id: `${emailFormProvider}-${cleanEmail.toLowerCase()}`,
+                                        provider: emailFormProvider,
+                                        email: cleanEmail,
+                                        displayName: emailFormDisplayName.trim() || cleanEmail,
+                                        oauthClientId: emailFormClientId.trim() || undefined,
+                                        redirectUri: emailFormRedirectUri.trim() || undefined,
+                                        enabled: true,
+                                      },
+                                      {
+                                        accessToken: emailFormAccessToken.trim() || undefined,
+                                        refreshToken: emailFormRefreshToken.trim() || undefined,
+                                        appPassword: emailFormYahooAppPassword.trim() || undefined,
+                                        clientId: emailFormClientId.trim() || undefined,
+                                      }
+                                    );
+                                    if (!res.ok) {
+                                      toast.error(res.reason || 'Failed to save email account');
+                                      return;
+                                    }
+                                    setEmailAccounts(getConnectedEmailAccounts());
+                                    setEmailFormAccessToken('');
+                                    setEmailFormYahooAppPassword('');
+                                    toast.success(`Connected ${cleanEmail}`);
+                                  }}
+                                  className="h-8 text-xs rounded-lg"
+                                >
+                                  Save Account
+                                </Button>
+                              </div>
+
+                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                {EMAIL_TOOL_NAMES.map((toolName: EmailActionName) => {
+                                  const enabled = emailToolsEnabled[toolName] !== false;
+                                  return (
+                                    <button
+                                      key={toolName}
+                                      type="button"
+                                      onClick={() => {
+                                        setEmailToolEnabled(toolName, !enabled);
+                                        setEmailToolsEnabledState(getEmailToolsEnabledConfig());
+                                      }}
+                                      className="p-2 rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15 flex items-center justify-between text-[11px] text-white"
+                                    >
+                                      <span className="font-mono">{toolName}</span>
+                                      <span className={enabled ? 'text-emerald-400' : 'text-[#C8CDD3]/50'}>
+                                        {enabled ? 'ON' : 'OFF'}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Collapsible Background Live, Wake Word & Debug Logs */}
+                      <div className="rounded-xl border border-[#C8CDD3]/15 bg-[#0A0E14]/70 overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => setShowAdvancedDebug((p) => !p)}
+                          className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-display font-bold text-white uppercase tracking-wider hover:bg-white/[0.02]"
+                        >
+                          <span className="flex items-center gap-2">
+                            <Sliders className="w-4 h-4 text-amber-400" />
+                            Background Voice, Wake Word &amp; Debug Logs ({debugLogs.length})
+                          </span>
+                          {showAdvancedDebug ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                        </button>
+
+                        {showAdvancedDebug && (
+                          <div className="p-4 border-t border-[#C8CDD3]/10 space-y-4">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Button
+                                size="sm"
+                                data-testid="toggle-background-live-btn"
+                                variant={bgLiveEnabled ? 'default' : 'outline'}
+                                onClick={handleToggleBackgroundLive}
+                                className="h-9 text-xs rounded-xl"
+                              >
+                                {bgLiveEnabled ? 'Background Live: ON' : 'Background Live: OFF'}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={handleRequestBatteryExemption}
+                                className="h-9 text-xs rounded-xl"
+                              >
+                                {ignoringBatteryOpt ? 'Battery: Unrestricted' : 'Allow Unrestricted Battery'}
+                              </Button>
+                              <Button
+                                size="sm"
+                                data-testid="toggle-wake-word-btn"
+                                variant={wakeWordEnabled ? 'default' : 'outline'}
+                                onClick={handleToggleWakeWord}
+                                className="h-9 text-xs rounded-xl"
+                              >
+                                {wakeWordEnabled ? 'Wake Word: ON' : 'Wake Word: OFF'}
+                              </Button>
+                              <Button
+                                size="sm"
+                                data-testid="test-wake-word-btn"
+                                variant="outline"
+                                onClick={() => void triggerTestWakeWord(getActiveIdentity())}
+                                className="h-9 text-xs rounded-xl"
+                              >
+                                Test Wake Word
+                              </Button>
+                            </div>
+
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                              <div className="space-y-2 p-3 rounded-xl bg-[#0F1520] border border-[#C8CDD3]/15">
+                                <div className="text-xs font-bold text-white">Wake Word Engine &amp; AccessKey</div>
+                                <select
+                                  value={wakeWordEngine}
+                                  onChange={async (e) => {
+                                    const next = e.target.value as WakeWordEngineType;
+                                    setWakeWordEngineType(next);
+                                    setWakeWordEngineState(next);
+                                    if (wakeWordEnabled) await startWakeWordListener(getActiveIdentity());
+                                  }}
+                                  className="w-full bg-[#0A0E14] border border-[#C8CDD3]/20 text-white rounded-lg h-9 px-2.5 text-xs"
+                                >
+                                  <option value="porcupine">Picovoice Porcupine (.ppn)</option>
+                                  <option value="speech_recognizer">Android SpeechRecognizer Fallback</option>
+                                </select>
+                                {wakeWordEngine === 'porcupine' && (
+                                  <div className="flex gap-2">
+                                    <Input
+                                      type={showPorcupineKey ? 'text' : 'password'}
+                                      value={porcupineKey}
+                                      onChange={(e) => setPorcupineKeyState(e.target.value)}
+                                      placeholder="Picovoice AccessKey"
+                                      className="bg-[#0A0E14] border-[#C8CDD3]/20 text-white h-9 text-xs font-mono"
+                                    />
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => setShowPorcupineKey((s) => !s)}
+                                      className="h-9 px-2.5"
+                                    >
+                                      {showPorcupineKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      onClick={() => {
+                                        setPicovoiceAccessKey(porcupineKey);
+                                        toast.success('Picovoice AccessKey saved');
+                                      }}
+                                      className="h-9 text-xs"
+                                    >
+                                      Save
+                                    </Button>
+                                  </div>
+                                )}
+                                <div className="flex items-center gap-2 text-[11px]">
+                                  <input
+                                    ref={sierraPpnInputRef}
+                                    type="file"
+                                    accept=".ppn"
+                                    onChange={(e) => handleImportPpnFile('sierra', e)}
+                                    className="hidden"
+                                  />
+                                  <input
+                                    ref={tylerPpnInputRef}
+                                    type="file"
+                                    accept=".ppn"
+                                    onChange={(e) => handleImportPpnFile('tyler', e)}
+                                    className="hidden"
+                                  />
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => sierraPpnInputRef.current?.click()}
+                                    className="h-8 text-[11px]"
+                                  >
+                                    Sierra .ppn ({sierraPpnFile ? 'Loaded' : 'None'})
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => tylerPpnInputRef.current?.click()}
+                                    className="h-8 text-[11px]"
+                                  >
+                                    Tyler .ppn ({tylerPpnFile ? 'Loaded' : 'None'})
+                                  </Button>
+                                </div>
+                              </div>
+
+                              <div className="space-y-2 p-3 rounded-xl bg-[#0F1520] border border-[#C8CDD3]/15">
+                                <div className="flex justify-between text-xs">
+                                  <span className="font-bold text-white">Wake Word Sensitivity</span>
+                                  <span className="font-mono text-amber-400">{Math.round(wakeWordSensitivity * 100)}%</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min="0.1"
+                                  max="1.0"
+                                  step="0.05"
+                                  value={wakeWordSensitivity}
+                                  onChange={async (e) => {
+                                    const val = parseFloat(e.target.value);
+                                    setWakeWordSensitivityState(val);
+                                    setWakeWordSensitivity(val);
+                                    if (wakeWordEnabled) await startWakeWordListener(getActiveIdentity());
+                                  }}
+                                  className="w-full accent-amber-500 cursor-pointer"
+                                />
+                              </div>
+                            </div>
+
+                            {/* Diagnostic Debug Logs */}
+                            <div
+                              data-testid="settings-debug-logs-card"
+                              className="p-3 rounded-xl bg-[#0F1520] border border-[#C8CDD3]/15 space-y-2"
+                            >
+                              <div className="flex items-center justify-between">
+                                <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                                  <Bug className="w-4 h-4" style={{ color: accentHex }} />
+                                  Diagnostic Debug Logs ({debugLogs.length})
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid="settings-copy-debug-logs-btn"
+                                    onClick={async () => {
+                                      try {
+                                        await navigator.clipboard.writeText(formatDebugLogs(debugLogs));
+                                        setCopiedLogs(true);
+                                        setTimeout(() => setCopiedLogs(false), 1800);
+                                        toast.success('Copied debug logs');
+                                      } catch {
+                                        toast.error('Clipboard unavailable');
+                                      }
+                                    }}
+                                    className="h-8 text-xs gap-1"
+                                  >
+                                    <Copy className="w-3 h-3" /> {copiedLogs ? 'Copied' : 'Copy All'}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid="settings-clear-debug-logs-btn"
+                                    onClick={() => {
+                                      clearDebugLogs();
+                                      toast.info('Cleared debug logs');
+                                    }}
+                                    className="h-8 text-xs border-red-500/30 text-red-300 gap-1"
+                                  >
+                                    <Trash2 className="w-3 h-3" /> Clear
+                                  </Button>
+                                </div>
+                              </div>
+                              <div className="max-h-56 overflow-y-auto rounded-lg bg-[#0A0E14] border border-[#C8CDD3]/15 p-2.5 font-mono text-[11px] space-y-1">
+                                {debugLogs.length === 0 ? (
+                                  <p className="text-[#C8CDD3]/50 py-3 text-center">No events recorded yet.</p>
+                                ) : (
+                                  debugLogs.slice(-150).map((entry, idx) => (
+                                    <div key={entry.id || `${entry.time}-${idx}`} className="text-[#C8CDD3]/85 break-words">
+                                      <span className="text-[#C8CDD3]/45">[{entry.time}]</span>{' '}
+                                      <span style={{ color: accentHex }}>[{entry.stage}]</span>{' '}
+                                      <span>{entry.detail}</span>
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </CardContent>
+                  )}
+                </Card>
+              </section>
+            </>
+          )}
         </div>
       </div>
 
@@ -3320,6 +2817,7 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
           notifyIdentityChanged(newIdentity);
           setTtsPitchState(getTtsPitch());
           setTtsRateState(getTtsRate());
+          setTtsProviderState(getSelectedVoiceProvider());
           setChatSpeechEnabledState(isChatSpeechEnabled());
           setVoiceSettingsTick((t) => t + 1);
           if (isWakeWordEnabled()) {
@@ -3330,4 +2828,3 @@ export default function SettingsView({ onNavigateToChat, initialSection = 'keys'
     </div>
   );
 }
-

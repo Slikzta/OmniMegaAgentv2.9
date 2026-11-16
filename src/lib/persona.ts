@@ -17,8 +17,10 @@ import { buildEmailToolsSystemPromptSection } from './emailTools';
 import { getAllSierraFunctionDeclarations } from './toolRouter';
 import { doesModelSupportFunctionCalling } from '../config/models';
 import {
-  getUnifiedSettings,
-  updateUnifiedSettings,
+  DEFAULT_OPENROUTER_PAID_MODEL,
+  DEFAULT_PROVIDER_ENDPOINTS,
+  getSettings,
+  updateSettings,
   normalizeOpenRouterApiKey as normalizeOpenRouterApiKeyStore,
   resolveOpenRouterKeyWithSourceFromStore,
 } from './settingsStore';
@@ -433,16 +435,19 @@ export function resolveClosestVoice(
  * Storage Accessors (Single Source of Truth)
  */
 export function getActiveIdentity(): CompanionIdentity {
-  if (typeof localStorage === 'undefined') return 'sierra';
-  const saved = localStorage.getItem('sierra_identity');
-  return (saved === 'tyler' ? 'tyler' : 'sierra');
+  return getSettings().activeIdentity;
 }
 
 export function setActiveIdentity(identity: CompanionIdentity) {
-  if (typeof localStorage !== 'undefined') {
-    localStorage.setItem('sierra_identity', identity);
-  }
-  addDebugLog('Identity:Change', `Companion identity changed to ${identity.toUpperCase()}`);
+  const valid: CompanionIdentity = identity === 'tyler' ? 'tyler' : 'sierra';
+  updateSettings(
+    (draft) => {
+      draft.activeIdentity = valid;
+      return draft;
+    },
+    ['sierra_identity_updated']
+  );
+  addDebugLog('Identity:Change', `Companion identity changed to ${valid.toUpperCase()}`);
 }
 
 export function getActivePersonaId(): PersonaId {
@@ -521,7 +526,7 @@ export interface LiveVoiceConfig {
  */
 export type SierraVoiceProvider = 'native' | 'openrouter';
 
-export const OPENROUTER_TTS_ENDPOINT = 'https://openrouter.ai/api/v1/audio/speech';
+export const OPENROUTER_TTS_ENDPOINT = `${DEFAULT_PROVIDER_ENDPOINTS.openrouter.httpEndpoint}/audio/speech`;
 // Keep model id in one constant so it can easily be changed to paid heygen/heygen-voice-1-turbo
 export const OPENROUTER_TTS_MODEL = 'heygen/heygen-voice-1-turbo:free';
 export const OPENROUTER_TTS_DEFAULT_VOICE = 'nadine';
@@ -610,8 +615,7 @@ export function migrateVoiceConfigs(): void {
 
     const identities: CompanionIdentity[] = ['sierra', 'tyler'];
     const personas: PersonaId[] = ['classy', 'confident', 'dominant', 'unhinged', 'custom'];
-    const legacyProvider: SierraVoiceProvider =
-      localStorage.getItem('sierra_voice_provider') === 'openrouter' ? 'openrouter' : 'native';
+    const legacyProvider: SierraVoiceProvider = getSelectedVoiceProvider();
     const legacyPitchRaw = parseFloat(localStorage.getItem('sierra_tts_pitch') || '1.0');
     const legacyPitch = isNaN(legacyPitchRaw) ? 1.0 : Math.max(0.5, Math.min(2.0, legacyPitchRaw));
     const legacySpeedRaw = parseFloat(
@@ -1016,12 +1020,12 @@ export type AudioOutputMode = 'speaker' | 'headphones';
 export const STORAGE_KEY_AUDIO_OUTPUT_MODE = 'sierra_audio_output_mode';
 
 export function getAudioOutputMode(): AudioOutputMode {
-  return getUnifiedSettings().live.audioOutputMode;
+  return getSettings().live.audioOutputMode;
 }
 
 export function setAudioOutputMode(mode: AudioOutputMode): void {
   const safeMode: AudioOutputMode = mode === 'headphones' ? 'headphones' : 'speaker';
-  updateUnifiedSettings((draft) => {
+  updateSettings((draft) => {
     draft.live.audioOutputMode = safeMode;
     return draft;
   });
@@ -1093,12 +1097,12 @@ export function parseThinkingLevel(value?: string | null): ThinkingLevel {
 }
 
 export function getStoredGeminiThinkingLevel(): ThinkingLevel | null {
-  const settings = getUnifiedSettings();
+  const settings = getSettings();
   const fromLive = settings.live.thinkingLevel;
   if (fromLive && isValidThinkingLevel(fromLive)) {
     return fromLive;
   }
-  const fromGeminiChat = settings.chat.providers.gemini?.thinkingLevel;
+  const fromGeminiChat = settings.chatProviders.gemini?.thinkingLevel;
   if (fromGeminiChat && isValidThinkingLevel(fromGeminiChat)) {
     return fromGeminiChat;
   }
@@ -1111,12 +1115,12 @@ export function getGeminiThinkingLevel(): ThinkingLevel {
 
 export function setGeminiThinkingLevel(level?: string | null): ThinkingLevel {
   const validated = validateThinkingLevel(level);
-  updateUnifiedSettings((draft) => {
+  updateSettings((draft) => {
     draft.live.thinkingLevel = validated;
-    if (!draft.chat.providers.gemini) {
-      draft.chat.providers.gemini = { selectedModel: 'gemini-3.5-flash-lite', customModel: '', baseUrl: '', thinkingLevel: validated };
+    if (!draft.chatProviders.gemini) {
+      draft.chatProviders.gemini = { selectedModel: 'gemini-3.5-flash-lite', customModel: '', thinkingLevel: validated };
     } else {
-      draft.chat.providers.gemini.thinkingLevel = validated;
+      draft.chatProviders.gemini.thinkingLevel = validated;
     }
     return draft;
   });
@@ -1226,7 +1230,7 @@ export function resolveAndBuildLiveSetupPayload(options?: {
   const identity = options?.identity || getActiveIdentity();
   const rawPersona = options?.personaId || getActivePersonaId();
   const safePersona: PersonaId = rawPersona in UNIFIED_PERSONAS ? rawPersona : 'classy';
-  const storedContentMode: ContentMode = getUnifiedSettings().contentMode;
+  const storedContentMode: ContentMode = getSettings().contentMode;
   const activeMode = options?.contentMode || storedContentMode;
   const rawLanguage =
     options?.languageCode ||
@@ -1410,26 +1414,29 @@ You can receive live JPEG video frames (~1 fps) from the user's camera or screen
 }
 
 export function getSelectedVoiceProvider(): SierraVoiceProvider {
-  if (typeof localStorage === 'undefined') return 'native';
-  const saved = localStorage.getItem('sierra_voice_provider');
-  return saved === 'openrouter' ? 'openrouter' : 'native';
+  return getSettings().models.ttsProvider;
 }
 
-export function setSelectedVoiceProvider(provider: SierraVoiceProvider) {
+export function setSelectedVoiceProvider(provider: SierraVoiceProvider): SierraVoiceProvider {
+  const valid: SierraVoiceProvider = provider === 'openrouter' ? 'openrouter' : 'native';
+  updateSettings((draft) => {
+    draft.models.ttsProvider = valid;
+    return draft;
+  });
   if (typeof localStorage !== 'undefined') {
-    localStorage.setItem('sierra_voice_provider', provider);
     try {
       const id = getActiveIdentity();
       const p = getActivePersonaId();
       const raw = localStorage.getItem(`sierra_chat_voice_config_${id}_${p}`);
       if (raw) {
         const parsed = JSON.parse(raw);
-        parsed.provider = provider;
+        parsed.provider = valid;
         localStorage.setItem(`sierra_chat_voice_config_${id}_${p}`, JSON.stringify(parsed));
       }
     } catch {}
   }
-  addDebugLog('TTS:VoiceProvider', `Text chat voice provider set to: ${provider.toUpperCase()}`);
+  addDebugLog('TTS:VoiceProvider', `Text chat voice provider set to: ${valid.toUpperCase()}`);
+  return valid;
 }
 
 export function normalizeOpenRouterApiKey(rawKey: string | null | undefined): string {
@@ -1452,9 +1459,9 @@ export function getOpenRouterApiKey(): string {
 
 export function setOpenRouterApiKey(key: string): string {
   const cleaned = normalizeOpenRouterApiKeyStore(key);
-  updateUnifiedSettings(
+  updateSettings(
     (draft) => {
-      draft.keys.openrouter = cleaned;
+      draft.providers.openrouter.apiKey = cleaned;
       return draft;
     },
     ['sierra_openrouter_key_updated', 'omni_providers_updated']
@@ -1463,8 +1470,8 @@ export function setOpenRouterApiKey(key: string): string {
   addDebugLog(
     'TTS:OpenRouter',
     cleaned
-      ? `OpenRouter API key updated in unified settings store (last4=${cleaned.slice(-4)})`
-      : 'OpenRouter API key cleared in unified settings store',
+      ? `OpenRouter API key updated in omni_settings_v3 (last4=${cleaned.slice(-4)})`
+      : 'OpenRouter API key cleared in omni_settings_v3',
   );
   return cleaned;
 }
@@ -1599,7 +1606,7 @@ export function logSessionStartSummary(
     console.log(line);
   } else {
     const chatCfg = getChatVoiceConfig(safePersona, identity);
-    const activeChatProvider = getUnifiedSettings().chat.activeProvider || 'gemini';
+    const activeChatProvider = getSettings().models.chatProvider || 'gemini';
     const line = `[Session:Start:Chat] identity: ${identity}, persona: ${personaId}, contentMode: ${contentMode}, chatProvider: ${activeChatProvider}, provider: ${chatCfg.provider}, voice: ${voiceId || chatCfg.voiceId}, speed: ${chatCfg.speed}, pitch: ${chatCfg.pitch}, accent: ${chatCfg.accent}, tone: ${chatCfg.tone}, speechEnabled: ${chatCfg.enabled}`;
     addDebugLog('Session:Start:Chat', line);
     console.log(line);

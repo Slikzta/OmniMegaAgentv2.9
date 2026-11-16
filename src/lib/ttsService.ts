@@ -22,10 +22,10 @@ import {
   migrateLegacyVoiceSelections,
   getSelectedVoiceProvider,
   getOpenRouterApiKey,
-  OPENROUTER_TTS_ENDPOINT,
   OPENROUTER_TTS_MODEL,
   OPENROUTER_TTS_DEFAULT_VOICE,
 } from './persona';
+import { getProviderHttpEndpoint } from './settingsStore';
 
 let isSpeakingActive = false;
 let currentUtterance: SpeechSynthesisUtterance | null = null;
@@ -463,8 +463,11 @@ async function fetchOpenRouterChunkWav(
   signal: AbortSignal,
 ): Promise<{ ok: boolean; wavBlob?: Blob; error?: string; latencyMs: number; bytes: number }> {
   const startTime = Date.now();
+  const baseHttp = getProviderHttpEndpoint('openrouter').replace(/\/+$/, '');
+  const resolvedEndpoint = `${baseHttp}/audio/speech`;
+  addDebugLog('TTS:OpenRouter', `POST ${resolvedEndpoint} (model=${OPENROUTER_TTS_MODEL})`);
   try {
-    const res = await fetch(OPENROUTER_TTS_ENDPOINT, {
+    const res = await fetch(resolvedEndpoint, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${apiKey}`,
@@ -483,9 +486,12 @@ async function fetchOpenRouterChunkWav(
     const latencyMs = Date.now() - startTime;
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
+      const statusMsg = res.status === 401
+        ? `Invalid or unrecognized API key for OpenRouter (HTTP 401)`
+        : `HTTP ${res.status}: ${errText.slice(0, 100)}`;
       return {
         ok: false,
-        error: `HTTP ${res.status}: ${errText.slice(0, 100)}`,
+        error: statusMsg,
         latencyMs,
         bytes: 0,
       };

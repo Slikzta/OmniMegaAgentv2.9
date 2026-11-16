@@ -7,7 +7,7 @@ import { auth, db, useSafeAuthState } from '../lib/firebase';
 import { collection, addDoc } from 'firebase/firestore';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
-import { DEFAULT_LIVE_WEBSOCKET_URL, isGeminiLiveModel } from '../lib/gemini';
+import { isGeminiLiveModel } from '../lib/gemini';
 import {
   logQuotaOrRateLimitError,
   doesModelSupportFunctionCalling,
@@ -114,12 +114,15 @@ import {
   type OpenRouterModelDescriptor,
 } from '../lib/openRouterLive';
 import {
-  useUnifiedSettings,
-  getUnifiedSettings,
-  updateUnifiedSettings,
+  useSettings,
+  updateSettings,
+  getProviderApiKey,
+  getProviderWsEndpoint,
+  DEFAULT_LIVE_GEMINI_WS_URL,
   formatShortModelDisplayName,
-  STORAGE_KEY_UNIFIED_SETTINGS,
+  STORAGE_KEY_SETTINGS_V3,
 } from '../lib/settingsStore';
+import type { SettingsSectionId } from './Settings';
 import {
   speakLiveSentenceWithConfiguredProvider,
   stopSpeaking as stopTtsServiceSpeaking,
@@ -336,7 +339,7 @@ export { formatDebugLogs, type DebugLogEvent };
 
 export interface LiveVoiceProps {
   autoStartTrigger?: number;
-  onOpenSettings?: (section?: 'live' | 'chat' | 'persona' | 'keys' | 'appearance' | 'integrations' | 'advanced') => void;
+  onOpenSettings?: (section?: SettingsSectionId, providerId?: string) => void;
 }
 
 export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoiceProps = {}) {
@@ -367,12 +370,13 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   const liveSessionResumptionHandleRef = useRef<string | null>(null);
   const isReconnectingFromGoAwayRef = useRef<boolean>(false);
   const liveSessionReconnectTimerRef = useRef<any>(null);
-  const unified = useUnifiedSettings();
+  const settings = useSettings();
   const [mode, setMode] = useState<'continuous' | 'push'>('continuous');
   const [isPushing, setIsPushing] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [liveAuth401Provider, setLiveAuth401Provider] = useState<string | null>(null);
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([]);
-  const liveProvider = unified.live.provider;
+  const liveProvider = settings.models.liveProvider;
   const [localVoiceStatus, setLocalVoiceStatus] = useState<LocalVoiceStatus>('idle');
   const [showLocalDownloadModal, setShowLocalDownloadModal] = useState(false);
   const localStateMachineRef = useRef<LocalVoiceTurnStateMachine | null>(null);
@@ -449,7 +453,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   const [companionIdentity, setCompanionIdentity] = useState<CompanionIdentity>(() => {
     return getActiveIdentity();
   });
-  const bargeInSensitivity = unified.live.bargeInSensitivity;
+  const bargeInSensitivity = settings.live.bargeInSensitivity;
   const [selectedVoice, setSelectedVoice] = useState<LiveVoiceName>(() => {
     const liveCfg = getLiveVoiceConfig();
     if (SUPPORTED_LIVE_VOICES.includes(liveCfg.voiceId as LiveVoiceName)) {
@@ -467,7 +471,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
   const [videoFpsStats, setVideoFpsStats] = useState<string>('');
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
-  const audioOutputMode = unified.live.audioOutputMode;
+  const audioOutputMode = settings.live.audioOutputMode;
   const audioOutputModeRef = useRef<AudioOutputMode>(audioOutputMode);
   useEffect(() => {
     audioOutputModeRef.current = audioOutputMode;
@@ -475,7 +479,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
 
   useEffect(() => {
     detectConnectedHeadphones().then((detected) => {
-      if (detected && typeof localStorage !== 'undefined' && !localStorage.getItem(STORAGE_KEY_UNIFIED_SETTINGS)) {
+      if (detected && typeof localStorage !== 'undefined' && !localStorage.getItem(STORAGE_KEY_SETTINGS_V3)) {
         setAudioOutputMode('headphones');
         audioOutputModeRef.current = 'headphones';
       }
@@ -528,14 +532,18 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef<boolean>(true);
 
-  const voiceModel = unified.live.geminiModel || 'gemini-3.8-live';
-  const customVoiceModel = unified.live.geminiCustomModel || '';
-  const thinkingLevel = unified.live.thinkingLevel;
+  const voiceModel = settings.models.liveProvider === 'gemini'
+    ? settings.models.liveModel || 'gemini-3.8-live'
+    : 'gemini-3.8-live';
+  const customVoiceModel = settings.models.liveProvider === 'gemini'
+    ? settings.models.liveCustomModelSlug || ''
+    : '';
+  const thinkingLevel = settings.live.thinkingLevel;
   const thinkingLevelRef = useRef<ThinkingLevel>(thinkingLevel);
   useEffect(() => {
     thinkingLevelRef.current = thinkingLevel;
   }, [thinkingLevel]);
-  const liveWsEndpoint = unified.live.geminiWsUrl || DEFAULT_LIVE_WEBSOCKET_URL;
+  const liveWsEndpoint = settings.providers.gemini.wsEndpoint || DEFAULT_LIVE_GEMINI_WS_URL;
   // Persistent In-Memory Debug Logs (survives tab switching, capped at 2000 entries)
   const debugLogs = useDebugLogs();
   const [contentMode] = useContentMode();
@@ -1932,9 +1940,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
     if (!targetModel) {
       throw new Error('Live model identifier must be specified before connecting.');
     }
-    const baseEndpoint = (liveWsEndpoint && liveWsEndpoint.trim())
-      ? liveWsEndpoint.trim()
-      : DEFAULT_LIVE_WEBSOCKET_URL;
+    const baseEndpoint = getProviderWsEndpoint('gemini');
     const currentFingerprint = getLiveVoiceConfigFingerprint(targetModel, baseEndpoint);
 
     // If configuration changed (e.g. content mode, thinking level, or persona was switched), close cached connection
@@ -1964,10 +1970,10 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
 
     const connectPromise = new Promise<any>((resolve, reject) => {
       try {
-        const keys = getNativeStoredKeys();
-        const apiKey = (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : '') || keys.gemini || '';
+        const apiKey = getProviderApiKey('gemini');
         if (!apiKey) {
-          throw new Error("Gemini API key is required for Live Voice. Please configure your key in Settings.");
+          setLiveAuth401Provider('gemini');
+          throw new Error("Invalid or unrecognized API key for Google Gemini. Please configure your Gemini key in Settings.");
         }
 
         const formattedModel = targetModel.startsWith('models/') ? targetModel : `models/${targetModel}`;
@@ -2640,6 +2646,9 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
               console.error("[LiveWS] Server error:", errMsg);
               liveWsReadyRef.current = false;
               isRespondingRef.current = false;
+              if (/api_key_invalid|api key|401|unauthenticated|permission_denied/i.test(errMsg)) {
+                setLiveAuth401Provider('gemini');
+              }
               toast.error(`Gemini Live: ${errMsg}`);
               setConnectionError(`Gemini Live: ${errMsg}`);
               if (!setupResolved) {
@@ -2945,13 +2954,15 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
     peakRms20Ref.current = 0;
     setIsConnecting(true);
     setConnectionError(null);
+    setLiveAuth401Provider(null);
 
     try {
       if (liveProvider === 'openrouter') {
-        const apiKey = getOpenRouterApiKey();
+        const apiKey = getProviderApiKey('openrouter') || getOpenRouterApiKey();
         if (!apiKey) {
-          const msg = 'OpenRouter API key is missing. Paste your OpenRouter key in Settings -> Voice & TTS or Providers.';
+          const msg = 'Invalid or unrecognized API key for OpenRouter. Add your OpenRouter key in Settings -> Providers.';
           addDebugLog('OpenRouterLive:Error', msg);
+          setLiveAuth401Provider('openrouter');
           setConnectionError(msg);
           setIsConnecting(false);
           toast.error(msg);
@@ -3222,6 +3233,14 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             addDebugLog('OpenRouterLive:TurnError', `[Turn #${turnId}] ${realErr}`);
             void plugin.setSpeakingState({ speaking: false, thinking: false, turnId }).catch(() => {});
             stateMachine.completeAssistantTurn(turnId);
+            if (
+              turnRes.status === 401 ||
+              turnRes.auth401Provider ||
+              realErr.includes('(401)') ||
+              realErr.toLowerCase().includes('invalid or unrecognized api key')
+            ) {
+              setLiveAuth401Provider(turnRes.auth401Provider || 'openrouter');
+            }
             setOpenRouterModelError(realErr);
             setConnectionError(realErr);
             setLocalVoiceStatus('error');
@@ -5520,11 +5539,28 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             </div>
           )}
 
-          {(connectionError || openRouterModelError) && (
+          {(connectionError || openRouterModelError || liveAuth401Provider) && (
             <div className="p-3 bg-red-950/75 border border-red-500/45 rounded-2xl text-red-200 text-xs flex flex-wrap items-center gap-2 shadow-lg">
               <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
-              <p className="flex-1 text-xs leading-snug text-left">{openRouterModelError || connectionError}</p>
-              {liveProvider === 'openrouter' && (
+              <p className="flex-1 text-xs leading-snug text-left">
+                {liveAuth401Provider
+                  ? `Invalid or unrecognized API key for ${
+                      liveAuth401Provider === 'openrouter' ? 'OpenRouter' : 'Google Gemini'
+                    }`
+                  : openRouterModelError || connectionError}
+              </p>
+              {liveAuth401Provider && onOpenSettings && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid="live-auth-401-settings-btn"
+                  onClick={() => onOpenSettings('providers', liveAuth401Provider)}
+                  className="min-h-[40px] px-3 text-[11px] border-red-400/60 bg-red-500/20 text-red-100 hover:bg-red-500/35"
+                >
+                  Fix Key in Settings
+                </Button>
+              )}
+              {liveProvider === 'openrouter' && !liveAuth401Provider && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -5533,6 +5569,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                     fallbackToOpenRouterPaidDefault();
                     setOpenRouterModelError(null);
                     setConnectionError(null);
+                    setLiveAuth401Provider(null);
                     toast.success(`Switched to paid default: ${OPENROUTER_DEFAULT_PAID_MODEL}`);
                   }}
                   className="min-h-[40px] px-3 text-[11px] border-amber-500/50 text-amber-200 hover:bg-amber-950/50"
@@ -5567,9 +5604,9 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           <button
             type="button"
             data-testid="live-active-model-chip"
-            onClick={() => onOpenSettings?.('live')}
-            title="Active Live Voice engine & model — tap to edit in Settings"
-            className="min-h-[34px] max-w-[280px] px-3 py-1 rounded-full bg-[#101620]/90 border border-[#C8CDD3]/20 hover:border-cyan-400/50 text-[11px] font-medium text-[#C8CDD3] hover:text-white inline-flex items-center gap-1.5 transition-colors"
+            onClick={() => onOpenSettings?.('models')}
+            title="Active Live Voice engine & model — Change in Settings"
+            className="min-h-[34px] max-w-[320px] px-3 py-1 rounded-full bg-[#101620]/90 border border-[#C8CDD3]/20 hover:border-cyan-400/50 text-[11px] font-medium text-[#C8CDD3] hover:text-white inline-flex items-center gap-1.5 transition-colors"
           >
             <span
               className="w-1.5 h-1.5 rounded-full shrink-0"
@@ -5582,8 +5619,11 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                       resolveEffectiveOpenRouterModel(openRouterSettings, openRouterFreeModels, contentMode)
                   )}`
                 : liveProvider === 'local'
-                  ? `On-Phone Local · ${unified.live.local.llmPreset.toUpperCase()}`
+                  ? `On-Phone Local · ${settings.live.local.llmPreset.toUpperCase()}`
                   : `Gemini Live · ${formatShortModelDisplayName(customVoiceModel.trim() || voiceModel)}`}
+            </span>
+            <span className="text-[10px] shrink-0 underline ml-0.5" style={{ color: accentHex }}>
+              Change in Settings
             </span>
           </button>
         </div>
@@ -6116,7 +6156,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                     type="button"
                     onClick={() => {
                       setIsLiveDrawerOpen(false);
-                      onOpenSettings?.('live');
+                      onOpenSettings?.('models');
                     }}
                     className="w-full min-h-[48px] px-3 py-2 rounded-xl bg-[#0A0E14] border border-[#C8CDD3]/20 hover:border-cyan-400/40 text-left flex items-center justify-between gap-2 transition-colors"
                   >
@@ -6137,13 +6177,13 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                                 resolveEffectiveOpenRouterModel(openRouterSettings, openRouterFreeModels, contentMode)
                               )
                             : liveProvider === 'local'
-                              ? `Local (${unified.live.local.llmPreset.toUpperCase()})`
+                              ? `Local (${settings.live.local.llmPreset.toUpperCase()})`
                               : formatShortModelDisplayName(customVoiceModel.trim() || voiceModel)}
                         </span>
                       </div>
                     </div>
-                    <span className="text-[10px] font-semibold shrink-0" style={{ color: accentHex }}>
-                      Edit in Settings
+                    <span className="text-[10px] font-semibold shrink-0 underline" style={{ color: accentHex }}>
+                      Change in Settings
                     </span>
                   </button>
 
@@ -6191,7 +6231,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                           key={sens}
                           type="button"
                           onClick={() => {
-                            updateUnifiedSettings((draft) => {
+                            updateSettings((draft) => {
                               draft.live.bargeInSensitivity = sens;
                               return draft;
                             });
@@ -6217,7 +6257,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                     data-testid="live-open-full-settings"
                     onClick={() => {
                       setIsLiveDrawerOpen(false);
-                      onOpenSettings('live');
+                      onOpenSettings('models');
                     }}
                     className="w-full min-h-[48px] rounded-xl border border-[#C8CDD3]/20 bg-[#101620] hover:bg-white/5 text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
                     style={{ color: accentHex }}

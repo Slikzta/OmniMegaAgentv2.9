@@ -7,9 +7,11 @@ import {
 } from '../lib/emailTools';
 import { STORAGE_KEY_DEVICE_CAPABILITIES } from '../lib/deviceControl';
 import {
-  getUnifiedSettings,
-  updateUnifiedSettings,
-  hydrateUnifiedSettingsFromNative,
+  DEFAULT_OPENROUTER_PAID_MODEL,
+  getProviderHttpEndpoint,
+  getSettings,
+  updateSettings,
+  hydrateSettingsFromNative,
 } from '../lib/settingsStore';
 
 export { syncNonSecretStateToNative };
@@ -428,7 +430,8 @@ export async function probeModelFunctionCallingFromApi(
   if (!clean || !apiKey) return doesModelSupportFunctionCalling(clean);
 
   try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(clean)}?key=${encodeURIComponent(apiKey)}`;
+    const baseHttp = getProviderHttpEndpoint('gemini').replace(/\/+$/, '');
+    const url = `${baseHttp}/models/${encodeURIComponent(clean)}?key=${encodeURIComponent(apiKey)}`;
     const res = await fetchImpl(url);
     if (res.ok) {
       const data = await res.json();
@@ -488,7 +491,11 @@ function canUseStorage(): boolean {
 }
 
 export function getStoredTextModel(): string {
-  const saved = stripModelsPrefix(getUnifiedSettings().chat.providers.gemini?.selectedModel);
+  const settings = getSettings();
+  const saved =
+    settings.models.chatProvider === 'gemini'
+      ? stripModelsPrefix(settings.models.chatText)
+      : stripModelsPrefix(settings.chatProviders.gemini?.selectedModel);
   if (saved && !isLiveModelId(saved)) {
     return saved;
   }
@@ -497,31 +504,25 @@ export function getStoredTextModel(): string {
 
 export function setStoredTextModel(model: string): void {
   const clean = stripModelsPrefix(model) || DEFAULT_TEXT_MODEL;
-  updateUnifiedSettings((draft) => {
-    if (!draft.chat.providers.gemini) {
-      draft.chat.providers.gemini = { selectedModel: clean, customModel: '', baseUrl: '' };
-    } else {
-      draft.chat.providers.gemini.selectedModel = clean;
+  updateSettings((draft) => {
+    draft.chatProviders.gemini.selectedModel = clean;
+    if (draft.models.chatProvider === 'gemini') {
+      draft.models.chatText = draft.chatProviders.gemini.customModel?.trim() || clean;
     }
     return draft;
   });
 }
 
 export function getStoredTextCustomModel(): string {
-  return stripModelsPrefix(getUnifiedSettings().chat.providers.gemini?.customModel);
+  return stripModelsPrefix(getSettings().chatProviders.gemini?.customModel);
 }
 
 export function setStoredTextCustomModel(customModel: string): void {
   const clean = stripModelsPrefix(customModel);
-  updateUnifiedSettings((draft) => {
-    if (!draft.chat.providers.gemini) {
-      draft.chat.providers.gemini = {
-        selectedModel: DEFAULT_TEXT_MODEL,
-        customModel: clean,
-        baseUrl: '',
-      };
-    } else {
-      draft.chat.providers.gemini.customModel = clean;
+  updateSettings((draft) => {
+    draft.chatProviders.gemini.customModel = clean;
+    if (draft.models.chatProvider === 'gemini') {
+      draft.models.chatText = clean || draft.chatProviders.gemini.selectedModel || DEFAULT_TEXT_MODEL;
     }
     return draft;
   });
@@ -542,7 +543,8 @@ export function getEffectiveTextModel(selectedDropdownModel?: string | null, cus
 }
 
 export function getStoredLiveModel(): string {
-  const saved = stripModelsPrefix(getUnifiedSettings().live.geminiModel);
+  const settings = getSettings();
+  const saved = stripModelsPrefix(settings.models.liveModel);
   if (saved && isLiveModelId(saved)) {
     return saved;
   }
@@ -552,8 +554,8 @@ export function getStoredLiveModel(): string {
 export function setStoredLiveModel(model: string): void {
   const clean = stripModelsPrefix(model);
   const next = clean && isLiveModelId(clean) ? clean : DEFAULT_LIVE_MODEL;
-  updateUnifiedSettings((draft) => {
-    draft.live.geminiModel = next;
+  updateSettings((draft) => {
+    draft.models.liveModel = next;
     return draft;
   });
   if (typeof window !== 'undefined') {
@@ -562,13 +564,15 @@ export function setStoredLiveModel(model: string): void {
 }
 
 export function getStoredLiveCustomModel(): string {
-  return stripModelsPrefix(getUnifiedSettings().live.geminiCustomModel);
+  const settings = getSettings();
+  if (settings.models.liveProvider === 'openrouter') return '';
+  return stripModelsPrefix(settings.models.liveCustomModelSlug);
 }
 
 export function setStoredLiveCustomModel(customModel: string): void {
   const clean = stripModelsPrefix(customModel);
-  updateUnifiedSettings((draft) => {
-    draft.live.geminiCustomModel = clean;
+  updateSettings((draft) => {
+    draft.models.liveCustomModelSlug = clean;
     return draft;
   });
   if (typeof window !== 'undefined') {
@@ -595,13 +599,13 @@ export function getEffectiveLiveModel(selectedDropdownModel?: string | null, cus
 }
 
 /**
- * Hydrates non-secret persistent state (unified settings, connected email account metadata,
+ * Hydrates non-secret persistent state (v3 settings, connected email account metadata,
  * tool enabled states) from Android SharedPreferences on launch so state survives
  * app close and Android Force Stop.
  */
 export async function hydratePersistentStateFromNative(): Promise<void> {
   if (!canUseStorage()) return;
-  await hydrateUnifiedSettingsFromNative();
+  await hydrateSettingsFromNative();
   const keys = [
     STORAGE_KEY_DEVICE_CAPABILITIES,
     EMAIL_ACCOUNTS_META_STORAGE_KEY,

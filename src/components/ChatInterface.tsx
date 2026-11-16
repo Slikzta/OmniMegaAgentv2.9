@@ -12,6 +12,7 @@ import {
   generateMediaImage,
   generateMediaVideo,
   useActiveProviderConfig,
+  saveProviderConfig,
   getResponseSpeed,
   setResponseSpeed,
   doesModelSupportResponseSpeed,
@@ -24,7 +25,12 @@ import {
   type ResponseSpeedLevel,
 } from '../lib/providers';
 import { OPENROUTER_DEFAULT_PAID_MODEL } from '../lib/openRouterLive';
-import { formatShortModelDisplayName } from '../lib/settingsStore';
+import {
+  DEFAULT_OPENROUTER_PAID_MODEL,
+  formatShortModelDisplayName,
+  useSettings,
+} from '../lib/settingsStore';
+import type { SettingsSectionId } from './Settings';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
@@ -425,12 +431,10 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
 
 import { useUI } from '../contexts/UIContext';
 
-export type SettingsSectionId = 'live' | 'chat' | 'persona' | 'keys' | 'appearance' | 'integrations' | 'advanced';
-
 export default function ChatInterface({
   onOpenSettings,
 }: {
-  onOpenSettings?: (section?: SettingsSectionId) => void;
+  onOpenSettings?: (section?: SettingsSectionId, providerId?: string) => void;
 } = {}) {
   const { accentHex, accentRgb } = useActiveIdentityAccent();
   const [user] = useSafeAuthState();
@@ -538,36 +542,49 @@ export default function ChatInterface({
     }
   };
   
-  // Single Source of Truth Provider and Model Store (Synchronized with Settings)
+  // Single Source of Truth Provider and Model Store (Synchronized with Settings v3)
+  const settings = useSettings();
   const {
-    activeProvider,
+    activeProvider: storeActiveProvider,
     selectedModel: activeProviderModel,
     providerMeta: activeProviderMeta,
     setProvider: setActiveChatProvider,
   } = useActiveProviderConfig();
+  const activeProvider = settings.models.chatProvider || storeActiveProvider || 'gemini';
 
   const [lastAnsweredModel, setLastAnsweredModel] = useState<string | null>(null);
   const [geminiQuotaExhausted, setGeminiQuotaExhausted] = useState<boolean>(false);
+  const [chatAuth401Provider, setChatAuth401Provider] = useState<string | null>(null);
+  const [chatOpenRouterError, setChatOpenRouterError] = useState<string | null>(null);
 
   // Sierra Content Mode State (Unified Settings Store: SFW vs. Mature / Adult 18+)
   const [contentMode] = useContentMode();
 
   const selectedModelId = React.useMemo(() => {
+    const exactModel = settings.models.chatText?.trim();
     if (activeProvider === 'openrouter') {
+      if (exactModel && !isGeminiLiveModel(exactModel)) {
+        return exactModel;
+      }
       return activeProviderModel && !isGeminiLiveModel(activeProviderModel)
         ? activeProviderModel.trim()
-        : OPENROUTER_DEFAULT_PAID_MODEL;
+        : DEFAULT_OPENROUTER_PAID_MODEL;
+    }
+    if (exactModel && !isGeminiLiveModel(exactModel)) {
+      return exactModel;
     }
     if (!activeProviderModel || isGeminiLiveModel(activeProviderModel)) {
       return MODELS.CHAT_FLASH;
     }
     return activeProviderModel;
-  }, [activeProvider, activeProviderModel]);
+  }, [activeProvider, settings.models.chatText, activeProviderModel]);
 
   useEffect(() => {
     setLastAnsweredModel(null);
     setGeminiQuotaExhausted(false);
-  }, [activeProvider, activeProviderModel]);
+    setChatAuth401Provider(null);
+    setChatOpenRouterError(null);
+  }, [activeProvider, selectedModelId]);
 
   const [sessions, setSessions] = useState<{ id: string; title: string; timestamp: any }[]>([]);
 
@@ -1204,6 +1221,8 @@ export default function ChatInterface({
       const effectiveInstruction = buildSierraSystemInstruction(selectedPersonaId, contentMode, customDirectives, undefined, companionIdentity, chatVoiceCfg.accent, chatVoiceCfg.tone);
       const effectiveChatModel = selectedModelId;
       setGeminiQuotaExhausted(false);
+      setChatAuth401Provider(null);
+      setChatOpenRouterError(null);
       let fullContent = "";
       setStreamingContent("");
       setStreamingMetadata(null);
@@ -1261,6 +1280,9 @@ export default function ChatInterface({
               }
               if (metadata?.geminiQuotaExhausted) {
                 setGeminiQuotaExhausted(true);
+              }
+              if (metadata?.auth401Provider) {
+                setChatAuth401Provider(String(metadata.auth401Provider));
               }
               if (metadata?.ollamaFallbackNotice) {
                 toast.warning(metadata.ollamaFallbackNotice, { duration: 6000 });
@@ -1343,6 +1365,16 @@ export default function ChatInterface({
       addDebugLog('Chat:Error', `[Chat] Provider=${activeProvider} Model=${errModel} Error: ${errMsg}`);
       if (isGemini429) {
         setGeminiQuotaExhausted(true);
+      }
+      const is401 =
+        (error as any)?.status === 401 ||
+        Boolean((error as any)?.auth401Provider) ||
+        rawErrMsg.toLowerCase().includes('invalid or unrecognized api key') ||
+        rawErrMsg.includes('(401)');
+      if (is401) {
+        setChatAuth401Provider((error as any)?.auth401Provider || activeProvider);
+      } else if (activeProvider === 'openrouter') {
+        setChatOpenRouterError(errMsg);
       }
       toast.error(errMsg);
     } finally {
@@ -1627,13 +1659,13 @@ export default function ChatInterface({
               )}
             </div>
 
-            {/* Read-Only Active Provider + Model Chip (taps open Settings -> Chat) */}
+            {/* Read-Only Active Provider + Model Label (Change in Settings) */}
             <button
               type="button"
               data-testid="chat-active-model-chip"
-              onClick={() => onOpenSettings?.('chat')}
-              title="Active Chat provider & model — tap to change in Settings"
-              className="min-h-[40px] max-w-[165px] sm:max-w-[230px] px-2.5 py-1 rounded-full bg-[#101620] border border-[#C8CDD3]/20 hover:border-cyan-400/50 text-[11px] font-medium text-[#C8CDD3] hover:text-white flex items-center gap-1.5 shrink-0 transition-colors"
+              onClick={() => onOpenSettings?.('models')}
+              title="Active Chat provider & model — Change in Settings"
+              className="min-h-[40px] max-w-[205px] sm:max-w-[270px] px-2.5 py-1 rounded-full bg-[#101620] border border-[#C8CDD3]/20 hover:border-cyan-400/50 text-[11px] font-medium text-[#C8CDD3] hover:text-white flex items-center gap-1.5 shrink-0 transition-colors"
             >
               <span
                 className="w-2 h-2 rounded-full shrink-0"
@@ -1644,6 +1676,9 @@ export default function ChatInterface({
                 <span className="font-mono text-white">
                   {formatShortModelDisplayName(lastAnsweredModel || selectedModelId)}
                 </span>
+              </span>
+              <span className="text-[10px] shrink-0 underline ml-0.5" style={{ color: accentHex }}>
+                Change in Settings
               </span>
             </button>
 
@@ -1698,7 +1733,7 @@ export default function ChatInterface({
                         type="button"
                         onClick={() => {
                           setIsTopMenuOpen(false);
-                          onOpenSettings?.('chat');
+                          onOpenSettings?.('models');
                         }}
                         className="w-full min-h-[48px] px-3 py-2 rounded-xl bg-[#101620] border border-[#C8CDD3]/20 hover:border-cyan-400/40 text-left flex items-center justify-between gap-2 transition-colors"
                       >
@@ -1713,8 +1748,8 @@ export default function ChatInterface({
                             </span>
                           </div>
                         </div>
-                        <span className="text-[10px] font-semibold shrink-0" style={{ color: accentHex }}>
-                          Edit in Settings
+                        <span className="text-[10px] font-semibold shrink-0 underline" style={{ color: accentHex }}>
+                          Change in Settings
                         </span>
                       </button>
 
@@ -1904,7 +1939,7 @@ export default function ChatInterface({
                           data-testid="chat-open-full-settings"
                           onClick={() => {
                             setIsTopMenuOpen(false);
-                            onOpenSettings('chat');
+                            onOpenSettings('models');
                           }}
                           className="w-full min-h-[48px] px-3 rounded-xl bg-[#101620] border border-[#C8CDD3]/20 hover:bg-white/5 text-xs font-semibold flex items-center justify-center gap-2"
                           style={{ color: accentHex }}
@@ -1919,6 +1954,54 @@ export default function ChatInterface({
               )}
             </div>
           </div>
+
+          {/* HTTP 401 Invalid API Key Banner (Direct jump to failing provider card) */}
+          {chatAuth401Provider && (
+            <div
+              data-testid="chat-auth-401-banner"
+              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-red-950/60 border border-red-500/45 text-red-200 text-xs"
+            >
+              <span className="font-semibold">
+                Invalid or unrecognized API key for {PROVIDER_METADATA[chatAuth401Provider]?.name || chatAuth401Provider}
+              </span>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  data-testid="chat-auth-401-settings-btn"
+                  onClick={() => onOpenSettings('providers', chatAuth401Provider)}
+                  className="min-h-[40px] px-3 py-1 rounded-lg bg-red-500/25 hover:bg-red-500/40 border border-red-400/50 text-red-100 text-[11px] font-bold transition-colors"
+                >
+                  Fix Key in Settings
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* OpenRouter Model Error Banner (Explicit User-Initiated Paid Default Fallback Only) */}
+          {chatOpenRouterError && !chatAuth401Provider && activeProvider === 'openrouter' && (
+            <div
+              data-testid="chat-openrouter-error-banner"
+              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-950/50 border border-amber-500/45 text-amber-200 text-xs"
+            >
+              <span className="font-medium truncate max-w-[360px]">{chatOpenRouterError}</span>
+              <button
+                type="button"
+                data-testid="chat-use-paid-default-btn"
+                onClick={() => {
+                  void saveProviderConfig({
+                    activeProvider: 'openrouter',
+                    providerId: 'openrouter',
+                    model: OPENROUTER_DEFAULT_PAID_MODEL,
+                  });
+                  setChatOpenRouterError(null);
+                  toast.success(`Switched to paid default: ${OPENROUTER_DEFAULT_PAID_MODEL}`);
+                }}
+                className="min-h-[40px] px-3 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/50 text-amber-100 text-[11px] font-bold transition-colors"
+              >
+                Use Paid Default
+              </button>
+            </div>
+          )}
 
           {/* Gemini 429 Quota Exhausted Banner with One-Tap Switch to OpenRouter */}
           {geminiQuotaExhausted && (

@@ -35,7 +35,8 @@ export default function App() {
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const [createInitialMode, setCreateInitialMode] = useState<'image' | 'video'>('image');
-  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('keys');
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('providers');
+  const [settingsFocusProvider, setSettingsFocusProvider] = useState<string | undefined>(undefined);
   const [liveAutoStartTrigger, setLiveAutoStartTrigger] = useState(0);
   const [bgLiveStatus, setBgLiveStatus] = useState(() => getBackgroundLiveSessionStatus());
 
@@ -54,11 +55,12 @@ export default function App() {
     }
   }, []);
 
-  const handleOpenSettings = useCallback((section?: SettingsSectionId) => {
+  const handleOpenSettings = useCallback((section?: SettingsSectionId, providerId?: string) => {
     if (section) {
       setSettingsSection(section);
     }
-    commitTabChange('settings', `open_settings:${section || 'default'}`);
+    setSettingsFocusProvider(providerId);
+    commitTabChange('settings', `open_settings:${section || 'default'}${providerId ? `:${providerId}` : ''}`);
   }, [commitTabChange]);
 
   const handleNavigateTab = useCallback((tab: string) => {
@@ -73,7 +75,8 @@ export default function App() {
       return;
     }
     if (tab === 'integrations') {
-      setSettingsSection('integrations');
+      setSettingsSection('backup');
+      setSettingsFocusProvider(undefined);
       commitTabChange('settings', 'navigate:integrations');
       return;
     }
@@ -165,7 +168,11 @@ export default function App() {
       case 'home':
         return <HomeView onNavigateTab={handleNavigateTab} />;
       case 'chat':
-        return <ChatInterface onOpenSettings={(sec) => handleOpenSettings(sec || 'chat')} />;
+        return (
+          <ChatInterface
+            onOpenSettings={(sec, provId) => handleOpenSettings(sec || 'models', provId)}
+          />
+        );
       case 'create':
       case 'image':
       case 'video':
@@ -173,7 +180,7 @@ export default function App() {
       case 'integrations':
         return (
           <SettingsView
-            initialSection="integrations"
+            initialSection="backup"
             onNavigateToChat={handleNavigateToChat}
           />
         );
@@ -181,6 +188,7 @@ export default function App() {
         return (
           <SettingsView
             initialSection={settingsSection}
+            initialProviderId={settingsFocusProvider}
             onNavigateToChat={handleNavigateToChat}
           />
         );
@@ -204,7 +212,7 @@ export default function App() {
               >
                 <LiveVoice
                   autoStartTrigger={liveAutoStartTrigger}
-                  onOpenSettings={(sec) => handleOpenSettings(sec || 'live')}
+                  onOpenSettings={(sec, provId) => handleOpenSettings(sec || 'models', provId)}
                 />
               </div>
             )}

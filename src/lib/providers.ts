@@ -13,8 +13,6 @@ import {
 } from './persona';
 import { addDebugLog } from './debugLogStore';
 import {
-  OPENROUTER_DEFAULT_PAID_MODEL,
-  OPENROUTER_CHAT_COMPLETIONS_ENDPOINT,
   parseOpenRouterErrorResponse,
   formatOpenRouterFreeModelLabel,
 } from './openRouterLive';
@@ -32,12 +30,43 @@ import {
 } from '../config/models';
 import { getAllSierraFunctionDeclarations, executeSierraToolCall } from './toolRouter';
 import {
-  getUnifiedSettings,
-  updateUnifiedSettings,
-  subscribeUnifiedSettings,
-  migrateLegacySettingsIntoUnifiedStore,
-  DEFAULT_UNIFIED_PROVIDERS,
+  DEFAULT_CHAT_MODELS_BY_PROVIDER,
+  DEFAULT_OPENROUTER_PAID_MODEL,
+  DEFAULT_OPENROUTER_PAID_MODEL as OPENROUTER_DEFAULT_PAID_MODEL,
+  DEFAULT_PROVIDER_ENDPOINTS,
+  getProviderApiKey,
+  getProviderHttpEndpoint,
+  getProviderWsEndpoint,
+  getSettings,
+  migrateOnceToV3,
+  normalizeProviderId,
+  resolveProviderKeyWithSource,
+  subscribeSettings,
+  trimAndNormalizeApiKey,
+  updateSettings,
+  validateHttpEndpoint,
+  validateWsEndpoint,
+  type ProviderId as StoreProviderId,
 } from './settingsStore';
+
+function formatProvider401Error(providerId: string, rawDetail?: string): string {
+  const name = PROVIDER_METADATA[providerId]?.name || providerId;
+  const suffix = rawDetail ? ` (${rawDetail.slice(0, 140)})` : '';
+  return `Invalid or unrecognized API key for ${name}${suffix}`;
+}
+
+function createProviderHttpError(
+  message: string,
+  status: number,
+  auth401Provider?: string
+): Error & { status: number; auth401Provider?: string } {
+  const err = new Error(message) as Error & { status: number; auth401Provider?: string };
+  err.status = status;
+  if (auth401Provider) {
+    err.auth401Provider = auth401Provider;
+  }
+  return err;
+}
 
 export type ProviderId = 'gemini' | 'openrouter' | 'openai' | 'anthropic' | 'custom' | 'ollama';
 
@@ -97,13 +126,13 @@ export type ResponseSpeedLevel = 'low' | 'medium' | 'high';
 export const STORAGE_KEY_RESPONSE_SPEED = 'sierra_response_speed';
 
 export function getResponseSpeed(): ResponseSpeedLevel {
-  return getUnifiedSettings().responseSpeed;
+  return getSettings().responseSpeed;
 }
 
 export function setResponseSpeed(level: ResponseSpeedLevel): ResponseSpeedLevel {
   const safeLevel: ResponseSpeedLevel =
     level === 'low' || level === 'medium' || level === 'high' ? level : 'medium';
-  updateUnifiedSettings((draft) => {
+  updateSettings((draft) => {
     draft.responseSpeed = safeLevel;
     return draft;
   });
@@ -243,6 +272,8 @@ export const PROVIDER_METADATA: Record<string, ProviderMeta> = {
       id: m.id,
       name: m.badge ? `${m.label} (${m.badge})` : m.label,
     })),
+    defaultUrl: DEFAULT_PROVIDER_ENDPOINTS.gemini.httpEndpoint,
+    urlPlaceholder: DEFAULT_PROVIDER_ENDPOINTS.gemini.httpEndpoint,
     needsKey: true,
   },
   openrouter: {
@@ -255,8 +286,8 @@ export const PROVIDER_METADATA: Record<string, ProviderMeta> = {
         name: 'Dolphin Mistral 24B Venice Edition (Paid Default ~$0.20/$0.90/M)',
       },
     ],
-    defaultUrl: 'https://openrouter.ai/api/v1',
-    urlPlaceholder: 'https://openrouter.ai/api/v1',
+    defaultUrl: DEFAULT_PROVIDER_ENDPOINTS.openrouter.httpEndpoint,
+    urlPlaceholder: DEFAULT_PROVIDER_ENDPOINTS.openrouter.httpEndpoint,
     needsKey: true,
   },
   openai: {
@@ -269,35 +300,9 @@ export const PROVIDER_METADATA: Record<string, ProviderMeta> = {
       { id: 'o1', name: 'o1 (Deep STEM Reasoning)' },
       { id: 'o3-mini', name: 'o3-mini (Next-Gen Reasoning)' },
     ],
-    defaultUrl: 'https://api.openai.com/v1',
-    urlPlaceholder: 'https://api.openai.com/v1',
+    defaultUrl: DEFAULT_PROVIDER_ENDPOINTS.openai.httpEndpoint,
+    urlPlaceholder: DEFAULT_PROVIDER_ENDPOINTS.openai.httpEndpoint,
     needsKey: true,
-  },
-  anthropic: {
-    name: 'Anthropic Claude',
-    badge: 'Claude 3.7 • Extended Thinking',
-    description: 'Nuanced conversational prose, human-like empathy, creative roleplay, and deep technical comprehension.',
-    models: [
-      { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet (Hybrid Reasoning)' },
-      { id: 'claude-3-5-sonnet-latest', name: 'Claude 3.5 Sonnet (Nuanced & Sharp)' },
-      { id: 'claude-3-5-haiku-latest', name: 'Claude 3.5 Haiku (Instant Pacing)' },
-    ],
-    defaultUrl: 'https://api.anthropic.com/v1',
-    urlPlaceholder: 'https://api.anthropic.com/v1',
-    needsKey: true,
-  },
-  custom: {
-    name: 'Custom OpenAI-Compatible',
-    badge: 'Groq • Together • DeepSeek • LocalAI',
-    description: 'Any OpenAI API compatible endpoint including Groq, Together AI, DeepSeek, vLLM, or OpenRouter.',
-    models: [
-      { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B Versatile' },
-      { id: 'deepseek-chat', name: 'DeepSeek Chat' },
-      { id: 'custom-model', name: 'Custom Model ID (Type below)' },
-    ],
-    defaultUrl: 'https://api.groq.com/openai/v1',
-    urlPlaceholder: 'https://api.groq.com/openai/v1',
-    needsKey: false,
   },
   ollama: {
     name: 'Ollama (Local / Remote)',
@@ -309,8 +314,45 @@ export const PROVIDER_METADATA: Record<string, ProviderMeta> = {
       { id: 'qwen2.5', name: 'Qwen 2.5' },
       { id: 'custom-ollama', name: 'Custom Ollama Model' },
     ],
-    defaultUrl: 'http://localhost:11434',
-    urlPlaceholder: 'http://localhost:11434',
+    defaultUrl: DEFAULT_PROVIDER_ENDPOINTS.ollama.httpEndpoint,
+    urlPlaceholder: DEFAULT_PROVIDER_ENDPOINTS.ollama.httpEndpoint,
+    needsKey: false,
+  },
+  local: {
+    name: 'On-Device Local',
+    badge: 'Offline • GGUF + Whisper',
+    description: 'Run local quantized GGUF models with Whisper STT and Piper/Android TTS completely offline.',
+    models: [
+      { id: 'llama3.2', name: 'Local GGUF (Default)' },
+    ],
+    defaultUrl: DEFAULT_PROVIDER_ENDPOINTS.local.httpEndpoint,
+    urlPlaceholder: '',
+    needsKey: false,
+  },
+  anthropic: {
+    name: 'Anthropic Claude',
+    badge: 'Claude 3.7 • Extended Thinking',
+    description: 'Nuanced conversational prose, human-like empathy, creative roleplay, and deep technical comprehension.',
+    models: [
+      { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet (Hybrid Reasoning)' },
+      { id: 'claude-3-5-sonnet-latest', name: 'Claude 3.5 Sonnet (Nuanced & Sharp)' },
+      { id: 'claude-3-5-haiku-latest', name: 'Claude 3.5 Haiku (Instant Pacing)' },
+    ],
+    defaultUrl: DEFAULT_PROVIDER_ENDPOINTS.anthropic.httpEndpoint,
+    urlPlaceholder: DEFAULT_PROVIDER_ENDPOINTS.anthropic.httpEndpoint,
+    needsKey: true,
+  },
+  custom: {
+    name: 'Custom OpenAI-Compatible',
+    badge: 'Groq • Together • DeepSeek • LocalAI',
+    description: 'Any OpenAI API compatible endpoint including Groq, Together AI, DeepSeek, vLLM, or OpenRouter.',
+    models: [
+      { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B Versatile' },
+      { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+      { id: 'custom-model', name: 'Custom Model ID (Type below)' },
+    ],
+    defaultUrl: DEFAULT_PROVIDER_ENDPOINTS.custom.httpEndpoint,
+    urlPlaceholder: DEFAULT_PROVIDER_ENDPOINTS.custom.httpEndpoint,
     needsKey: false,
   },
 };
@@ -351,32 +393,38 @@ export const STORAGE_KEY_EXPLICIT_CHAT_PROVIDER = 'sierra_explicit_chat_provider
  * `omni_unified_settings_v1` JSON store without losing API keys or choices.
  */
 export function migrateSettingsStorageSingleSourceOfTruth(): void {
-  migrateLegacySettingsIntoUnifiedStore();
+  migrateOnceToV3();
 }
 
 export function getNativeStoredKeys(): Record<string, string> {
-  const keys = getUnifiedSettings().keys;
+  const settings = getSettings();
   const result: Record<string, string> = {};
-  for (const [k, v] of Object.entries(keys)) {
-    if (typeof v === 'string' && v.trim()) {
-      result[k] = k === 'openrouter' ? normalizeOpenRouterApiKey(v) : v.trim();
+  for (const [k, v] of Object.entries(settings.providers)) {
+    const cleaned = trimAndNormalizeApiKey(v?.apiKey);
+    if (cleaned) {
+      result[k] = cleaned;
     }
   }
   return result;
 }
 
 function getDefaultProvidersMap(): Record<string, ProviderInfo> {
-  const unified = getUnifiedSettings();
-  const keys = getNativeStoredKeys();
-  const chatProviders = unified.chat.providers;
+  const settings = getSettings();
+  const chatProviders = settings.chatProviders;
+  const provs = settings.providers;
+  const isActive = (pid: StoreProviderId) => settings.models.chatProvider === pid;
+
   return {
     gemini: {
       id: 'gemini',
       name: 'Google Gemini',
-      selectedModel: chatProviders.gemini?.selectedModel || 'gemini-3.5-flash-lite',
+      selectedModel: isActive('gemini')
+        ? settings.models.chatText
+        : chatProviders.gemini?.selectedModel || DEFAULT_CHAT_MODELS_BY_PROVIDER.gemini.selectedModel,
       customModel: chatProviders.gemini?.customModel || undefined,
-      thinkingLevel: unified.live.thinkingLevel || chatProviders.gemini?.thinkingLevel || undefined,
-      hasKey: Boolean(keys.gemini),
+      baseUrl: provs.gemini.httpEndpoint || DEFAULT_PROVIDER_ENDPOINTS.gemini.httpEndpoint,
+      thinkingLevel: settings.live.thinkingLevel || chatProviders.gemini?.thinkingLevel || undefined,
+      hasKey: Boolean(trimAndNormalizeApiKey(provs.gemini.apiKey)),
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.gemini,
       capabilities: {
         text: true,
@@ -391,13 +439,14 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
     openrouter: {
       id: 'openrouter',
       name: 'OpenRouter',
-      selectedModel:
-        chatProviders.openrouter?.customModel?.trim() ||
-        chatProviders.openrouter?.selectedModel ||
-        OPENROUTER_DEFAULT_PAID_MODEL,
+      selectedModel: isActive('openrouter')
+        ? settings.models.chatText
+        : chatProviders.openrouter?.customModel?.trim() ||
+          chatProviders.openrouter?.selectedModel ||
+          OPENROUTER_DEFAULT_PAID_MODEL,
       customModel: chatProviders.openrouter?.customModel || undefined,
-      baseUrl: chatProviders.openrouter?.baseUrl || 'https://openrouter.ai/api/v1',
-      hasKey: Boolean(getOpenRouterApiKey() || keys.openrouter),
+      baseUrl: provs.openrouter.httpEndpoint || DEFAULT_PROVIDER_ENDPOINTS.openrouter.httpEndpoint,
+      hasKey: Boolean(trimAndNormalizeApiKey(provs.openrouter.apiKey)),
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.openrouter,
       capabilities: {
         text: true,
@@ -412,10 +461,12 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
     openai: {
       id: 'openai',
       name: 'OpenAI',
-      selectedModel: chatProviders.openai?.selectedModel || 'gpt-4o',
+      selectedModel: isActive('openai')
+        ? settings.models.chatText
+        : chatProviders.openai?.selectedModel || DEFAULT_CHAT_MODELS_BY_PROVIDER.openai.selectedModel,
       customModel: chatProviders.openai?.customModel || undefined,
-      baseUrl: chatProviders.openai?.baseUrl || 'https://api.openai.com/v1',
-      hasKey: Boolean(keys.openai),
+      baseUrl: provs.openai.httpEndpoint || DEFAULT_PROVIDER_ENDPOINTS.openai.httpEndpoint,
+      hasKey: Boolean(trimAndNormalizeApiKey(provs.openai.apiKey)),
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.openai,
       capabilities: {
         text: true,
@@ -430,10 +481,12 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
     anthropic: {
       id: 'anthropic',
       name: 'Anthropic Claude',
-      selectedModel: chatProviders.anthropic?.selectedModel || 'claude-3-7-sonnet-latest',
+      selectedModel: isActive('anthropic')
+        ? settings.models.chatText
+        : chatProviders.anthropic?.selectedModel || DEFAULT_CHAT_MODELS_BY_PROVIDER.anthropic.selectedModel,
       customModel: chatProviders.anthropic?.customModel || undefined,
-      baseUrl: chatProviders.anthropic?.baseUrl || 'https://api.anthropic.com/v1',
-      hasKey: Boolean(keys.anthropic),
+      baseUrl: provs.anthropic.httpEndpoint || DEFAULT_PROVIDER_ENDPOINTS.anthropic.httpEndpoint,
+      hasKey: Boolean(trimAndNormalizeApiKey(provs.anthropic.apiKey)),
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.anthropic,
       capabilities: {
         text: true,
@@ -448,10 +501,12 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
     custom: {
       id: 'custom',
       name: 'Custom OpenAI-Compatible',
-      selectedModel: chatProviders.custom?.selectedModel || 'llama-3.3-70b-versatile',
+      selectedModel: isActive('custom')
+        ? settings.models.chatText
+        : chatProviders.custom?.selectedModel || DEFAULT_CHAT_MODELS_BY_PROVIDER.custom.selectedModel,
       customModel: chatProviders.custom?.customModel || undefined,
-      baseUrl: chatProviders.custom?.baseUrl || 'https://api.groq.com/openai/v1',
-      hasKey: Boolean(keys.custom),
+      baseUrl: provs.custom.httpEndpoint || DEFAULT_PROVIDER_ENDPOINTS.custom.httpEndpoint,
+      hasKey: Boolean(trimAndNormalizeApiKey(provs.custom.apiKey)),
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.custom,
       capabilities: {
         text: true,
@@ -466,9 +521,11 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
     ollama: {
       id: 'ollama',
       name: 'Ollama (Local/Host)',
-      selectedModel: chatProviders.ollama?.selectedModel || 'llama3.2',
+      selectedModel: isActive('ollama')
+        ? settings.models.chatText
+        : chatProviders.ollama?.selectedModel || DEFAULT_CHAT_MODELS_BY_PROVIDER.ollama.selectedModel,
       customModel: chatProviders.ollama?.customModel || undefined,
-      baseUrl: chatProviders.ollama?.baseUrl || 'http://localhost:11434',
+      baseUrl: provs.ollama.httpEndpoint || DEFAULT_PROVIDER_ENDPOINTS.ollama.httpEndpoint,
       hasKey: true,
       contentCapability: PROVIDER_CONTENT_CAPABILITIES.ollama,
       capabilities: {
@@ -481,6 +538,26 @@ function getDefaultProvidersMap(): Record<string, ProviderInfo> {
         liveVoice: false,
       },
     },
+    local: {
+      id: 'local',
+      name: 'On-Device Local',
+      selectedModel: isActive('local')
+        ? settings.models.chatText
+        : chatProviders.local?.selectedModel || DEFAULT_CHAT_MODELS_BY_PROVIDER.local.selectedModel,
+      customModel: chatProviders.local?.customModel || undefined,
+      baseUrl: provs.local.httpEndpoint || '',
+      hasKey: true,
+      contentCapability: PROVIDER_CONTENT_CAPABILITIES.ollama,
+      capabilities: {
+        text: true,
+        streaming: true,
+        multimodal: false,
+        grounding: false,
+        imageGen: false,
+        videoGen: false,
+        liveVoice: true,
+      },
+    },
   };
 }
 
@@ -489,21 +566,26 @@ const providerListeners = new Set<() => void>();
 
 export function subscribeProviders(listener: () => void): () => void {
   providerListeners.add(listener);
-  const unsubUnified = subscribeUnifiedSettings(listener);
+  const unsubSettings = subscribeSettings(listener);
   return () => {
     providerListeners.delete(listener);
-    unsubUnified();
+    unsubSettings();
   };
 }
 
 export function getActiveProviderId(): string {
-  const active = getUnifiedSettings().chat.activeProvider;
+  const active = getSettings().models.chatProvider;
   if (active && PROVIDER_METADATA[active]) return active;
   return 'gemini';
 }
 
 export function getSelectedModelForProvider(providerId: string): string {
-  const entry = getUnifiedSettings().chat.providers[providerId];
+  const pid = normalizeProviderId(providerId);
+  const settings = getSettings();
+  if (pid === settings.models.chatProvider && settings.models.chatText?.trim()) {
+    return settings.models.chatText.trim();
+  }
+  const entry = settings.chatProviders[pid];
   if (entry) {
     const custom = (entry.customModel || '').trim();
     if (custom) return custom;
@@ -512,20 +594,21 @@ export function getSelectedModelForProvider(providerId: string): string {
       return saved;
     }
   }
-  return PROVIDER_METADATA[providerId]?.models[0]?.id || DEFAULT_TEXT_MODEL;
+  return PROVIDER_METADATA[pid]?.models[0]?.id || DEFAULT_TEXT_MODEL;
 }
 
 export function getModelsForProvider(providerId: string): ModelOption[] {
-  const meta = PROVIDER_METADATA[providerId];
+  const pid = normalizeProviderId(providerId);
+  const meta = PROVIDER_METADATA[pid];
   const list = meta?.models ? [...meta.models] : [];
 
-  const entry = getUnifiedSettings().chat.providers[providerId];
+  const entry = getSettings().chatProviders[pid];
   const custom = (entry?.customModel || '').trim();
   if (custom && !list.some((m) => m.id === custom)) {
     list.push({ id: custom, name: `${custom} (Custom)` });
   }
 
-  const currentSelected = getSelectedModelForProvider(providerId);
+  const currentSelected = getSelectedModelForProvider(pid);
   if (
     currentSelected &&
     currentSelected !== 'custom-model' &&
@@ -533,7 +616,7 @@ export function getModelsForProvider(providerId: string): ModelOption[] {
     !list.some((m) => m.id === currentSelected)
   ) {
     const label =
-      providerId === 'openrouter' && currentSelected.endsWith(':free')
+      pid === 'openrouter' && currentSelected.endsWith(':free')
         ? formatOpenRouterFreeModelLabel(currentSelected)
         : currentSelected;
     list.push({ id: currentSelected, name: label });
@@ -625,9 +708,9 @@ export function useActiveProviderConfig() {
 }
 
 export async function getProvidersConfig(): Promise<ProvidersConfigResponse> {
-  const unified = getUnifiedSettings();
+  const settings = getSettings();
   const providers = getDefaultProvidersMap();
-  const active = unified.chat.activeProvider || 'gemini';
+  const active = settings.models.chatProvider || 'gemini';
 
   if (Capacitor.isNativePlatform() || (typeof window === 'undefined' && typeof process !== 'undefined')) {
     return { activeProvider: active, providers };
@@ -654,7 +737,7 @@ export async function getProvidersConfig(): Promise<ProvidersConfigResponse> {
       }
     }
   } catch {
-    // Non-fatal: unified client store remains authoritative
+    // Non-fatal: v3 client store remains authoritative
   }
 
   return {
@@ -667,37 +750,62 @@ export async function saveProviderConfig(data: {
   activeProvider?: string;
   providerId?: string;
   apiKey?: string;
+  clearApiKey?: boolean;
   model?: string;
   customModel?: string;
   baseUrl?: string;
+  httpEndpoint?: string;
+  wsEndpoint?: string;
+  enabled?: boolean;
   thinkingLevel?: ThinkingLevel | string;
-}): Promise<{ success: boolean; activeProvider: string }> {
+}): Promise<{ success: boolean; activeProvider: string; error?: string }> {
+  // Validate HTTP / WS URLs before persisting if provided
+  const rawHttp = data.httpEndpoint !== undefined ? data.httpEndpoint : data.baseUrl;
+  if (rawHttp !== undefined && data.providerId !== 'local') {
+    const allowEmpty = data.providerId === 'local';
+    if (rawHttp.trim() !== '') {
+      const v = validateHttpEndpoint(rawHttp, allowEmpty);
+      if (!v.valid) {
+        return { success: false, activeProvider: getActiveProviderId(), error: v.error };
+      }
+    }
+  }
+  if (data.wsEndpoint !== undefined && data.wsEndpoint.trim() !== '') {
+    const v = validateWsEndpoint(data.wsEndpoint, true);
+    if (!v.valid) {
+      return { success: false, activeProvider: getActiveProviderId(), error: v.error };
+    }
+  }
+
   let resultingActive = 'gemini';
   let didChangeOpenRouterKey = false;
   let didChangeLiveModel = false;
 
-  const nextSettings = updateUnifiedSettings(
+  const nextSettings = updateSettings(
     (draft) => {
       if (data.activeProvider) {
-        const nextActive = data.activeProvider.trim().toLowerCase() === 'google'
-          ? 'gemini'
-          : data.activeProvider.trim();
-        draft.chat.activeProvider = nextActive;
-        draft.chat.explicitProvider = nextActive;
+        const nextActive = normalizeProviderId(data.activeProvider);
+        draft.models.chatProvider = nextActive;
+        draft.explicitChatProvider = nextActive;
+        // Sync chatText to the selected provider's configured model unless a model was also supplied
+        if (!data.providerId || data.providerId !== nextActive || (data.model === undefined && data.customModel === undefined)) {
+          const provEntry = draft.chatProviders[nextActive];
+          draft.models.chatText =
+            provEntry?.customModel?.trim() ||
+            provEntry?.selectedModel ||
+            DEFAULT_CHAT_MODELS_BY_PROVIDER[nextActive].selectedModel;
+        }
       }
 
       if (data.providerId) {
-        const pid = data.providerId;
-        const def = DEFAULT_UNIFIED_PROVIDERS[pid] || {
-          selectedModel: '',
-          customModel: '',
-          baseUrl: '',
-        };
-        const currentEntry = draft.chat.providers[pid] || { ...def };
+        const pid = normalizeProviderId(data.providerId);
+        const defChat = DEFAULT_CHAT_MODELS_BY_PROVIDER[pid];
+        const defEp = DEFAULT_PROVIDER_ENDPOINTS[pid];
+        const currentEntry = draft.chatProviders[pid] || { ...defChat };
 
         if (data.model !== undefined) {
           const cleanModel = data.model.trim();
-          currentEntry.selectedModel = cleanModel || def.selectedModel;
+          currentEntry.selectedModel = cleanModel || defChat.selectedModel;
           if (
             data.customModel === undefined &&
             cleanModel &&
@@ -708,15 +816,29 @@ export async function saveProviderConfig(data: {
             currentEntry.customModel = '';
           }
           if (pid === 'gemini' && cleanModel && isGeminiLiveModel(cleanModel)) {
-            draft.live.geminiModel = cleanModel;
+            draft.models.liveModel = cleanModel;
             didChangeLiveModel = true;
+          }
+          if (draft.models.chatProvider === pid) {
+            draft.models.chatText = currentEntry.customModel?.trim() || currentEntry.selectedModel;
           }
         }
         if (data.customModel !== undefined) {
           currentEntry.customModel = data.customModel.trim();
+          if (draft.models.chatProvider === pid) {
+            draft.models.chatText = currentEntry.customModel || currentEntry.selectedModel;
+          }
         }
-        if (data.baseUrl !== undefined) {
-          currentEntry.baseUrl = data.baseUrl.trim();
+        if (rawHttp !== undefined) {
+          const trimmedHttp = rawHttp.trim().replace(/\/+$/, '');
+          draft.providers[pid].httpEndpoint = trimmedHttp || defEp.httpEndpoint;
+        }
+        if (data.wsEndpoint !== undefined && defEp.supportsWs) {
+          const trimmedWs = data.wsEndpoint.trim();
+          draft.providers[pid].wsEndpoint = trimmedWs || defEp.wsEndpoint;
+        }
+        if (data.enabled !== undefined) {
+          draft.providers[pid].enabled = Boolean(data.enabled);
         }
         if (data.thinkingLevel !== undefined) {
           const validatedLevel = validateThinkingLevel(data.thinkingLevel);
@@ -725,20 +847,22 @@ export async function saveProviderConfig(data: {
             draft.live.thinkingLevel = validatedLevel;
           }
         }
-        if (data.apiKey !== undefined && data.apiKey.trim() !== '') {
-          const cleanKey =
-            pid === 'openrouter' ? normalizeOpenRouterApiKey(data.apiKey) : data.apiKey.trim();
+        if (data.clearApiKey) {
+          draft.providers[pid].apiKey = '';
+          if (pid === 'openrouter') didChangeOpenRouterKey = true;
+        } else if (data.apiKey !== undefined) {
+          const cleanKey = trimAndNormalizeApiKey(data.apiKey);
           if (cleanKey) {
-            (draft.keys as Record<string, string>)[pid] = cleanKey;
+            draft.providers[pid].apiKey = cleanKey;
             if (pid === 'openrouter') {
               didChangeOpenRouterKey = true;
             }
           }
         }
-        draft.chat.providers[pid] = currentEntry;
+        draft.chatProviders[pid] = currentEntry;
       }
 
-      resultingActive = draft.chat.activeProvider;
+      resultingActive = draft.models.chatProvider;
       return draft;
     },
     [
@@ -748,7 +872,7 @@ export async function saveProviderConfig(data: {
     ]
   );
 
-  resultingActive = nextSettings.chat.activeProvider;
+  resultingActive = nextSettings.models.chatProvider;
   emitProviderChange();
 
   if (Capacitor.isNativePlatform() || (typeof window === 'undefined' && typeof process !== 'undefined')) {
@@ -771,10 +895,18 @@ export async function saveProviderConfig(data: {
       }
     }
   } catch {
-    // Client unified store is already persisted cleanly
+    // Client v3 store is already persisted cleanly
   }
 
   return { success: true, activeProvider: resultingActive };
+}
+
+export interface TestConnectionResult {
+  success: boolean;
+  status?: number;
+  latencyMs?: number;
+  message?: string;
+  error?: string;
 }
 
 export async function testProviderConnection(data: {
@@ -782,147 +914,244 @@ export async function testProviderConnection(data: {
   apiKey?: string;
   model?: string;
   baseUrl?: string;
+  httpEndpoint?: string;
   liveWsUrl?: string;
+  wsEndpoint?: string;
   thinkingLevel?: ThinkingLevel | string | null;
-}): Promise<{ success: boolean; latencyMs?: number; message?: string; error?: string }> {
-  if (Capacitor.isNativePlatform()) {
-    const startTime = Date.now();
-    const keys = getNativeStoredKeys();
-    const effectiveKey = data.apiKey?.trim() || keys[data.providerId];
+  fetchImpl?: typeof fetch;
+}): Promise<TestConnectionResult> {
+  const startTime = Date.now();
+  const pid = normalizeProviderId(data.providerId);
+  const fetchFn = data.fetchImpl || fetch;
+  const effectiveKey =
+    data.apiKey !== undefined
+      ? trimAndNormalizeApiKey(data.apiKey)
+      : getProviderApiKey(pid);
+  const baseHttp = (
+    data.httpEndpoint ||
+    data.baseUrl ||
+    getProviderHttpEndpoint(pid) ||
+    DEFAULT_PROVIDER_ENDPOINTS[pid].httpEndpoint
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const baseWs = (data.wsEndpoint || data.liveWsUrl || getProviderWsEndpoint(pid)).trim();
 
-    if (data.providerId === "gemini") {
-      if (!effectiveKey) {
-        return { success: false, error: "Gemini API key is required. Please provide a key in settings." };
-      }
-      const model = data.model || "gemini-3.5-flash-lite";
-
-      // Live voice models require BidiGenerateContent via WebSocket
-      if (isGeminiLiveModel(model)) {
-        const hasExplicitLevel = 'thinkingLevel' in data;
-        return await testGeminiLiveWebSocket({
-          apiKey: effectiveKey,
-          model,
-          liveWsUrl: data.liveWsUrl,
-          ...(hasExplicitLevel ? { thinkingLevel: data.thinkingLevel } : {}),
-        });
-      }
-
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${effectiveKey}`;
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: "Hello, reply with one word: 'Ready'." }] }],
-          }),
-        });
-        const latencyMs = Date.now() - startTime;
-        const json = await res.json();
-        if (!res.ok) {
-          return {
-            success: false,
-            latencyMs,
-            error: json.error?.message || `Gemini API returned error ${res.status}`,
-          };
-        }
-        const reply = json.candidates?.[0]?.content?.parts?.[0]?.text || "Ready";
-        return {
-          success: true,
-          latencyMs,
-          message: `Successfully connected to Gemini (${model}). Response: ${reply.trim().slice(0, 30)}`,
-        };
-      } catch (err: any) {
-        return {
-          success: false,
-          latencyMs: Date.now() - startTime,
-          error: `Network error connecting to Gemini API: ${err.message}`,
-        };
-      }
-    }
-
-    if (data.providerId === "openai" || data.providerId === "custom") {
-      const url = (data.baseUrl || (data.providerId === "openai" ? "https://api.openai.com/v1" : "https://api.groq.com/openai/v1")).replace(/\/+$/, "") + "/chat/completions";
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (effectiveKey) headers["Authorization"] = `Bearer ${effectiveKey}`;
-      try {
-        const res = await fetch(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            model: data.model || (data.providerId === "openai" ? "gpt-4o-mini" : "llama-3.3-70b-versatile"),
-            messages: [{ role: "user", content: "Reply with 'Ready'" }],
-            max_tokens: 10,
-          }),
-        });
-        const latencyMs = Date.now() - startTime;
-        const json = await res.json();
-        if (!res.ok) {
-          return { success: false, latencyMs, error: json.error?.message || `API error (${res.status})` };
-        }
-        return {
-          success: true,
-          latencyMs,
-          message: `Successfully connected to ${data.providerId} (${data.model}).`,
-        };
-      } catch (err: any) {
-        return { success: false, latencyMs: Date.now() - startTime, error: err.message };
-      }
-    }
-
+  if (pid === 'local') {
     return {
       success: true,
+      status: 200,
       latencyMs: Date.now() - startTime,
-      message: `Configured on-device for ${data.providerId}.`,
+      message: 'HTTP 200: On-device local runtime ready.',
+    };
+  }
+
+  // Gemini Live WebSocket handshake check when testing a Live voice model explicitly
+  if (pid === 'gemini' && data.model && isGeminiLiveModel(data.model)) {
+    if (!effectiveKey) {
+      return {
+        success: false,
+        status: 401,
+        error: 'Gemini API key is required. Paste your key in Settings -> Providers.',
+      };
+    }
+    const hasExplicitLevel = 'thinkingLevel' in data;
+    return await testGeminiLiveWebSocket({
+      apiKey: effectiveKey,
+      model: data.model,
+      liveWsUrl: baseWs || undefined,
+      ...(hasExplicitLevel ? { thinkingLevel: data.thinkingLevel } : {}),
+    });
+  }
+
+  const httpCheck = validateHttpEndpoint(baseHttp, false);
+  if (!httpCheck.valid) {
+    return {
+      success: false,
+      latencyMs: 0,
+      error: httpCheck.error || 'Invalid HTTP endpoint URL.',
     };
   }
 
   try {
-    const keys = getNativeStoredKeys();
-    const effectiveKey = data.apiKey?.trim() || keys[data.providerId];
-    const payload = {
-      ...data,
-      apiKey: effectiveKey || undefined,
-    };
-    const res = await fetch('/api/providers/test', {
-      method: 'POST',
-      headers: { 
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
-
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      const text = await res.text();
-      return {
-        success: false,
-        error: `Server returned non-JSON response (${res.status}): ${text.slice(0, 120)}`,
-      };
-    }
-
-    const json = await res.json();
-    if (!res.ok || !json.success) {
-      return {
-        success: false,
-        latencyMs: json.latencyMs,
-        error: json.error || 'Connection failed',
-      };
-    }
-    return json;
-  } catch (err: any) {
-    if (data.providerId === 'gemini' && isGeminiLiveModel(data.model) && data.apiKey?.trim()) {
-      const hasExplicitLevel = 'thinkingLevel' in data;
-      return await testGeminiLiveWebSocket({
-        apiKey: data.apiKey.trim(),
-        model: data.model || 'gemini-3.8-live',
-        liveWsUrl: data.liveWsUrl,
-        ...(hasExplicitLevel ? { thinkingLevel: data.thinkingLevel } : {}),
+    if (pid === 'openrouter') {
+      if (!effectiveKey) {
+        return {
+          success: false,
+          status: 401,
+          latencyMs: Date.now() - startTime,
+          error: 'OpenRouter API key is required before testing connection.',
+        };
+      }
+      const url = `${httpCheck.normalized}/auth/key`;
+      addDebugLog('ProviderTest:OpenRouter', `GET ${url} (keyLast4=${effectiveKey.slice(-4)})`);
+      const res = await fetchFn(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${effectiveKey}`,
+          Accept: 'application/json',
+        },
       });
+      const latencyMs = Date.now() - startTime;
+      const bodyText = await res.text().catch(() => '');
+      let parsed: any = null;
+      try {
+        parsed = bodyText ? JSON.parse(bodyText) : null;
+      } catch {}
+
+      if (!res.ok) {
+        const msg = parsed?.error?.message || bodyText.slice(0, 140) || `HTTP ${res.status}`;
+        return {
+          success: false,
+          status: res.status,
+          latencyMs,
+          error:
+            res.status === 401
+              ? `HTTP 401: Invalid or unrecognized API key for OpenRouter (${msg})`
+              : `HTTP ${res.status}: ${msg}`,
+        };
+      }
+      const label = parsed?.data?.label ? ` (${parsed.data.label})` : '';
+      return {
+        success: true,
+        status: res.status,
+        latencyMs,
+        message: `HTTP ${res.status}: OpenRouter key verified${label}.`,
+      };
     }
+
+    if (pid === 'gemini') {
+      if (!effectiveKey) {
+        return {
+          success: false,
+          status: 401,
+          latencyMs: Date.now() - startTime,
+          error: 'Gemini API key is required before testing connection.',
+        };
+      }
+      const url = `${httpCheck.normalized}/models?key=${encodeURIComponent(effectiveKey)}`;
+      addDebugLog('ProviderTest:Gemini', `GET ${httpCheck.normalized}/models (keyLast4=${effectiveKey.slice(-4)})`);
+      const res = await fetchFn(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      const latencyMs = Date.now() - startTime;
+      const bodyText = await res.text().catch(() => '');
+      let parsed: any = null;
+      try {
+        parsed = bodyText ? JSON.parse(bodyText) : null;
+      } catch {}
+      if (!res.ok) {
+        const msg = parsed?.error?.message || bodyText.slice(0, 140) || `HTTP ${res.status}`;
+        return {
+          success: false,
+          status: res.status,
+          latencyMs,
+          error:
+            res.status === 401
+              ? `HTTP 401: Invalid or unrecognized API key for Google Gemini (${msg})`
+              : `HTTP ${res.status}: ${msg}`,
+        };
+      }
+      const count = Array.isArray(parsed?.models) ? parsed.models.length : 0;
+      return {
+        success: true,
+        status: res.status,
+        latencyMs,
+        message: `HTTP ${res.status}: Google Gemini connected${count ? ` (${count} models)` : ''}.`,
+      };
+    }
+
+    if (pid === 'openai' || pid === 'custom' || pid === 'anthropic') {
+      if (pid !== 'custom' && !effectiveKey) {
+        return {
+          success: false,
+          status: 401,
+          latencyMs: Date.now() - startTime,
+          error: `${PROVIDER_METADATA[pid]?.name || pid} API key is required before testing connection.`,
+        };
+      }
+      const url =
+        pid === 'anthropic'
+          ? httpCheck.normalized.endsWith('/v1')
+            ? `${httpCheck.normalized}/models`
+            : `${httpCheck.normalized}/v1/models`
+          : `${httpCheck.normalized}/models`;
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (pid === 'anthropic') {
+        headers['x-api-key'] = effectiveKey;
+        headers['anthropic-version'] = '2023-06-01';
+      } else if (effectiveKey) {
+        headers['Authorization'] = `Bearer ${effectiveKey}`;
+      }
+      addDebugLog(`ProviderTest:${pid}`, `GET ${url}`);
+      const res = await fetchFn(url, { method: 'GET', headers });
+      const latencyMs = Date.now() - startTime;
+      const bodyText = await res.text().catch(() => '');
+      let parsed: any = null;
+      try {
+        parsed = bodyText ? JSON.parse(bodyText) : null;
+      } catch {}
+      if (!res.ok) {
+        const msg = parsed?.error?.message || bodyText.slice(0, 140) || `HTTP ${res.status}`;
+        return {
+          success: false,
+          status: res.status,
+          latencyMs,
+          error:
+            res.status === 401
+              ? `HTTP 401: Invalid or unrecognized API key for ${PROVIDER_METADATA[pid]?.name || pid} (${msg})`
+              : `HTTP ${res.status}: ${msg}`,
+        };
+      }
+      const count = Array.isArray(parsed?.data) ? parsed.data.length : 0;
+      return {
+        success: true,
+        status: res.status,
+        latencyMs,
+        message: `HTTP ${res.status}: ${PROVIDER_METADATA[pid]?.name || pid} connected${count ? ` (${count} models)` : ''}.`,
+      };
+    }
+
+    if (pid === 'ollama') {
+      const url = `${httpCheck.normalized}/api/tags`;
+      addDebugLog('ProviderTest:Ollama', `GET ${url}`);
+      const res = await fetchFn(url, { method: 'GET', headers: { Accept: 'application/json' } });
+      const latencyMs = Date.now() - startTime;
+      const bodyText = await res.text().catch(() => '');
+      let parsed: any = null;
+      try {
+        parsed = bodyText ? JSON.parse(bodyText) : null;
+      } catch {}
+      if (!res.ok) {
+        const msg = parsed?.error || bodyText.slice(0, 140) || `HTTP ${res.status}`;
+        return {
+          success: false,
+          status: res.status,
+          latencyMs,
+          error: `HTTP ${res.status}: ${msg}`,
+        };
+      }
+      const count = Array.isArray(parsed?.models) ? parsed.models.length : 0;
+      return {
+        success: true,
+        status: res.status,
+        latencyMs,
+        message: `HTTP ${res.status}: Ollama reachable (${count} local models).`,
+      };
+    }
+
     return {
       success: false,
-      error: err.message || 'Connection failed',
+      status: 400,
+      latencyMs: Date.now() - startTime,
+      error: `Unsupported provider: ${pid}`,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      latencyMs: Date.now() - startTime,
+      error: err?.message || 'Network connection error',
     };
   }
 }
@@ -956,15 +1185,21 @@ export async function streamChat(
 ): Promise<() => void> {
   const controller = new AbortController();
 
-  const requestedModel = params.model || "gemini-3.5-flash-lite";
+  const currentSettings = getSettings();
+  const requestedModel =
+    params.model ||
+    (params.provider && params.provider !== currentSettings.models.chatProvider
+      ? getSelectedModelForProvider(params.provider)
+      : currentSettings.models.chatText) ||
+    DEFAULT_TEXT_MODEL;
 
   // FIX 2: Models whose name contains "live" (e.g. gemini-3.8-live) must never be sent through
   // the REST generateContent/streamChat path. Route them through the existing Live API WebSocket
   // (bidiGenerateContent) pipeline that the Test Connection feature already uses.
   if (isGeminiLiveModel(requestedModel)) {
-    const keys = getNativeStoredKeys();
-    const effectiveKey = (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : '') || keys[params.provider || 'gemini'] || keys.gemini || '';
-    const customWsUrl = getUnifiedSettings().live.geminiWsUrl || undefined;
+    const provKey = params.provider || 'gemini';
+    const effectiveKey = getProviderApiKey(provKey) || getProviderApiKey('gemini');
+    const customWsUrl = getProviderWsEndpoint('gemini') || undefined;
 
     if (effectiveKey) {
       let cancelLiveWs: (() => void) | null = null;
@@ -995,8 +1230,6 @@ export async function streamChat(
         controller.abort();
       };
     } else {
-      // If no direct API key is available in client storage for live WebSocket,
-      // fallback to standard non-live text model for REST streamChat
       console.warn(`[streamChat] Gemini Live model "${requestedModel}" requested without direct API key. Using standard text model gemini-2.5-flash for REST stream.`);
       params = {
         ...params,
@@ -1005,9 +1238,13 @@ export async function streamChat(
     }
   }
 
-  // Resolve effective provider and model from shared provider configuration
-  const effectiveProvider = params.provider || getActiveProviderId();
-  const effectiveModel = params.model || getSelectedModelForProvider(effectiveProvider);
+  // Resolve effective provider and model strictly from v3 settingsStore
+  const effectiveProvider = params.provider || currentSettings.models.chatProvider || getActiveProviderId();
+  const effectiveModel =
+    params.model ||
+    (effectiveProvider === currentSettings.models.chatProvider && currentSettings.models.chatText
+      ? currentSettings.models.chatText
+      : getSelectedModelForProvider(effectiveProvider));
   const effectiveResponseSpeed = params.responseSpeed || getResponseSpeed();
   const supportedSpeed = doesModelSupportResponseSpeed(effectiveModel, effectiveProvider);
   const thinkingParams = buildModelThinkingConfig(effectiveModel, effectiveProvider, effectiveResponseSpeed);
@@ -1030,21 +1267,28 @@ export async function streamChat(
     const keySource = resolvedOrKey.source;
     const keyLast4 = resolvedOrKey.last4 || 'none';
     if (!orKey) {
-      const keyErr = new Error('OpenRouter API key is missing. Paste your OpenRouter key in Settings.');
+      const keyErr = createProviderHttpError(
+        'OpenRouter API key is missing. Paste your OpenRouter key in Settings.',
+        401,
+        'openrouter'
+      );
       addDebugLog('Chat:APIError', `[OpenRouter] ${keyErr.message}`);
+      callbacks.onMetadata?.({ status: 401, auth401Provider: 'openrouter', failedProvider: 'openrouter' });
       callbacks.onError(keyErr);
       return () => controller.abort();
     }
 
     const effectiveMode = params.contentMode || getContentMode();
-    let targetModel =
+    const targetModel =
       params.model && !isGeminiLiveModel(params.model)
         ? params.model.trim()
         : getSelectedModelForProvider('openrouter');
+    const baseHttp = getProviderHttpEndpoint('openrouter') || DEFAULT_PROVIDER_ENDPOINTS.openrouter.httpEndpoint;
+    const completionsUrl = `${baseHttp.replace(/\/+$/, '')}/chat/completions`;
 
     addDebugLog(
       'Chat:OpenRouterKey',
-      `model=${targetModel}, keySource=${keySource}, keyLast4=${keyLast4}`,
+      `url=${completionsUrl}, model=${targetModel}, keySource=${keySource}, keyLast4=${keyLast4}`,
     );
 
     const formattedMsgs: Array<{ role: string; content: string }> = [];
@@ -1063,7 +1307,7 @@ export async function streamChat(
 
     (async () => {
       const executeOpenRouterFetch = async (modelSlug: string) => {
-        return await fetch(OPENROUTER_CHAT_COMPLETIONS_ENDPOINT, {
+        return await fetch(completionsUrl, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${orKey}`,
@@ -1082,42 +1326,34 @@ export async function streamChat(
       };
 
       try {
-        let usedFallbackModel = false;
-        let res = await executeOpenRouterFetch(targetModel);
+        const res = await executeOpenRouterFetch(targetModel);
         if (!res.ok) {
           const errBody = await res.text().catch(() => '');
           const parsedErr = parseOpenRouterErrorResponse(res.status, errBody, targetModel);
           addDebugLog('Chat:OpenRouterError', parsedErr);
-
-          // Automatic per-turn fallback to paid default on transient/model errors without resetting user's saved choice.
-          // Never mask auth errors (401/403) with a second failing model call.
-          if (
-            targetModel !== OPENROUTER_DEFAULT_PAID_MODEL &&
-            res.status !== 401 &&
-            res.status !== 403
-          ) {
-            addDebugLog(
-              'Chat:OpenRouterFallback',
-              `Model "${targetModel}" failed (${parsedErr}); falling back to paid default "${OPENROUTER_DEFAULT_PAID_MODEL}"`,
-            );
-            targetModel = OPENROUTER_DEFAULT_PAID_MODEL;
-            usedFallbackModel = true;
-            res = await executeOpenRouterFetch(targetModel);
-          }
-
-          if (!res.ok) {
-            const finalBody = await res.text().catch(() => errBody);
-            const finalErr = parseOpenRouterErrorResponse(res.status, finalBody, targetModel);
-            addDebugLog('Chat:APIError', finalErr);
-            callbacks.onError(new Error(finalErr));
-            return;
-          }
+          addDebugLog('Chat:APIError', parsedErr);
+          callbacks.onMetadata?.({
+            status: res.status,
+            auth401Provider: res.status === 401 ? 'openrouter' : undefined,
+            failedProvider: 'openrouter',
+            failedModel: targetModel,
+          });
+          // NEVER silently replace the user's selected model with Dolphin 24B.
+          // Surface the error so the user can choose to tap "Use Paid Default" explicitly.
+          callbacks.onError(
+            createProviderHttpError(
+              parsedErr,
+              res.status,
+              res.status === 401 ? 'openrouter' : undefined
+            )
+          );
+          return;
         }
 
         callbacks.onMetadata?.({
           answeredModel: targetModel,
           provider: 'openrouter',
-          usedFallbackModel,
+          usedFallbackModel: false,
         });
 
         const reader = res.body?.getReader();
@@ -1171,14 +1407,15 @@ export async function streamChat(
   // On native Capacitor, call provider APIs directly from client with saved keys and endpoints
   if (Capacitor.isNativePlatform()) {
     const keys = getNativeStoredKeys();
-    const configMap = getUnifiedSettings().chat.providers;
 
     // 1. Google Gemini Provider
     if (effectiveProvider === 'gemini') {
-      const effectiveKey = keys.gemini || keys[effectiveProvider];
+      const geminiKeyInfo = resolveProviderKeyWithSource('gemini');
+      const effectiveKey = geminiKeyInfo.apiKey || keys[effectiveProvider];
       if (!effectiveKey) {
         const keyErr = new Error("Gemini API key is required. Please set your key in Settings.");
         addDebugLog('Chat:APIError', `[Model: ${effectiveModel}] ${keyErr.message}`);
+        callbacks.onMetadata?.({ status: 401, auth401Provider: 'gemini', failedProvider: 'gemini' });
         callbacks.onError(keyErr);
         return () => controller.abort();
       }
@@ -1254,8 +1491,11 @@ export async function streamChat(
           let activeGenConfig = { ...generationConfig };
           let reqBody = buildRequestBody(contents, activeGenConfig, activeTools);
 
+          const geminiBaseHttp = getProviderHttpEndpoint('gemini') || DEFAULT_PROVIDER_ENDPOINTS.gemini.httpEndpoint;
           const executeStreamFetch = async (targetModel: string, bodyObj: any) => {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:streamGenerateContent?alt=sse&key=${effectiveKey}`;
+            const cleanPath = `${geminiBaseHttp.replace(/\/+$/, '')}/models/${targetModel}:streamGenerateContent?alt=sse`;
+            addDebugLog('Chat:GeminiRequest', `url=${cleanPath}, keySource=${geminiKeyInfo.source}, keyLast4=${geminiKeyInfo.last4}`);
+            const url = `${cleanPath}&key=${encodeURIComponent(effectiveKey)}`;
             return await fetch(url, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -1308,6 +1548,11 @@ export async function streamChat(
                     `${GEMINI_QUOTA_EXHAUSTED_MESSAGE} (${res.status}) [${activeModel}]: ${finalErrText.slice(0, 200)}`,
                   ),
                 );
+                return;
+              }
+              if (res.status === 401) {
+                callbacks.onMetadata?.({ status: 401, auth401Provider: 'gemini', failedProvider: 'gemini', failedModel: activeModel });
+                callbacks.onError(new Error(formatProvider401Error('gemini', finalErrText)));
                 return;
               }
               callbacks.onError(new Error(`Gemini API error (${res.status}) [${activeModel}]: ${finalErrText.slice(0, 200)}`));
@@ -1453,18 +1698,22 @@ export async function streamChat(
       return () => controller.abort();
     }
 
-    // 2. OpenAI & Custom OpenAI-compatible Provider (Groq, OpenRouter, DeepSeek, etc.)
+    // 2. OpenAI & Custom OpenAI-compatible Provider
     if (effectiveProvider === 'openai' || effectiveProvider === 'custom') {
-      const effectiveKey = keys[effectiveProvider];
+      const keyInfo = resolveProviderKeyWithSource(effectiveProvider);
+      const effectiveKey = keyInfo.apiKey;
       if (effectiveProvider === 'openai' && !effectiveKey) {
-        callbacks.onError(new Error("OpenAI API key is required. Please set your key in Settings."));
+        callbacks.onMetadata?.({ status: 401, auth401Provider: 'openai', failedProvider: 'openai' });
+        callbacks.onError(
+          createProviderHttpError("OpenAI API key is required. Please set your key in Settings.", 401, 'openai')
+        );
         return () => controller.abort();
       }
 
-      const defaultBaseUrl = effectiveProvider === 'openai' ? 'https://api.openai.com/v1' : 'https://api.groq.com/openai/v1';
-      const baseUrl = (configMap[effectiveProvider]?.baseUrl || defaultBaseUrl).replace(/\/+$/, '');
+      const baseUrl = (getProviderHttpEndpoint(effectiveProvider) || DEFAULT_PROVIDER_ENDPOINTS[effectiveProvider].httpEndpoint).replace(/\/+$/, '');
       const url = `${baseUrl}/chat/completions`;
       const model = effectiveModel || (effectiveProvider === 'openai' ? 'gpt-4o' : 'llama-3.3-70b-versatile');
+      addDebugLog('Chat:OpenAIRequest', `url=${url}, model=${model}, keySource=${keyInfo.source}, keyLast4=${keyInfo.last4}`);
 
       const formattedMsgs: any[] = [];
       if (params.systemInstruction) {
@@ -1501,6 +1750,11 @@ export async function streamChat(
             const errText = await res.text();
             logQuotaOrRateLimitError('Chat', model, errText, res.status);
             addDebugLog('Chat:APIError', `[Model: ${model}] ${effectiveProvider.toUpperCase()} HTTP ${res.status}: ${errText.slice(0, 200)}`);
+            if (res.status === 401) {
+              callbacks.onMetadata?.({ status: 401, auth401Provider: effectiveProvider, failedProvider: effectiveProvider, failedModel: model });
+              callbacks.onError(createProviderHttpError(formatProvider401Error(effectiveProvider, errText), 401, effectiveProvider));
+              return;
+            }
             callbacks.onError(new Error(`${effectiveProvider.toUpperCase()} API error (${res.status}): ${errText.slice(0, 200)}`));
             return;
           }
@@ -1556,15 +1810,20 @@ export async function streamChat(
 
     // 3. Anthropic Claude Provider
     if (effectiveProvider === 'anthropic') {
-      const effectiveKey = keys.anthropic;
+      const keyInfo = resolveProviderKeyWithSource('anthropic');
+      const effectiveKey = keyInfo.apiKey;
       if (!effectiveKey) {
-        callbacks.onError(new Error("Anthropic API key is required. Please set your key in Settings."));
+        callbacks.onMetadata?.({ status: 401, auth401Provider: 'anthropic', failedProvider: 'anthropic' });
+        callbacks.onError(
+          createProviderHttpError("Anthropic API key is required. Please set your key in Settings.", 401, 'anthropic')
+        );
         return () => controller.abort();
       }
 
-      const baseUrl = (configMap.anthropic?.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, '');
-      const url = `${baseUrl}/v1/messages`;
+      const baseUrl = (getProviderHttpEndpoint('anthropic') || DEFAULT_PROVIDER_ENDPOINTS.anthropic.httpEndpoint).replace(/\/+$/, '');
+      const url = baseUrl.endsWith('/v1') ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
       const model = effectiveModel || 'claude-3-7-sonnet-latest';
+      addDebugLog('Chat:AnthropicRequest', `url=${url}, model=${model}, keySource=${keyInfo.source}, keyLast4=${keyInfo.last4}`);
 
       const formattedMsgs: any[] = [];
       for (const m of params.messages) {
@@ -1597,6 +1856,11 @@ export async function streamChat(
             const errText = await res.text();
             logQuotaOrRateLimitError('Chat', model, errText, res.status);
             addDebugLog('Chat:APIError', `[Model: ${model}] Anthropic HTTP ${res.status}: ${errText.slice(0, 200)}`);
+            if (res.status === 401) {
+              callbacks.onMetadata?.({ status: 401, auth401Provider: 'anthropic', failedProvider: 'anthropic', failedModel: model });
+              callbacks.onError(createProviderHttpError(formatProvider401Error('anthropic', errText), 401, 'anthropic'));
+              return;
+            }
             callbacks.onError(new Error(`Anthropic API error (${res.status}): ${errText.slice(0, 200)}`));
             return;
           }
@@ -1650,9 +1914,10 @@ export async function streamChat(
 
     // 4. Ollama (Local / Host) Provider
     if (effectiveProvider === 'ollama') {
-      const baseUrl = (configMap.ollama?.baseUrl || 'http://localhost:11434').replace(/\/+$/, '');
+      const baseUrl = (getProviderHttpEndpoint('ollama') || DEFAULT_PROVIDER_ENDPOINTS.ollama.httpEndpoint).replace(/\/+$/, '');
       const url = `${baseUrl}/api/chat`;
       const model = effectiveModel || 'llama3.2';
+      addDebugLog('Chat:OllamaRequest', `url=${url}, model=${model}`);
 
       const formattedMsgs: any[] = [];
       if (params.systemInstruction) {
@@ -1800,6 +2065,11 @@ export async function streamChat(
       const errText = await res.text();
       const isQuota429 = logQuotaOrRateLimitError('Chat', effectiveModel, errText, res.status);
       addDebugLog('Chat:APIError', `[Model: ${effectiveModel}] HTTP ${res.status}: ${errText.slice(0, 240)}`);
+      if (res.status === 401) {
+        callbacks.onMetadata?.({ status: 401, auth401Provider: effectiveProvider, failedProvider: effectiveProvider, failedModel: effectiveModel });
+        callbacks.onError(createProviderHttpError(formatProvider401Error(effectiveProvider, errText), 401, effectiveProvider));
+        return () => controller.abort();
+      }
       if (effectiveProvider === 'gemini' && isQuota429) {
         callbacks.onMetadata?.({
           geminiQuotaExhausted: true,
@@ -1949,7 +2219,8 @@ export async function generateMediaImage(params: {
     if (!effectiveKey) {
       throw new Error("Gemini API key is required for image generation. Please set your key in Settings.");
     }
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key=${effectiveKey}`;
+    const baseHttp = (getProviderHttpEndpoint('gemini') || DEFAULT_PROVIDER_ENDPOINTS.gemini.httpEndpoint).replace(/\/+$/, '');
+    const url = `${baseHttp}/models/imagen-3.0-generate-002:predict?key=${encodeURIComponent(effectiveKey)}`;
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
