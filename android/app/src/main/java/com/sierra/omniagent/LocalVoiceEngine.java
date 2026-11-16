@@ -3,7 +3,10 @@ package com.sierra.omniagent;
 import android.app.ActivityManager;
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
@@ -195,10 +198,16 @@ public class LocalVoiceEngine {
     private float[][][] vadState = new float[2][1][128];
 
     // Audio hardware & TTS
+    private final AudioManager audioManager;
     private AudioRecord audioRecord;
     private AcousticEchoCanceler echoCanceler;
     private NoiseSuppressor noiseSuppressor;
     private AudioTrack playbackTrack;
+    private final Object playbackLock = new Object();
+    private final AtomicBoolean playbackCancelled = new AtomicBoolean(false);
+    private volatile int previousAudioMode = AudioManager.MODE_NORMAL;
+    private volatile boolean audioModeModified = false;
+    private AudioFocusRequest voiceFocusRequest = null;
     private TextToSpeech androidTts;
     private volatile boolean androidTtsReady = false;
     private final BlockingQueue<QueuedTtsSentence> ttsQueue = new LinkedBlockingQueue<>();
@@ -207,10 +216,14 @@ public class LocalVoiceEngine {
     private volatile int silenceTimeoutMs = 600;
     private volatile int minUtteranceMs = 300;
     private volatile int preRollMs = 300;
-    private volatile int bargeInSustainedMs = 250;
+    private volatile int bargeInSustainedMs = 800;
     private volatile float idleVadThreshold = 0.42f;
-    private volatile float bargeInThreshold = 0.55f;
-    private volatile float bargeInSpeakerBoost = 0.20f;
+    private volatile float bargeInThreshold = 0.85f;
+    private volatile float bargeInSpeakerBoost = 0.0f;
+    private volatile String bargeInMode = "headphones_only";
+    private volatile double adaptivePlaybackRms = 0.0;
+    private volatile long lastPlaybackAudioUpdateMs = 0L;
+    private volatile long lastPlaybackEndTimestampMs = 0L;
     private volatile String ttsEngineType = "android_tts";
     private volatile String activeTtsEngine = "android_tts";
     private volatile String chatTemplate = "llama3";
@@ -240,6 +253,7 @@ public class LocalVoiceEngine {
     public LocalVoiceEngine(Context context, EngineEventListener listener) {
         this.context = context.getApplicationContext();
         this.listener = listener;
+        this.audioManager = (AudioManager) this.context.getSystemService(Context.AUDIO_SERVICE);
         if (!sNativeLoadError.isEmpty()) {
             this.lastNativeError = "JNI Load Error: " + sNativeLoadError;
         }
@@ -262,6 +276,35 @@ public class LocalVoiceEngine {
             androidTts = new TextToSpeech(context, status -> {
                 if (status == TextToSpeech.SUCCESS && androidTts != null) {
                     androidTts.setLanguage(Locale.US);
+                    try {
+                        androidTts.setAudioAttributes(
+                                new AudioAttributes.Builder()
+                                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                        .build()
+                        );
+                    } catch (Throwable ignored) {}
+                    try {
+                        androidTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                            @Override
+                            public void onStart(String utteranceId) {
+                                lastPlaybackAudioUpdateMs = System.currentTimeMillis();
+                                if (adaptivePlaybackRms < 0.05) {
+                                    adaptivePlaybackRms = 0.05;
+                                }
+                            }
+
+                            @Override
+                            public void onDone(String utteranceId) {
+                                lastPlaybackEndTimestampMs = System.currentTimeMillis();
+                            }
+
+                            @Override
+                            public void onError(String utteranceId) {
+                                lastPlaybackEndTimestampMs = System.currentTimeMillis();
+                            }
+                        });
+                    } catch (Throwable ignored) {}
                     androidTtsReady = true;
                 }
             });
@@ -580,13 +623,44 @@ public class LocalVoiceEngine {
             String ttsEngine,
             String chatTemplate
     ) {
+        updateRuntimeConfig(
+                silenceTimeoutMs,
+                minUtteranceMs,
+                preRollMs,
+                bargeInSustainedMs,
+                bargeInThreshold,
+                bargeInSpeakerBoost,
+                ttsEngine,
+                chatTemplate,
+                this.bargeInMode
+        );
+    }
+
+    public void updateRuntimeConfig(
+            int silenceTimeoutMs,
+            int minUtteranceMs,
+            int preRollMs,
+            int bargeInSustainedMs,
+            float bargeInThreshold,
+            float bargeInSpeakerBoost,
+            String ttsEngine,
+            String chatTemplate,
+            String bargeInMode
+    ) {
         this.silenceTimeoutMs = Math.max(250, Math.min(2000, silenceTimeoutMs));
         this.minUtteranceMs = Math.max(150, Math.min(1000, minUtteranceMs));
         this.preRollMs = Math.max(100, Math.min(800, preRollMs));
-        this.bargeInSustainedMs = Math.max(150, Math.min(800, bargeInSustainedMs));
-        this.bargeInThreshold = Math.max(0.20f, Math.min(0.92f, bargeInThreshold));
+        this.bargeInSustainedMs = Math.max(800, Math.min(2000, bargeInSustainedMs));
+        this.bargeInThreshold = Math.max(0.20f, Math.min(0.95f, bargeInThreshold));
         this.idleVadThreshold = Math.max(0.25f, Math.min(0.45f, this.bargeInThreshold));
-        this.bargeInSpeakerBoost = Math.max(0.05f, Math.min(0.40f, bargeInSpeakerBoost));
+        // Unified barge-in threshold: eliminate silent +speakerBoost mismatch
+        this.bargeInSpeakerBoost = 0.0f;
+        if (bargeInMode != null) {
+            String cleanMode = bargeInMode.trim().toLowerCase(Locale.ROOT);
+            if ("off".equals(cleanMode) || "headphones_only".equals(cleanMode) || "on".equals(cleanMode)) {
+                this.bargeInMode = cleanMode;
+            }
+        }
         if (ttsEngine != null && !ttsEngine.isEmpty()) {
             this.ttsEngineType = ttsEngine;
         }
@@ -595,14 +669,93 @@ public class LocalVoiceEngine {
         }
     }
 
+    public boolean isHeadsetConnected() {
+        if (audioManager == null) return false;
+        try {
+            AudioDeviceInfo[] outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            if (outputs != null) {
+                for (AudioDeviceInfo dev : outputs) {
+                    int type = dev.getType();
+                    if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                            || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                            || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            || type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                            || type == AudioDeviceInfo.TYPE_USB_HEADSET
+                            || (Build.VERSION.SDK_INT >= 31 && type == 26)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private void configureVoiceCommunicationAudioMode() {
+        if (audioManager == null) return;
+        try {
+            if (!audioModeModified) {
+                previousAudioMode = audioManager.getMode();
+            }
+            audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            audioModeModified = true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                voiceFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(attrs)
+                        .setAcceptsDelayedFocusGain(false)
+                        .build();
+                audioManager.requestAudioFocus(voiceFocusRequest);
+            } else {
+                audioManager.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
+            }
+            listener.onDiagnosticLog(
+                    0,
+                    "LocalAudio:AudioMode",
+                    "AudioManager mode=MODE_IN_COMMUNICATION (prevMode=" + previousAudioMode
+                            + ", headsetConnected=" + isHeadsetConnected()
+                            + ", bargeInMode=" + bargeInMode + ")"
+            );
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to configure MODE_IN_COMMUNICATION: " + t.getMessage());
+        }
+    }
+
+    private void restoreAudioMode() {
+        if (audioManager == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && voiceFocusRequest != null) {
+                audioManager.abandonAudioFocusRequest(voiceFocusRequest);
+                voiceFocusRequest = null;
+            } else {
+                audioManager.abandonAudioFocus(null);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (audioModeModified) {
+                audioManager.setMode(previousAudioMode);
+                audioModeModified = false;
+                listener.onDiagnosticLog(0, "LocalAudio:AudioMode", "Restored AudioManager mode=" + previousAudioMode);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     public synchronized void startSession() throws Exception {
         if (sessionActive.get()) return;
         sessionActive.set(true);
         llmCancelRequested.set(false);
+        playbackCancelled.set(false);
         isSpeaking.set(false);
         isThinking.set(false);
+        adaptivePlaybackRms = 0.0;
+        lastPlaybackAudioUpdateMs = 0L;
+        lastPlaybackEndTimestampMs = 0L;
         vadOnnxFallbackLogged = false;
         vadState = new float[2][1][128];
+
+        configureVoiceCommunicationAudioMode();
 
         CountDownLatch initLatch = new CountDownLatch(1);
         AtomicReference<String> initError = new AtomicReference<>(null);
@@ -620,6 +773,7 @@ public class LocalVoiceEngine {
                 audioCaptureThread.interrupt();
                 audioCaptureThread = null;
             }
+            restoreAudioMode();
             String failureMsg = err != null
                     ? err
                     : "Timed out initializing 16kHz AudioRecord microphone capture.";
@@ -641,6 +795,194 @@ public class LocalVoiceEngine {
         listener.onStatusChanged("idle", "session_stopped");
     }
 
+    public void stopNativeAudioPlayback() {
+        playbackCancelled.set(true);
+        boolean wasSpeaking = isSpeaking.getAndSet(false);
+        if (wasSpeaking) {
+            lastPlaybackEndTimestampMs = System.currentTimeMillis();
+        }
+        AudioTrack trackToStop;
+        synchronized (playbackLock) {
+            trackToStop = playbackTrack;
+            playbackTrack = null;
+        }
+        if (trackToStop != null) {
+            try {
+                trackToStop.pause();
+                trackToStop.flush();
+                trackToStop.stop();
+            } catch (Throwable ignored) {}
+            try {
+                trackToStop.release();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public boolean playPcmOrWavAudio(byte[] audioBytes, int defaultSampleRateHz, int turnId) {
+        if (audioBytes == null || audioBytes.length < 2) {
+            return true;
+        }
+        if (turnId > 0 && turnId != activeTurnId.get()) {
+            return false;
+        }
+
+        int sampleRate = defaultSampleRateHz > 0 ? defaultSampleRateHz : 44100;
+        int channels = 1;
+        int dataOffset = 0;
+        int dataLength = audioBytes.length & ~1;
+
+        // Parse optional RIFF/WAV header
+        if (audioBytes.length > 44
+                && audioBytes[0] == 'R' && audioBytes[1] == 'I' && audioBytes[2] == 'F' && audioBytes[3] == 'F'
+                && audioBytes[8] == 'W' && audioBytes[9] == 'A' && audioBytes[10] == 'V' && audioBytes[11] == 'E') {
+            ByteBuffer hdr = ByteBuffer.wrap(audioBytes).order(ByteOrder.LITTLE_ENDIAN);
+            channels = Math.max(1, Math.min(2, hdr.getShort(22) & 0xFFFF));
+            int parsedRate = hdr.getInt(24);
+            if (parsedRate >= 8000 && parsedRate <= 96000) {
+                sampleRate = parsedRate;
+            }
+            int pos = 12;
+            while (pos + 8 <= audioBytes.length) {
+                int chunkSize = hdr.getInt(pos + 4);
+                boolean isData = audioBytes[pos] == 'd' && audioBytes[pos + 1] == 'a'
+                        && audioBytes[pos + 2] == 't' && audioBytes[pos + 3] == 'a';
+                if (isData) {
+                    dataOffset = pos + 8;
+                    int avail = audioBytes.length - dataOffset;
+                    dataLength = (chunkSize > 0 && chunkSize <= avail ? chunkSize : avail) & ~1;
+                    break;
+                }
+                if (chunkSize < 0) break;
+                pos += 8 + chunkSize + (chunkSize % 2);
+            }
+            if (dataOffset == 0) {
+                dataOffset = 44;
+                dataLength = (audioBytes.length - 44) & ~1;
+            }
+        }
+
+        if (dataLength < 2) {
+            return true;
+        }
+
+        int channelConfig = channels == 2 ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO;
+        int minBuf = AudioTrack.getMinBufferSize(sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT);
+        int trackBufSize = Math.max(minBuf > 0 ? minBuf : sampleRate / 5, 8192);
+
+        playbackCancelled.set(false);
+        AudioTrack track = null;
+        boolean completedCleanly = false;
+        try {
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build();
+            AudioFormat format = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(channelConfig)
+                    .build();
+            track = new AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(trackBufSize)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+
+            synchronized (playbackLock) {
+                if (playbackTrack != null) {
+                    try {
+                        playbackTrack.pause();
+                        playbackTrack.flush();
+                        playbackTrack.stop();
+                        playbackTrack.release();
+                    } catch (Throwable ignored) {}
+                }
+                playbackTrack = track;
+            }
+
+            if (playbackCancelled.get() || (turnId > 0 && turnId != activeTurnId.get())) {
+                return false;
+            }
+
+            if (sessionActive.get()) {
+                isSpeaking.set(true);
+            }
+            track.play();
+
+            int bytesWrittenTotal = 0;
+            int endOffset = dataOffset + dataLength;
+            int chunkStep = 4096;
+            for (int pos = dataOffset; pos < endOffset; pos += chunkStep) {
+                if (playbackCancelled.get() || Thread.currentThread().isInterrupted()
+                        || (turnId > 0 && turnId != activeTurnId.get())) {
+                    return false;
+                }
+                int len = Math.min(chunkStep, endOffset - pos) & ~1;
+                if (len <= 0) break;
+
+                // Track adaptive playback RMS for speaker echo gating
+                double sumSq = 0.0;
+                int sampleCount = len / 2;
+                for (int i = 0; i < len; i += 2) {
+                    short s = (short) ((audioBytes[pos + i] & 0xFF) | (audioBytes[pos + i + 1] << 8));
+                    double norm = s / 32768.0;
+                    sumSq += norm * norm;
+                }
+                double chunkRms = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) : 0.0;
+                adaptivePlaybackRms = (adaptivePlaybackRms * 0.6) + (chunkRms * 0.4);
+                lastPlaybackAudioUpdateMs = System.currentTimeMillis();
+
+                int written = track.write(audioBytes, pos, len);
+                if (written < 0) {
+                    return false;
+                }
+                bytesWrittenTotal += written;
+            }
+
+            int totalFrames = bytesWrittenTotal / (channels * 2);
+            long totalDurationMs = (bytesWrittenTotal * 1000L) / Math.max(1, sampleRate * channels * 2L);
+            long drainDeadline = System.currentTimeMillis() + totalDurationMs + 500L;
+            while (!playbackCancelled.get() && !Thread.currentThread().isInterrupted()
+                    && (turnId <= 0 || turnId == activeTurnId.get())) {
+                if (track.getPlaybackHeadPosition() >= totalFrames) {
+                    completedCleanly = true;
+                    break;
+                }
+                if (System.currentTimeMillis() >= drainDeadline) {
+                    completedCleanly = true;
+                    break;
+                }
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException ie) {
+                    return false;
+                }
+            }
+            return completedCleanly && !playbackCancelled.get() && (turnId <= 0 || turnId == activeTurnId.get());
+        } catch (Throwable t) {
+            Log.w(TAG, "AudioTrack PCM playback warning: " + t.getMessage());
+            return false;
+        } finally {
+            lastPlaybackEndTimestampMs = System.currentTimeMillis();
+            synchronized (playbackLock) {
+                if (playbackTrack == track) {
+                    playbackTrack = null;
+                }
+            }
+            if (track != null) {
+                try {
+                    track.pause();
+                    track.flush();
+                    track.stop();
+                } catch (Throwable ignored) {}
+                try {
+                    track.release();
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     /**
      * Strict barge-in interruption sequence:
      * 1. Stop and flush audio playback
@@ -650,16 +992,7 @@ public class LocalVoiceEngine {
     public void interruptCurrentTurn() {
         activeTurnId.incrementAndGet();
         // 1. Stop and flush audio playback
-        isSpeaking.set(false);
-        synchronized (this) {
-            if (playbackTrack != null) {
-                try {
-                    playbackTrack.pause();
-                    playbackTrack.flush();
-                    playbackTrack.stop();
-                } catch (Throwable ignored) {}
-            }
-        }
+        stopNativeAudioPlayback();
         if (androidTts != null) {
             try {
                 androidTts.stop();
@@ -741,9 +1074,11 @@ public class LocalVoiceEngine {
             }
 
             int sessionId = audioRecord.getAudioSessionId();
+            boolean aecAvailable = AcousticEchoCanceler.isAvailable();
+            boolean nsAvailable = NoiseSuppressor.isAvailable();
             boolean aecEnabled = false;
             boolean nsEnabled = false;
-            if (AcousticEchoCanceler.isAvailable()) {
+            if (aecAvailable) {
                 try {
                     echoCanceler = AcousticEchoCanceler.create(sessionId);
                     if (echoCanceler != null) {
@@ -752,7 +1087,7 @@ public class LocalVoiceEngine {
                     }
                 } catch (Throwable ignored) {}
             }
-            if (NoiseSuppressor.isAvailable()) {
+            if (nsAvailable) {
                 try {
                     noiseSuppressor = NoiseSuppressor.create(sessionId);
                     if (noiseSuppressor != null) {
@@ -780,10 +1115,15 @@ public class LocalVoiceEngine {
                     0,
                     "LocalAudio:CaptureStart",
                     "AudioRecord 16kHz PCM16 active (source=" + chosenSource
+                            + ", sessionId=" + sessionId
                             + ", bufBytes=" + bufferSizeInBytes
-                            + ", aec=" + aecEnabled
-                            + ", ns=" + nsEnabled
+                            + ", aecAvailable=" + aecAvailable
+                            + ", aecEnabled=" + aecEnabled
+                            + ", nsAvailable=" + nsAvailable
+                            + ", nsEnabled=" + nsEnabled
                             + ", vadOnnx=" + (vadSession != null)
+                            + ", bargeInMode=" + bargeInMode
+                            + ", headsetConnected=" + isHeadsetConnected()
                             + ", idleVadThreshold=" + String.format(Locale.US, "%.2f", idleVadThreshold)
                             + ", bargeInThreshold=" + String.format(Locale.US, "%.2f", bargeInThreshold) + ")"
             );
@@ -793,6 +1133,7 @@ public class LocalVoiceEngine {
             List<short[]> utteranceFrames = new ArrayList<>();
             boolean capturingUtterance = false;
             boolean utteranceFromBargeIn = false;
+            boolean wasSpeaking = false;
             int consecutiveSpeechMs = 0;
             int consecutiveSilenceMs = 0;
             int bargeInSpeechMs = 0;
@@ -854,6 +1195,16 @@ public class LocalVoiceEngine {
                     heartbeatMaxVadProb = vadProb;
                 }
 
+                long now = System.currentTimeMillis();
+                boolean speakingNow = isSpeaking.get();
+                if (wasSpeaking && !speakingNow) {
+                    lastPlaybackEndTimestampMs = now;
+                }
+                wasSpeaking = speakingNow;
+                if (!speakingNow && lastPlaybackAudioUpdateMs > 0 && (now - lastPlaybackAudioUpdateMs) > 250L) {
+                    adaptivePlaybackRms = (now - lastPlaybackEndTimestampMs) > 600L ? 0.0 : (adaptivePlaybackRms * 0.85);
+                }
+
                 framesSinceHeartbeat++;
                 if (framesSinceHeartbeat >= 96) {
                     String vadMode = (vadSession != null && !vadOnnxFallbackLogged) ? "ONNX" : "DSP";
@@ -862,14 +1213,18 @@ public class LocalVoiceEngine {
                             "LocalAudio:Heartbeat",
                             String.format(
                                     Locale.US,
-                                    "3s mic capture stats: vadMode=%s, peakRms=%.4f, maxVadProb=%.3f, idleThresh=%.2f, capturing=%s, thinking=%s, speaking=%s",
+                                    "3s mic capture stats: vadMode=%s, peakRms=%.4f, maxVadProb=%.3f, idleThresh=%.2f, bargeThresh=%.2f, playbackRms=%.4f, headset=%s, bargeInMode=%s, capturing=%s, thinking=%s, speaking=%s",
                                     vadMode,
                                     heartbeatMaxRms,
                                     heartbeatMaxVadProb,
                                     idleVadThreshold,
+                                    bargeInThreshold,
+                                    adaptivePlaybackRms,
+                                    isHeadsetConnected(),
+                                    bargeInMode,
                                     capturingUtterance,
                                     isThinking.get(),
-                                    isSpeaking.get()
+                                    speakingNow
                             )
                     );
                     framesSinceHeartbeat = 0;
@@ -885,12 +1240,29 @@ public class LocalVoiceEngine {
                     }
                 }
 
-                // Check Barge-In ONLY while Sierra is actually speaking TTS audio (isSpeaking == true).
-                // While isThinking is true (Whisper STT or LLM prompt eval before TTS starts), do NOT
-                // trigger barge-in or apply speaker boost.
-                if (isSpeaking.get()) {
-                    float effectiveThreshold = Math.min(0.95f, bargeInThreshold + bargeInSpeakerBoost);
-                    if (vadProb >= effectiveThreshold) {
+                boolean headsetNow = isHeadsetConnected();
+                boolean bargeInPermitted = "on".equals(bargeInMode)
+                        || ("headphones_only".equals(bargeInMode) && headsetNow);
+
+                // In Off or speaker-only mode, ignore VAD while speaking and for 400ms after playback ends
+                boolean inSpeakerCooldown = !bargeInPermitted
+                        && (speakingNow || (lastPlaybackEndTimestampMs > 0 && (now - lastPlaybackEndTimestampMs) < 400L));
+                if (inSpeakerCooldown) {
+                    bargeInSpeechMs = 0;
+                    consecutiveSpeechMs = 0;
+                    if (capturingUtterance) {
+                        capturingUtterance = false;
+                        utteranceFromBargeIn = false;
+                        utteranceFrames.clear();
+                    }
+                    continue;
+                }
+
+                // Check Barge-In ONLY while Sierra is actually speaking TTS audio and barge-in is permitted
+                if (speakingNow) {
+                    float effectiveThreshold = bargeInThreshold;
+                    double requiredMicRms = headsetNow ? 0.015 : Math.max(0.04, adaptivePlaybackRms * 1.25);
+                    if (vadProb >= effectiveThreshold && frameRms >= requiredMicRms) {
                         bargeInSpeechMs += FRAME_DURATION_MS;
                         if (bargeInSpeechMs >= bargeInSustainedMs) {
                             int interruptedTurn = activeTurnId.get();
@@ -1380,13 +1752,18 @@ public class LocalVoiceEngine {
         if (turnId > 0 && speaking) {
             activeTurnId.set(turnId);
         }
-        this.isSpeaking.set(speaking);
+        boolean wasSpeaking = this.isSpeaking.getAndSet(speaking);
         if (speaking) {
             this.isThinking.set(false);
-        } else if (thinking != null && !thinking) {
-            this.isThinking.set(false);
-            if (sessionActive.get()) {
-                listener.onStatusChanged("listening", "turn_ready");
+        } else {
+            if (wasSpeaking) {
+                this.lastPlaybackEndTimestampMs = System.currentTimeMillis();
+            }
+            if (thinking != null && !thinking) {
+                this.isThinking.set(false);
+                if (sessionActive.get()) {
+                    listener.onStatusChanged("listening", "turn_ready");
+                }
             }
         }
     }
@@ -1413,6 +1790,7 @@ public class LocalVoiceEngine {
             } catch (Throwable ignored) {}
             audioRecord = null;
         }
+        restoreAudioMode();
     }
 
     public String getThermalStatusString() {

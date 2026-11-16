@@ -77,7 +77,10 @@ import {
   setChatSpeechEnabled,
   migrateVoiceConfigs,
   getConversationSummaries,
+  deleteConversationSummary,
+  clearConversationSummaries,
   MAX_CONVERSATION_SUMMARIES,
+  type ConversationSummary,
   isBackgroundLiveEnabled,
   setBackgroundLiveEnabled,
   isWakeWordEnabled,
@@ -173,6 +176,7 @@ import {
   useSettings,
   validateHttpEndpoint,
   validateWsEndpoint,
+  type BargeInModeSetting,
   type ProviderId,
 } from '../lib/settingsStore';
 
@@ -286,6 +290,7 @@ export default function SettingsView({
       : settings.live.openRouterCustomSlug || '';
   const thinkingLevel = settings.live.thinkingLevel || 'LOW';
   const bargeInSensitivity = settings.live.bargeInSensitivity;
+  const bargeInMode: BargeInModeSetting = settings.live.local?.bargeInMode || 'headphones_only';
   const audioOutputMode = settings.live.audioOutputMode;
   const responseSpeed = settings.responseSpeed;
 
@@ -299,8 +304,19 @@ export default function SettingsView({
   const [showAdvancedDebug, setShowAdvancedDebug] = useState(false);
   const [showIntegrationsPanel, setShowIntegrationsPanel] = useState(false);
 
-  // Backup state
-  const [summariesCount, setSummariesCount] = useState<number>(() => getConversationSummaries().length);
+  // Backup & Memory Manager state (scoped per active identity)
+  const [summariesList, setSummariesList] = useState<ConversationSummary[]>(() =>
+    getConversationSummaries(settings.activeIdentity)
+  );
+  const [showClearAllConfirm, setShowClearAllConfirm] = useState(false);
+  const summariesCount = summariesList.length;
+  const refreshMemorySummaries = (identityOverride?: CompanionIdentity) => {
+    setSummariesList(getConversationSummaries(identityOverride || settings.activeIdentity));
+  };
+  useEffect(() => {
+    refreshMemorySummaries(settings.activeIdentity);
+    setShowClearAllConfirm(false);
+  }, [settings.activeIdentity]);
   const backupFileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   // Persona & Voice modals / sliders
@@ -698,7 +714,7 @@ export default function SettingsView({
       try {
         const text = String(reader.result || '');
         const result = importLocalBackupData(text);
-        setSummariesCount(getConversationSummaries().length);
+        refreshMemorySummaries(settings.activeIdentity);
         if (typeof localStorage !== 'undefined') {
           setCustomDirectives(localStorage.getItem('sierra_custom_directives') || '');
         }
@@ -1749,6 +1765,56 @@ export default function SettingsView({
                             </div>
                           </div>
                         </div>
+
+                        <div className="pt-2 border-t border-[#C8CDD3]/10 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] font-bold text-[#C8CDD3]/75 uppercase tracking-wider">
+                              Barge-in Mode
+                            </span>
+                            <span className="text-[10px] text-[#C8CDD3]/60">
+                              Headphones only ignores speaker echo + 400ms cooldown
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {(
+                              [
+                                { id: 'off', label: 'Off' },
+                                { id: 'headphones_only', label: 'Headphones only' },
+                                { id: 'on', label: 'On' },
+                              ] as Array<{ id: BargeInModeSetting; label: string }>
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                data-testid={`settings-barge-in-mode-${opt.id}`}
+                                onClick={() => {
+                                  updateSettings((draft) => {
+                                    draft.live.local.bargeInMode = opt.id;
+                                    return draft;
+                                  });
+                                  toast.success(`Barge-in set to ${opt.label}`);
+                                }}
+                                style={
+                                  bargeInMode === opt.id
+                                    ? {
+                                        backgroundColor: `rgba(${accentRgb}, 0.16)`,
+                                        borderColor: accentHex,
+                                        color: accentHex,
+                                      }
+                                    : undefined
+                                }
+                                className={cn(
+                                  'min-h-[40px] rounded-xl text-[11px] font-semibold border transition-all px-2',
+                                  bargeInMode === opt.id
+                                    ? ''
+                                    : 'bg-[#0F1520] border-[#C8CDD3]/20 text-[#C8CDD3]/75 hover:text-white'
+                                )}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
                       </div>
 
                       {/* Text Chat Speech (TTS Provider) */}
@@ -2189,6 +2255,104 @@ export default function SettingsView({
                             <Upload className="w-3.5 h-3.5 text-cyan-400" /> Import Backup
                           </Button>
                         </div>
+                      </div>
+
+                      {/* On-Device Memory Management (per active identity) */}
+                      <div className="p-4 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-display font-bold text-white uppercase tracking-wider">
+                              On-Device Memory ({settings.activeIdentity === 'tyler' ? 'Tyler' : 'Sierra'})
+                            </span>
+                            <span
+                              data-testid="memory-count-badge"
+                              className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[#0F1520] border border-[#C8CDD3]/20 text-cyan-300"
+                            >
+                              {summariesCount}/{MAX_CONVERSATION_SUMMARIES}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {showClearAllConfirm ? (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  data-testid="memory-clear-all-confirm-btn"
+                                  onClick={() => {
+                                    clearConversationSummaries(settings.activeIdentity);
+                                    refreshMemorySummaries(settings.activeIdentity);
+                                    setShowClearAllConfirm(false);
+                                    toast.success(
+                                      `Cleared ${settings.activeIdentity === 'tyler' ? 'Tyler' : 'Sierra'} memory summaries.`
+                                    );
+                                  }}
+                                  className="min-h-[36px] text-xs px-3 rounded-xl"
+                                >
+                                  Confirm Clear
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => setShowClearAllConfirm(false)}
+                                  className="min-h-[36px] border-[#C8CDD3]/25 text-slate-300 text-xs px-3 rounded-xl"
+                                >
+                                  Cancel
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                data-testid="memory-clear-all-btn"
+                                disabled={summariesCount === 0}
+                                onClick={() => setShowClearAllConfirm(true)}
+                                className="min-h-[36px] border-red-800/50 text-red-300 hover:bg-red-950/40 text-xs px-3 rounded-xl gap-1.5"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Clear all
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+
+                        {summariesList.length === 0 ? (
+                          <p className="text-[11px] text-[#C8CDD3]/60 py-2">
+                            No saved memories yet for {settings.activeIdentity === 'tyler' ? 'Tyler' : 'Sierra'}.
+                          </p>
+                        ) : (
+                          <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
+                            {[...summariesList].reverse().map((item) => (
+                              <div
+                                key={item.id}
+                                data-testid="memory-summary-item"
+                                className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-[#0F1520] border border-[#C8CDD3]/15"
+                              >
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex items-center gap-2 text-[10px] text-[#C8CDD3]/60 font-mono">
+                                    <span>#{item.seqId ?? '?'}</span>
+                                    <span className="uppercase">{item.source}</span>
+                                    <span>{new Date(item.updatedAt).toLocaleDateString()}</span>
+                                  </div>
+                                  <p className="text-xs text-slate-200 break-words leading-snug">
+                                    {item.summary}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  data-testid="memory-delete-item-btn"
+                                  aria-label={`Delete memory ${item.seqId ?? item.id}`}
+                                  onClick={() => {
+                                    deleteConversationSummary(item.id, settings.activeIdentity);
+                                    refreshMemorySummaries(settings.activeIdentity);
+                                    toast.success('Memory entry removed');
+                                  }}
+                                  className="shrink-0 p-2 rounded-lg text-[#C8CDD3]/60 hover:text-red-300 hover:bg-red-950/30 transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
 
                       {/* Compatibility Matrix */}

@@ -26,11 +26,114 @@ import {
   OPENROUTER_TTS_DEFAULT_VOICE,
 } from './persona';
 import { getProviderHttpEndpoint } from './settingsStore';
+import { getSierraLocalVoicePlugin } from './localVoiceEngine';
 
 let isSpeakingActive = false;
 let currentUtterance: SpeechSynthesisUtterance | null = null;
 let currentAudioElement: HTMLAudioElement | null = null;
 let activeAbortController: AbortController | null = null;
+let playbackGenerationToken = 0;
+
+export const OPENROUTER_HEYGEN_VOICE_MAP: Record<string, string> = {
+  Aoede: OPENROUTER_TTS_DEFAULT_VOICE,
+  Kore: OPENROUTER_TTS_DEFAULT_VOICE,
+  Charon: OPENROUTER_TTS_DEFAULT_VOICE,
+  Fenrir: OPENROUTER_TTS_DEFAULT_VOICE,
+  Puck: OPENROUTER_TTS_DEFAULT_VOICE,
+};
+
+export interface EffectiveOpenRouterVoiceResolution {
+  requestedVoice: string;
+  effectiveVoice: string;
+  accent: string;
+  tone: string;
+  presetRemapped: boolean;
+  ignoredAccentOrTone: boolean;
+  statusLabel: string;
+}
+
+/**
+ * Resolves which voice OpenRouter HeyGen TTS actually uses and flags when a preset
+ * voice/accent/tone is remapped or ignored by the remote endpoint.
+ */
+export function resolveOpenRouterTtsVoice(options: {
+  requestedVoice?: string;
+  accent?: string;
+  tone?: string;
+}): EffectiveOpenRouterVoiceResolution {
+  const requested = (options.requestedVoice || '').trim() || OPENROUTER_TTS_DEFAULT_VOICE;
+  const accent = (options.accent || 'Default').trim() || 'Default';
+  const tone = (options.tone || 'Default').trim() || 'Default';
+
+  const isGeminiPreset = SUPPORTED_LIVE_VOICES.includes(requested as any);
+  const isDeviceTtsId = requested.startsWith('tts-');
+  const effectiveVoice =
+    isGeminiPreset || isDeviceTtsId
+      ? OPENROUTER_HEYGEN_VOICE_MAP[requested] || OPENROUTER_TTS_DEFAULT_VOICE
+      : requested;
+
+  const presetRemapped = effectiveVoice.toLowerCase() !== requested.toLowerCase();
+  const ignoredAccentOrTone =
+    (accent.toLowerCase() !== 'default' && accent.toLowerCase() !== 'all') ||
+    (tone.toLowerCase() !== 'default' && tone.toLowerCase() !== 'all');
+
+  const statusLabel = presetRemapped
+    ? `${effectiveVoice} (HeyGen default; ${requested} preset unused)`
+    : effectiveVoice;
+
+  return {
+    requestedVoice: requested,
+    effectiveVoice,
+    accent,
+    tone,
+    presetRemapped,
+    ignoredAccentOrTone,
+    statusLabel,
+  };
+}
+
+/**
+ * Returns the concise human-readable effective voice label shown in the Live Voice status bar.
+ */
+export function getEffectiveLiveVoiceLabel(options: {
+  liveProvider: 'gemini' | 'openrouter' | 'local';
+  ttsProvider: 'native' | 'openrouter';
+  requestedVoice: string;
+  accent?: string;
+  tone?: string;
+}): { effectiveVoice: string; label: string; note?: string } {
+  if (options.liveProvider === 'gemini') {
+    const clean = options.requestedVoice || 'Aoede';
+    return { effectiveVoice: clean, label: `Gemini · ${clean}` };
+  }
+  if (options.ttsProvider === 'openrouter') {
+    const mapped = resolveOpenRouterTtsVoice({
+      requestedVoice: options.requestedVoice,
+      accent: options.accent,
+      tone: options.tone,
+    });
+    return {
+      effectiveVoice: mapped.effectiveVoice,
+      label: `OpenRouter HeyGen · ${mapped.effectiveVoice}`,
+      note: mapped.presetRemapped ? `${mapped.requestedVoice} preset unused by HeyGen` : undefined,
+    };
+  }
+  const clean = options.requestedVoice || 'Default';
+  return { effectiveVoice: clean, label: `Android TTS (${clean})` };
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  if (typeof btoa === 'function') {
+    return btoa(binary);
+  }
+  return Buffer.from(bytes).toString('base64');
+}
 
 type SpeakingStatusListener = (isSpeaking: boolean) => void;
 const speakingStatusListeners = new Set<SpeakingStatusListener>();
@@ -288,10 +391,12 @@ export async function probeVoice(voice: VoiceOption): Promise<ProbeResult> {
 }
 
 /**
- * Stops any ongoing text-to-speech output (native, web speech, or OpenRouter audio),
- * aborts pending OpenRouter requests, clears the chunk queue, and logs TTS:Stop.
+ * Stops any ongoing text-to-speech output (native AudioTrack, TextToSpeech, web speech, or OpenRouter audio),
+ * aborts pending OpenRouter requests, clears the chunk queue, and increments playbackGenerationToken
+ * so in-flight chunks never fall back to native TTS after an intentional stop or barge-in.
  */
 export async function stopSpeaking(reason: string = 'Stopped'): Promise<void> {
+  playbackGenerationToken += 1;
   const wasSpeaking = isSpeakingActive || activeAbortController !== null || currentAudioElement !== null;
   setSpeakingActiveState(false);
 
@@ -328,8 +433,12 @@ export async function stopSpeaking(reason: string = 'Stopped'): Promise<void> {
     }
   }
 
-  // Capacitor Native TextToSpeech stop
+  // Capacitor Native AudioTrack + TextToSpeech stop
   if (Capacitor.isNativePlatform()) {
+    try {
+      const plugin = getSierraLocalVoicePlugin();
+      await plugin.stopAudioPlayback?.().catch(() => {});
+    } catch {}
     try {
       await TextToSpeech.stop();
     } catch (err: any) {
@@ -461,7 +570,15 @@ async function fetchOpenRouterChunkWav(
   apiKey: string,
   voice: string,
   signal: AbortSignal,
-): Promise<{ ok: boolean; wavBlob?: Blob; error?: string; latencyMs: number; bytes: number }> {
+): Promise<{
+  ok: boolean;
+  wavBlob?: Blob;
+  pcmBytes?: Uint8Array;
+  aborted?: boolean;
+  error?: string;
+  latencyMs: number;
+  bytes: number;
+}> {
   const startTime = Date.now();
   const baseHttp = getProviderHttpEndpoint('openrouter').replace(/\/+$/, '');
   const resolvedEndpoint = `${baseHttp}/audio/speech`;
@@ -515,15 +632,17 @@ async function fetchOpenRouterChunkWav(
     return {
       ok: true,
       wavBlob,
+      pcmBytes: pcmUint8,
       latencyMs,
       bytes: rawBytes,
     };
   } catch (err: any) {
     const latencyMs = Date.now() - startTime;
-    const isTimeout = err?.name === 'AbortError';
+    const isAborted = err?.name === 'AbortError' || signal.aborted;
     return {
       ok: false,
-      error: isTimeout ? 'Request aborted/timeout' : (err?.message || 'Network error'),
+      aborted: isAborted,
+      error: isAborted ? 'Request aborted/timeout' : (err?.message || 'Network error'),
       latencyMs,
       bytes: 0,
     };
@@ -664,39 +783,108 @@ export function computeNativeVoiceParameters(options: {
 }
 
 /**
- * Plays an individual audio Blob through HTMLAudioElement.
+ * Plays an individual audio chunk: uses native Android AudioTrack (USAGE_VOICE_COMMUNICATION)
+ * when running in Capacitor native so hardware AEC has a clean reference signal, and HTMLAudioElement on web.
+ * Returns { interrupted: true } if stopped/barge-in aborted playback cleanly.
  */
-async function playAudioBlob(wavBlob: Blob): Promise<void> {
-  if (!isSpeakingActive) return;
+async function playAudioChunkWithAecRouting(options: {
+  wavBlob: Blob;
+  pcmBytes?: Uint8Array;
+  token: number;
+  signal: AbortSignal;
+  turnId?: number;
+}): Promise<{ interrupted: boolean }> {
+  const { wavBlob, pcmBytes, token, signal, turnId } = options;
+  if (!isSpeakingActive || signal.aborted || token !== playbackGenerationToken) {
+    return { interrupted: true };
+  }
+
+  // Prefer native AudioTrack with USAGE_VOICE_COMMUNICATION on Android
+  if (Capacitor.isNativePlatform() && pcmBytes && pcmBytes.length > 0) {
+    const plugin = getSierraLocalVoicePlugin();
+    if (typeof plugin.playPcmAudio === 'function') {
+      const validLength = pcmBytes.length % 2 === 0 ? pcmBytes.length : pcmBytes.length - 1;
+      const sliced = validLength === pcmBytes.length ? pcmBytes : pcmBytes.subarray(0, validLength);
+      const pcmBase64 = uint8ArrayToBase64(sliced);
+      const res = await plugin.playPcmAudio({
+        pcmBase64,
+        sampleRate: 44100,
+        turnId,
+      });
+      if (res?.interrupted || signal.aborted || token !== playbackGenerationToken) {
+        return { interrupted: true };
+      }
+      if (!res?.ok) {
+        throw new Error(res?.reason || 'Native AudioTrack playback failed');
+      }
+      return { interrupted: false };
+    }
+  }
+
   const audioUrl = URL.createObjectURL(wavBlob);
   try {
     await new Promise<void>((resolve, reject) => {
+      if (!isSpeakingActive || signal.aborted || token !== playbackGenerationToken) {
+        URL.revokeObjectURL(audioUrl);
+        resolve();
+        return;
+      }
       const audio = new Audio(audioUrl);
       currentAudioElement = audio;
 
-      audio.onended = () => {
+      const onAbort = () => {
+        try {
+          audio.pause();
+          audio.src = '';
+        } catch {}
         URL.revokeObjectURL(audioUrl);
-        currentAudioElement = null;
+        if (currentAudioElement === audio) currentAudioElement = null;
+        resolve();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      audio.onended = () => {
+        signal.removeEventListener('abort', onAbort);
+        URL.revokeObjectURL(audioUrl);
+        if (currentAudioElement === audio) currentAudioElement = null;
         resolve();
       };
 
       audio.onerror = () => {
+        signal.removeEventListener('abort', onAbort);
         URL.revokeObjectURL(audioUrl);
-        currentAudioElement = null;
-        reject(new Error('Audio element playback failed'));
+        if (currentAudioElement === audio) currentAudioElement = null;
+        if (signal.aborted || token !== playbackGenerationToken || !isSpeakingActive) {
+          resolve();
+        } else {
+          reject(new Error('Audio element playback failed'));
+        }
       };
 
       audio.play().catch((playErr) => {
+        signal.removeEventListener('abort', onAbort);
         URL.revokeObjectURL(audioUrl);
-        currentAudioElement = null;
-        reject(playErr);
+        if (currentAudioElement === audio) currentAudioElement = null;
+        if (signal.aborted || token !== playbackGenerationToken || !isSpeakingActive) {
+          resolve();
+        } else {
+          reject(playErr);
+        }
       });
     });
   } catch (e) {
     URL.revokeObjectURL(audioUrl);
     currentAudioElement = null;
+    if (signal.aborted || token !== playbackGenerationToken || !isSpeakingActive) {
+      return { interrupted: true };
+    }
     throw e;
   }
+
+  if (signal.aborted || token !== playbackGenerationToken) {
+    return { interrupted: true };
+  }
+  return { interrupted: false };
 }
 
 /**
@@ -704,16 +892,19 @@ async function playAudioBlob(wavBlob: Blob): Promise<void> {
  * 1. Splits reply into 200-300 char sentence chunks.
  * 2. Fetches chunk 0 immediately (omitting `speed` so HeyGen Voice succeeds with 200 OK) and begins playback as soon as it arrives.
  * 3. Prefetches chunk N+1 in the background while chunk N is playing.
- * 4. Falls back to native TTS per-chunk (applying `speed` only on the native fallback) if a chunk request fails.
- * 5. Logs reply-received to first-audio latency, per-chunk latency, playback start/end, and errors.
+ * 4. Routes Android playback through native AudioTrack (`USAGE_VOICE_COMMUNICATION`) for hardware AEC reference.
+ * 5. Never falls back to native TTS when interrupted via stopSpeaking / barge-in / abort.
  */
 export async function playOpenRouterTts(options: {
   text: string;
   voice?: string;
+  accent?: string;
+  tone?: string;
   speed?: number;
+  turnId?: number;
   source: 'chat' | 'test';
   replyReceivedTime?: number;
-}): Promise<{ ok: boolean; error?: string }> {
+}): Promise<{ ok: boolean; interrupted?: boolean; error?: string }> {
   const replyReceived = options.replyReceivedTime || Date.now();
   const apiKey = getOpenRouterApiKey();
   if (!apiKey) {
@@ -724,48 +915,64 @@ export async function playOpenRouterTts(options: {
   const clean = cleanTextForSpeech(options.text);
   if (!clean) return { ok: true };
 
-  // 200-300 character conversational chunks (split at . ! ? \n)
   const chunks = splitTextIntoSentenceChunks(clean, 250);
   if (chunks.length === 0) return { ok: true };
 
-  const rawRequestedVoice = (options.voice || '').trim();
-  // HeyGen on OpenRouter uses 'nadine' by default; if user explicitly selected an OpenRouter/HeyGen voice ID, pass it
-  const voice =
-    rawRequestedVoice && !SUPPORTED_LIVE_VOICES.includes(rawRequestedVoice as any) && !rawRequestedVoice.startsWith('tts-')
-      ? rawRequestedVoice
-      : OPENROUTER_TTS_DEFAULT_VOICE;
+  const voiceInfo = resolveOpenRouterTtsVoice({
+    requestedVoice: options.voice,
+    accent: options.accent,
+    tone: options.tone,
+  });
+  const voice = voiceInfo.effectiveVoice;
 
   await stopSpeaking('New playback started');
+  const myToken = playbackGenerationToken;
   setSpeakingActiveState(true);
 
   const controller = new AbortController();
   activeAbortController = controller;
 
   let firstAudioStarted = false;
+  let wasInterrupted = false;
 
   addDebugLog(
     'TTS:OpenRouter',
-    `[Config] model=${OPENROUTER_TTS_MODEL}, voice=${voice} (selected=${rawRequestedVoice || voice}) (speed omitted for HeyGen TTS; applied only on native fallback)`
+    `[Config] model=${OPENROUTER_TTS_MODEL}, voice=${voice} (selected=${voiceInfo.requestedVoice}) (speed omitted for HeyGen TTS; applied only on native fallback)`,
   );
+  if (voiceInfo.presetRemapped || voiceInfo.ignoredAccentOrTone) {
+    addDebugLog(
+      'TTS:VoiceMap',
+      `[VoiceMap] OpenRouter HeyGen remapped requested="${voiceInfo.requestedVoice}" -> "${voice}" (accent="${voiceInfo.accent}" & tone="${voiceInfo.tone}" ignored by HeyGen TTS endpoint)`,
+    );
+  }
 
   try {
-    // Pipeline: start prefetching chunk 0 without `speed`
     let nextChunkPromise = fetchOpenRouterChunkWav(chunks[0], apiKey, voice, controller.signal);
 
     for (let i = 0; i < chunks.length; i++) {
-      if (!isSpeakingActive || controller.signal.aborted) {
+      if (!isSpeakingActive || controller.signal.aborted || myToken !== playbackGenerationToken) {
+        wasInterrupted = true;
         break;
       }
 
-      // Wait for current chunk's fetch to finish
       const currentResult = await nextChunkPromise;
 
-      // Start prefetching next chunk immediately while current chunk plays
-      if (i + 1 < chunks.length && isSpeakingActive && !controller.signal.aborted) {
+      if (
+        i + 1 < chunks.length &&
+        isSpeakingActive &&
+        !controller.signal.aborted &&
+        myToken === playbackGenerationToken
+      ) {
         nextChunkPromise = fetchOpenRouterChunkWav(chunks[i + 1], apiKey, voice, controller.signal);
       }
 
-      if (!isSpeakingActive || controller.signal.aborted) {
+      if (
+        currentResult.aborted ||
+        !isSpeakingActive ||
+        controller.signal.aborted ||
+        myToken !== playbackGenerationToken
+      ) {
+        wasInterrupted = true;
         break;
       }
 
@@ -775,28 +982,42 @@ export async function playOpenRouterTts(options: {
           firstAudioStarted = true;
           addDebugLog(
             'TTS:OpenRouter',
-            `[Timing] reply-received to first-audio-start: ${timeToFirstAudio}ms | totalChunks: ${chunks.length}`
+            `[Timing] reply-received to first-audio-start: ${timeToFirstAudio}ms | totalChunks: ${chunks.length}`,
           );
         }
 
         addDebugLog(
           'TTS:OpenRouter',
-          `status: chunk_ok, chunk: ${i + 1}/${chunks.length}, reqLatency: ${currentResult.latencyMs}ms, bytes: ${currentResult.bytes}, playback: START`
+          `status: chunk_ok, chunk: ${i + 1}/${chunks.length}, reqLatency: ${currentResult.latencyMs}ms, bytes: ${currentResult.bytes}, playback: START`,
         );
 
         try {
-          await playAudioBlob(currentResult.wavBlob);
+          const playOutcome = await playAudioChunkWithAecRouting({
+            wavBlob: currentResult.wavBlob,
+            pcmBytes: currentResult.pcmBytes,
+            token: myToken,
+            signal: controller.signal,
+            turnId: options.turnId,
+          });
+          if (playOutcome.interrupted || myToken !== playbackGenerationToken || controller.signal.aborted) {
+            wasInterrupted = true;
+            addDebugLog('TTS:OpenRouter', `status: interrupted, chunk: ${i + 1}/${chunks.length} (skipping fallback)`);
+            break;
+          }
           addDebugLog(
             'TTS:OpenRouter',
-            `status: chunk_done, chunk: ${i + 1}/${chunks.length}, playback: END`
+            `status: chunk_done, chunk: ${i + 1}/${chunks.length}, playback: END`,
           );
         } catch (playErr: any) {
+          if (myToken !== playbackGenerationToken || controller.signal.aborted || !isSpeakingActive) {
+            wasInterrupted = true;
+            break;
+          }
           addDebugLog(
             'TTS:OpenRouter',
-            `status: playback_error, chunk: ${i + 1}/${chunks.length}, error: "${playErr?.message || playErr}", falling back to native TTS for chunk`
+            `status: playback_error, chunk: ${i + 1}/${chunks.length}, error: "${playErr?.message || playErr}", falling back to native TTS for chunk`,
           );
           const chatCfg = getChatVoiceConfig();
-          // Per-chunk native fallback on playback error (apply speed here)
           await executeSpeechCore({
             text: chunks[i],
             voiceId: chatCfg.voiceId,
@@ -811,17 +1032,25 @@ export async function playOpenRouterTts(options: {
           });
         }
       } else {
-        // Chunk request failed: log error and fall back to native TTS for this chunk only (apply speed here)
+        if (
+          currentResult.aborted ||
+          myToken !== playbackGenerationToken ||
+          controller.signal.aborted ||
+          !isSpeakingActive
+        ) {
+          wasInterrupted = true;
+          break;
+        }
         addDebugLog(
           'TTS:OpenRouter',
-          `status: chunk_error, chunk: ${i + 1}/${chunks.length}, reqLatency: ${currentResult.latencyMs}ms, error: "${currentResult.error}", falling back to native TTS for chunk`
+          `status: chunk_error, chunk: ${i + 1}/${chunks.length}, reqLatency: ${currentResult.latencyMs}ms, error: "${currentResult.error}", falling back to native TTS for chunk`,
         );
 
         if (!firstAudioStarted) {
           firstAudioStarted = true;
           addDebugLog(
             'TTS:OpenRouter',
-            `[Timing] reply-received to first-audio-start (fallback): ${Date.now() - replyReceived}ms`
+            `[Timing] reply-received to first-audio-start (fallback): ${Date.now() - replyReceived}ms`,
           );
         }
 
@@ -841,17 +1070,21 @@ export async function playOpenRouterTts(options: {
       }
     }
   } catch (err: any) {
-    if (err?.name !== 'AbortError') {
+    if (err?.name === 'AbortError' || controller.signal.aborted || myToken !== playbackGenerationToken) {
+      wasInterrupted = true;
+    } else {
       addDebugLog('TTS:OpenRouter', `status: fatal_error, error: "${err?.message || err}"`);
     }
   } finally {
     if (activeAbortController === controller) {
       activeAbortController = null;
     }
-    setSpeakingActiveState(false);
+    if (myToken === playbackGenerationToken) {
+      setSpeakingActiveState(false);
+    }
   }
 
-  return { ok: true };
+  return { ok: true, interrupted: wasInterrupted };
 }
 
 /**
@@ -1058,14 +1291,16 @@ export async function speakTextChatReply(text: string): Promise<void> {
     const res = await playOpenRouterTts({
       text,
       voice: voiceId || OPENROUTER_TTS_DEFAULT_VOICE,
+      accent: chatCfg.accent,
+      tone: chatCfg.tone,
       speed: rate,
       source: 'chat',
       replyReceivedTime: Date.now(),
     });
-    if (res.ok) {
+    if (res.ok || res.interrupted) {
       return;
     }
-    // Fall back to native on failure
+    // Fall back to native on actual remote/playback failure (never on intentional stop)
     addDebugLog('TTS:OpenRouter', `Falling back to native TTS due to OpenRouter failure (${res.error})`);
   }
 
@@ -1096,8 +1331,9 @@ export async function speakLiveSentenceWithConfiguredProvider(options: {
   tone?: string;
   speed?: number;
   pitch?: number;
+  turnId?: number;
   forceNativeTts?: boolean;
-}): Promise<{ ok: boolean; providerUsed: 'openrouter' | 'native'; error?: string }> {
+}): Promise<{ ok: boolean; interrupted?: boolean; providerUsed: 'openrouter' | 'native'; error?: string }> {
   const identity = options.identity || getActiveIdentity();
   const personaId = options.personaId || getActivePersonaId();
   const chatCfg = getChatVoiceConfig(personaId, identity);
@@ -1116,10 +1352,16 @@ export async function speakLiveSentenceWithConfiguredProvider(options: {
     const res = await playOpenRouterTts({
       text: options.sentence,
       voice: voiceId || OPENROUTER_TTS_DEFAULT_VOICE,
+      accent,
+      tone,
       speed,
+      turnId: options.turnId,
       source: 'chat',
       replyReceivedTime: Date.now(),
     });
+    if (res.interrupted) {
+      return { ok: true, interrupted: true, providerUsed: 'openrouter' };
+    }
     if (res.ok) {
       return { ok: true, providerUsed: 'openrouter' };
     }
@@ -1129,6 +1371,7 @@ export async function speakLiveSentenceWithConfiguredProvider(options: {
     );
   }
 
+  const startToken = playbackGenerationToken;
   setSpeakingActiveState(true);
   const nativeRes = await executeSpeechCore({
     text: options.sentence,
@@ -1142,9 +1385,12 @@ export async function speakLiveSentenceWithConfiguredProvider(options: {
     source: 'chat',
     preserveQueue: true,
   });
-  setSpeakingActiveState(false);
+  if (startToken === playbackGenerationToken) {
+    setSpeakingActiveState(false);
+  }
   return {
     ok: nativeRes.ok,
+    interrupted: startToken !== playbackGenerationToken,
     providerUsed: 'native',
     error: nativeRes.error,
   };
@@ -1228,10 +1474,12 @@ export async function testVoicePlayback(
     const res = await playOpenRouterTts({
       text,
       voice: voiceId || OPENROUTER_TTS_DEFAULT_VOICE,
+      accent,
+      tone,
       speed: rate,
       source: 'test',
     });
-    if (res.ok) {
+    if (res.ok || res.interrupted) {
       return { ok: true };
     }
     addDebugLog('TTS:OpenRouter', `OpenRouter test failed (${res.error}), falling back to native TTS`);

@@ -1510,8 +1510,22 @@ test("On-Device Conversation Memory (30-Entry Cap), Prompt Injection, Backup Exp
   assert.strictEqual(stored[0].id, "conv-6", "Oldest entries (1..5) must be dropped");
   assert.strictEqual(stored[stored.length - 1].id, "conv-35", "Newest entry (35) must be retained");
 
-  // 2. Verify summaries and honesty directives are injected into both Sierra and Tyler system prompts
+  // 2. Verify summaries and honesty directives are injected cleanly for Sierra and isolated from Tyler
   const sierraPrompt = buildSierraSystemInstruction("classy", "sfw", undefined, undefined, "sierra");
+  const tylerPromptBefore = buildSierraSystemInstruction("confident", "mature", undefined, undefined, "tyler");
+  assert.strictEqual(
+    tylerPromptBefore.includes("Discussed subject number 35 in detail."),
+    false,
+    "Tyler prompt must not receive Sierra's conversation summaries"
+  );
+  saveConversationSummary({
+    id: "tyler-conv-1",
+    identity: "tyler",
+    source: "chat",
+    title: "Tyler Topic",
+    summary: "Discussed subject number 35 in detail.",
+    updatedAt: 2000,
+  });
   const tylerPrompt = buildSierraSystemInstruction("confident", "mature", undefined, undefined, "tyler");
 
   for (const prompt of [sierraPrompt, tylerPrompt]) {
@@ -1521,7 +1535,7 @@ test("On-Device Conversation Memory (30-Entry Cap), Prompt Injection, Backup Exp
     );
     assert.ok(
       prompt.includes("Discussed subject number 35 in detail."),
-      "Prompt must inject the most recent conversation summaries"
+      "Prompt must inject the most recent conversation summaries for that identity"
     );
     assert.ok(
       prompt.includes("only know what is in the injected summaries and current chat"),
@@ -1537,6 +1551,8 @@ test("On-Device Conversation Memory (30-Entry Cap), Prompt Injection, Backup Exp
       "Prompt must forbid claiming unsupported abilities such as a wake word"
     );
   }
+  // Remove Tyler's extra entry so the backup export/import assertions below keep 30 Sierra summaries
+  clearConversationSummaries("tyler");
 
   // 3. Verify JSON Export and Import backup round-trip
   const backupJson = exportLocalBackupData();
@@ -6847,6 +6863,382 @@ test("Single Source of Truth v3, Endpoints, Validation, Key Trimming & Test Conn
     true,
     "Settings must hide WebSocket URL field when provider does not support WebSockets"
   );
+});
+
+test("Echo/Barge-In Loop Prevention, Voice Label Mapping & Hardened On-Device Memory", async () => {
+  const fsMod = await import("node:fs");
+  const {
+    shouldDropEchoTranscript,
+    recordSpokenSegment,
+  } = await import("../src/lib/echoFilter");
+  const {
+    evaluateBargeInDecision,
+  } = await import("../src/components/LiveVoice");
+  const {
+    LocalVoiceTurnStateMachine,
+    DEFAULT_LOCAL_VOICE_SETTINGS,
+  } = await import("../src/lib/localVoiceEngine");
+  const {
+    getSettings,
+  } = await import("../src/lib/settingsStore");
+  const {
+    resolveOpenRouterTtsVoice,
+    getEffectiveLiveVoiceLabel,
+    speakLiveSentenceWithConfiguredProvider,
+    stopSpeaking,
+  } = await import("../src/lib/ttsService");
+  const {
+    clearConversationSummaries,
+    getConversationSummaries,
+    getAllConversationSummaries,
+    deleteConversationSummary,
+    saveConversationSummary,
+    summarizeAndSaveConversation,
+    buildSierraSystemInstruction,
+    setActiveIdentity,
+    setSelectedVoiceProvider,
+    setOpenRouterApiKey,
+  } = await import("../src/lib/persona");
+
+  // Mock clean localStorage
+  const store: Record<string, string> = {};
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (k in store ? store[k] : null),
+    setItem: (k: string, v: string) => {
+      store[k] = String(v);
+    },
+    removeItem: (k: string) => {
+      delete store[k];
+    },
+    clear: () => {
+      for (const k of Object.keys(store)) delete store[k];
+    },
+  };
+
+  localStorage.clear();
+  const defaults = getSettings();
+
+  // 1. Unified Barge-in settings & defaults
+  assert.strictEqual(defaults.live.local.bargeInMode, "headphones_only");
+  assert.strictEqual(DEFAULT_LOCAL_VOICE_SETTINGS.bargeInMode, "headphones_only");
+  assert.strictEqual(DEFAULT_LOCAL_VOICE_SETTINGS.bargeInThreshold, 0.85);
+  assert.strictEqual(DEFAULT_LOCAL_VOICE_SETTINGS.bargeInSpeakerBoost, 0);
+  assert.strictEqual(DEFAULT_LOCAL_VOICE_SETTINGS.bargeInSustainedMs, 800);
+
+  // 2. Echo Transcript Filter (substring, >=60% token overlap, <=3 words during/post playback)
+  const now = 100_000;
+  const segments = recordSpokenSegment(
+    [],
+    "Sure, I can help you organize an inventory of everything in your workshop today.",
+    now - 2_000
+  );
+
+  const subDrop = shouldDropEchoTranscript({
+    transcript: "an inventory.",
+    recentSegments: segments,
+    isSpeaking: true,
+    lastPlaybackEndedAtMs: 0,
+    nowMs: now,
+  });
+  assert.strictEqual(subDrop.drop, true);
+  assert.strictEqual(subDrop.reason, "substring");
+
+  const overlapDrop = shouldDropEchoTranscript({
+    transcript: "organize an inventory of workshop",
+    recentSegments: segments,
+    isSpeaking: false,
+    lastPlaybackEndedAtMs: now - 300,
+    nowMs: now,
+  });
+  assert.strictEqual(overlapDrop.drop, true);
+  assert.ok(overlapDrop.overlapRatio >= 0.6);
+
+  const shortPostSpeechDrop = shouldDropEchoTranscript({
+    transcript: "Tat.",
+    recentSegments: segments,
+    isSpeaking: false,
+    lastPlaybackEndedAtMs: now - 500,
+    nowMs: now,
+  });
+  assert.strictEqual(shortPostSpeechDrop.drop, true);
+  assert.strictEqual(shortPostSpeechDrop.reason, "short_post_speech");
+
+  const genuineUserSpeech = shouldDropEchoTranscript({
+    transcript: "Hey can you check my calendar for tomorrow morning?",
+    recentSegments: segments,
+    isSpeaking: false,
+    lastPlaybackEndedAtMs: now - 5_000,
+    nowMs: now,
+  });
+  assert.strictEqual(genuineUserSpeech.drop, false);
+
+  const expiredWindowUserSpeech = shouldDropEchoTranscript({
+    transcript: "an inventory.",
+    recentSegments: segments,
+    isSpeaking: false,
+    lastPlaybackEndedAtMs: now - 20_000,
+    nowMs: now + 20_000,
+  });
+  assert.strictEqual(expiredWindowUserSpeech.drop, false, "15s window should expire old spoken text");
+
+  // 3. Barge-in Mode Gating (Off / Headphones only / On) + 400ms cooldown + 800ms sustained + adaptive RMS
+  const blockedSpeaker = evaluateBargeInDecision({
+    micRms: 0.9,
+    playbackRms: 0.1,
+    isPlaying: true,
+    mode: "speaker",
+    bargeInMode: "headphones_only",
+    hasHeadset: false,
+    sustainedMs: 1200,
+    timeSinceTurnStartMs: 2000,
+    timeSincePlaybackEndMs: 150,
+  });
+  assert.strictEqual(blockedSpeaker.shouldTrigger, false);
+  assert.strictEqual(blockedSpeaker.reason, "within_grace");
+
+  const blockedHeadsetShort = evaluateBargeInDecision({
+    micRms: 0.4,
+    playbackRms: 0.1,
+    isPlaying: true,
+    mode: "headphones",
+    bargeInMode: "headphones_only",
+    hasHeadset: true,
+    sustainedMs: 100,
+    timeSinceTurnStartMs: 2000,
+  });
+  assert.strictEqual(blockedHeadsetShort.shouldTrigger, false);
+  assert.strictEqual(blockedHeadsetShort.reason, "accumulating");
+
+  const allowedHeadset = evaluateBargeInDecision({
+    micRms: 0.4,
+    playbackRms: 0.1,
+    isPlaying: true,
+    mode: "headphones",
+    bargeInMode: "headphones_only",
+    hasHeadset: true,
+    sustainedMs: 850,
+    timeSinceTurnStartMs: 2000,
+  });
+  assert.strictEqual(allowedHeadset.shouldTrigger, true);
+
+  // State machine enforces 400ms post-playback cooldown & adaptive RMS when barge-in is disabled or enabled
+  let bargeInCalls = 0;
+  let utteranceCalls = 0;
+  const sm = new LocalVoiceTurnStateMachine(
+    {
+      sampleRate: 16000,
+      bargeInMode: "headphones_only",
+      hasHeadset: false,
+      bargeInThreshold: 0.85,
+      bargeInSustainedMs: 800,
+      postPlaybackCooldownMs: 400,
+    },
+    {
+      stopAndFlushAudioPlayback: () => {},
+      cancelLlmGeneration: () => {},
+      cancelTtsAndEmptyQueue: () => {},
+      onBargeInTriggered: () => {
+        bargeInCalls++;
+      },
+      onUtteranceFinished: () => {
+        utteranceCalls++;
+      },
+    }
+  );
+  const loudFrame = new Float32Array(480).fill(0.5);
+  sm.beginAssistantThinking();
+  sm.beginAssistantSpeaking();
+  for (let i = 0; i < 35; i++) {
+    sm.processFrame(loudFrame, 0.99, 30, 1000 + i * 30);
+  }
+  assert.strictEqual(bargeInCalls, 0, "Headphones-only mode without headset must ignore VAD during playback");
+
+  // During 400ms cooldown after playback ends, idle VAD frames must also be ignored
+  sm.finishAssistantSpeaking();
+  sm.markPlaybackEnded(2000);
+  for (let i = 0; i < 10; i++) {
+    sm.processFrame(loudFrame, 0.99, 30, 2050 + i * 30);
+  }
+  assert.strictEqual(sm.getState(), "idle", "400ms post-playback cooldown must suppress residual echo frames");
+  assert.strictEqual(utteranceCalls, 0);
+
+  // Enable 'on' mode with high adaptive playback RMS -> blocks quiet echo, triggers on louder user speech >= 800ms
+  sm.setBargeInMode("on");
+  sm.updatePlaybackLevel(0.35);
+  sm.beginAssistantThinking();
+  sm.beginAssistantSpeaking();
+  const quietEchoFrame = new Float32Array(480).fill(0.2);
+  for (let i = 0; i < 35; i++) {
+    sm.processFrame(quietEchoFrame, 0.99, 30, 3000 + i * 30);
+  }
+  assert.strictEqual(bargeInCalls, 0, "Mic RMS below adaptive playback level must not trigger barge-in");
+  const strongUserFrame = new Float32Array(480).fill(0.65);
+  for (let i = 0; i < 30; i++) {
+    sm.processFrame(strongUserFrame, 0.92, 30, 5000 + i * 30);
+  }
+  assert.strictEqual(bargeInCalls, 1, "Sustained >=800ms speech with mic RMS above adaptive playback level triggers barge-in");
+
+  // 4. OpenRouter TTS Voice Mapping & Effective Label + No Native Fallback After Barge-In
+  const aoedeMapped = resolveOpenRouterTtsVoice({ requestedVoice: "Aoede", accent: "British", tone: "Warm" });
+  assert.strictEqual(aoedeMapped.effectiveVoice, "nadine");
+  assert.strictEqual(aoedeMapped.presetRemapped, true);
+  assert.strictEqual(aoedeMapped.ignoredAccentOrTone, true);
+
+  const labelInfo = getEffectiveLiveVoiceLabel({
+    liveProvider: "openrouter",
+    ttsProvider: "openrouter",
+    requestedVoice: "Aoede",
+  });
+  assert.ok(labelInfo.label.includes("OpenRouter HeyGen") && labelInfo.label.includes("nadine"));
+
+  let nativeTtsFallbackCount = 0;
+  const origFetch = globalThis.fetch;
+  const origWindow = (globalThis as any).window;
+  (globalThis as any).window = {
+    dispatchEvent: () => true,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    speechSynthesis: {
+      cancel: () => {},
+      speak: () => {
+        nativeTtsFallbackCount++;
+      },
+      getVoices: () => [],
+    },
+  };
+  setSelectedVoiceProvider("openrouter");
+  setOpenRouterApiKey("sk-or-v1-test1234");
+  globalThis.fetch = (async (_url: any, init: any) => {
+    const signal: AbortSignal | undefined = init?.signal;
+    return await new Promise<Response>((_resolve, reject) => {
+      if (signal?.aborted) {
+        const err: any = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+        return;
+      }
+      signal?.addEventListener("abort", () => {
+        const err: any = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+      setTimeout(() => stopSpeaking("barge_in"), 15);
+    });
+  }) as any;
+
+  try {
+    const ttsRes = await speakLiveSentenceWithConfiguredProvider({
+      sentence: "This sentence should cancel cleanly without native fallback.",
+      voiceId: "Aoede",
+    });
+    assert.strictEqual(ttsRes.interrupted, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origWindow === undefined) {
+      delete (globalThis as any).window;
+    } else {
+      (globalThis as any).window = origWindow;
+    }
+  }
+  assert.strictEqual(nativeTtsFallbackCount, 0, "Aborted OpenRouter TTS must NEVER fall back to native Android/Web TTS");
+
+  // 5. Hardened On-Device Memory (seqId, <=200 chars, trivial & interrupted skipping, identity separation)
+  clearConversationSummaries();
+  setActiveIdentity("sierra");
+
+  const trivialRes = summarizeAndSaveConversation(
+    "trivial-1",
+    [
+      { role: "user", content: "Okay." },
+      { role: "assistant", content: "Got it! Let me know whenever you need anything." },
+    ],
+    undefined,
+    "live"
+  );
+  assert.strictEqual(trivialRes, null, "Trivial <=3 word / greeting user turns must not pollute memory");
+
+  const interruptedZeroSpoken = summarizeAndSaveConversation(
+    "interrupted-zero",
+    [
+      { role: "user", content: "Tell me about quantum computing architectures." },
+      { role: "assistant", content: "Quantum computing uses qubits in superposition.", interrupted: true },
+    ],
+    undefined,
+    "live",
+    "en-US",
+    { wasInterrupted: true, spokenReplyOverride: "" }
+  );
+  assert.strictEqual(interruptedZeroSpoken, null, "Interrupted turn with zero spoken audio must not be stored");
+
+  const interruptedWithSpoken = summarizeAndSaveConversation(
+    "interrupted-spoken",
+    [
+      { role: "user", content: "Explain fusion reactors briefly." },
+      { role: "assistant", content: "Full unspoken text.", interrupted: true },
+    ],
+    undefined,
+    "live",
+    "en-US",
+    { wasInterrupted: true, spokenReplyOverride: "Tokamak magnets confine superheated plasma." }
+  );
+  assert.ok(interruptedWithSpoken, "Interrupted turn with real spoken prefix stores only spoken prefix");
+  assert.ok(interruptedWithSpoken!.summary.includes("Tokamak magnets"));
+  assert.strictEqual(interruptedWithSpoken!.summary.includes("Full unspoken text"), false);
+
+  // Per-identity isolation & monotonic seqId past cap 30
+  clearConversationSummaries("sierra");
+  for (let i = 1; i <= 35; i++) {
+    saveConversationSummary({
+      id: `sierra-${i}`,
+      identity: "sierra",
+      source: "live",
+      summary: `Sierra discussed robotics experiment #${i} and battery chemistry targets in full detail `.repeat(3),
+      updatedAt: 1000 + i,
+    });
+  }
+  saveConversationSummary({
+    id: "tyler-1",
+    identity: "tyler",
+    source: "chat",
+    summary: "Tyler planned a trail run for Saturday morning at 7am.",
+    updatedAt: 5000,
+  });
+
+  const sierraList = getConversationSummaries("sierra");
+  const tylerList = getConversationSummaries("tyler");
+  assert.strictEqual(sierraList.length, 30, "Sierra summaries capped at 30");
+  assert.strictEqual(tylerList.length, 1, "Tyler identity memory isolated from Sierra");
+  assert.ok(sierraList.every((s) => s.summary.length <= 200), "All summaries clamped <= 200 chars");
+
+  const seqIds = sierraList.map((s) => s.seqId || 0);
+  assert.strictEqual(new Set(seqIds).size, seqIds.length, "Monotonic seqIds must never collide after eviction");
+  assert.ok(seqIds[seqIds.length - 1] > seqIds[0]);
+
+  deleteConversationSummary(sierraList[0].id, "sierra");
+  assert.strictEqual(getConversationSummaries("sierra").length, 29);
+  clearConversationSummaries("sierra");
+  assert.strictEqual(getConversationSummaries("sierra").length, 0);
+  assert.strictEqual(getConversationSummaries("tyler").length, 1, "Clearing Sierra must preserve Tyler memory");
+  assert.strictEqual(getAllConversationSummaries().length, 1);
+
+  const sysPrompt = buildSierraSystemInstruction("classy", "sfw", undefined, "en-US", "tyler");
+  assert.ok(sysPrompt.includes("Saturday morning at 7am"), "Tyler system instruction injects Tyler memories");
+
+  // 6. Native Java & UI Source Contracts
+  const engineJava = fsMod.readFileSync("android/app/src/main/java/com/sierra/omniagent/LocalVoiceEngine.java", "utf8");
+  const pluginJava = fsMod.readFileSync("android/app/src/main/java/com/sierra/omniagent/LocalVoicePlugin.java", "utf8");
+  const settingsTsx = fsMod.readFileSync("src/components/Settings.tsx", "utf8");
+  const liveTsx = fsMod.readFileSync("src/components/LiveVoice.tsx", "utf8");
+
+  assert.ok(engineJava.includes("AcousticEchoCanceler.isAvailable()"), "Engine must log AEC availability");
+  assert.ok(engineJava.includes("NoiseSuppressor.isAvailable()"), "Engine must log NS availability");
+  assert.ok(engineJava.includes("MODE_IN_COMMUNICATION"), "Engine must switch AudioManager to MODE_IN_COMMUNICATION");
+  assert.ok(engineJava.includes("USAGE_VOICE_COMMUNICATION"), "Engine AudioTrack/TTS must use USAGE_VOICE_COMMUNICATION");
+  assert.ok(engineJava.includes("playPcmOrWavAudio"), "Engine must support AudioTrack playback for AEC reference");
+  assert.ok(pluginJava.includes("playPcmAudio") && pluginJava.includes("isHeadsetConnected"), "Plugin must expose playPcmAudio and isHeadsetConnected");
+  assert.ok(settingsTsx.includes('data-testid="memory-clear-all-btn"') && settingsTsx.includes('data-testid="memory-delete-item-btn"'), "Settings must render Memory management controls");
+  assert.ok(settingsTsx.includes("settings-barge-in-mode-") && settingsTsx.includes("'headphones_only'"), "Settings must render Barge-in mode controls");
+  assert.ok(liveTsx.includes('data-testid="live-effective-voice-label"'), "LiveVoice must display effective voice status line");
 
   // Allow node:test reporter to flush after all sequential tests complete
   setTimeout(() => {

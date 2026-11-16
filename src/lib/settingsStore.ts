@@ -128,6 +128,7 @@ export type LiveVoiceProviderSetting = 'gemini' | 'local' | 'openrouter';
 export type TtsProviderSetting = 'native' | 'openrouter';
 export type AudioOutputModeSetting = 'speaker' | 'headphones';
 export type BargeInSensitivitySetting = 'low' | 'medium' | 'high';
+export type BargeInModeSetting = 'off' | 'headphones_only' | 'on';
 export type LocalLlmPresetSetting = 'small' | 'default' | 'large' | 'custom';
 export type WhisperModelPresetSetting = 'base.en' | 'tiny.en';
 
@@ -161,6 +162,7 @@ export interface UnifiedLocalVoiceSettings {
   bargeInSustainedMs: number;
   bargeInThreshold: number;
   bargeInSpeakerBoost: number;
+  bargeInMode: BargeInModeSetting;
   injectMemory: boolean;
 }
 
@@ -201,9 +203,10 @@ export const DEFAULT_LOCAL_VOICE_SETTINGS: UnifiedLocalVoiceSettings = {
   silenceTimeoutMs: 600,
   minUtteranceMs: 300,
   preRollMs: 300,
-  bargeInSustainedMs: 250,
-  bargeInThreshold: 0.65,
-  bargeInSpeakerBoost: 0.15,
+  bargeInSustainedMs: 800,
+  bargeInThreshold: 0.85,
+  bargeInSpeakerBoost: 0,
+  bargeInMode: 'headphones_only',
   injectMemory: true,
 };
 
@@ -419,6 +422,11 @@ function normalizeBargeInSensitivity(raw: unknown): BargeInSensitivitySetting {
   return 'medium';
 }
 
+function normalizeBargeInMode(raw: unknown): BargeInModeSetting {
+  if (raw === 'off' || raw === 'on' || raw === 'headphones_only') return raw;
+  return 'headphones_only';
+}
+
 function safeParseJson<T = Record<string, any>>(raw: string | null): T | null {
   if (!raw) return null;
   try {
@@ -543,6 +551,16 @@ function normalizeSettingsV3(raw: Partial<SettingsV3> | null | undefined): Setti
     local: {
       ...DEFAULT_LOCAL_VOICE_SETTINGS,
       ...(rawLive.local && typeof rawLive.local === 'object' ? rawLive.local : {}),
+      bargeInMode: normalizeBargeInMode(rawLive.local?.bargeInMode),
+      bargeInThreshold:
+        typeof rawLive.local?.bargeInThreshold === 'number' && !Number.isNaN(rawLive.local.bargeInThreshold)
+          ? Math.max(0.2, Math.min(0.95, rawLive.local.bargeInThreshold))
+          : DEFAULT_LOCAL_VOICE_SETTINGS.bargeInThreshold,
+      bargeInSpeakerBoost: 0,
+      bargeInSustainedMs:
+        typeof rawLive.local?.bargeInSustainedMs === 'number' && !Number.isNaN(rawLive.local.bargeInSustainedMs)
+          ? Math.max(800, Math.min(2000, rawLive.local.bargeInSustainedMs))
+          : DEFAULT_LOCAL_VOICE_SETTINGS.bargeInSustainedMs,
       injectMemory:
         typeof rawLive.local?.injectMemory === 'boolean'
           ? rawLive.local.injectMemory

@@ -1736,10 +1736,14 @@ Focus on calm presence, grounded perspective, straightforward honesty, and stead
 ];
 
 export const MAX_CONVERSATION_SUMMARIES = 30;
+export const MAX_SUMMARY_TEXT_CHARS = 200;
 export const STORAGE_KEY_CONVERSATION_SUMMARIES = 'sierra_conversation_summaries';
+export const STORAGE_KEY_MEMORY_SEQ = 'sierra_memory_seq_v1';
 
 export interface ConversationSummary {
   id: string;
+  seqId?: number;
+  identity?: CompanionIdentity;
   source: 'chat' | 'live';
   title?: string;
   summary: string;
@@ -1763,12 +1767,70 @@ export function isPlaceholderOrErrorTurn(text: string): boolean {
   return false;
 }
 
+function normalizeSummaryIdentity(raw: unknown): CompanionIdentity {
+  return raw === 'tyler' ? 'tyler' : 'sierra';
+}
+
+function tokenizeForMemorySimilarity(text: string): string[] {
+  return (text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function extractNumericTokens(text: string): string[] {
+  return (text || '').match(/\d+/g) || [];
+}
+
 /**
- * Retrieves short per-conversation summaries stored on-device in localStorage (capped at 30).
- * Ignores any stored summaries that contain non-Latin script characters, placeholder utterances,
- * or simulated/error replies, and deduplicates identical summary texts.
+ * Checks whether two memory summaries are near-duplicates.
+ * Never collapses summaries that differ in numeric tokens (e.g. "subject 1" vs "subject 2").
  */
-export function getConversationSummaries(): ConversationSummary[] {
+export function areSummariesNearDuplicate(a: string, b: string): boolean {
+  const normA = a.replace(/\s+/g, ' ').trim().toLowerCase();
+  const normB = b.replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+
+  // Preserve distinct numbered/dated/quantified memories
+  const numsA = extractNumericTokens(normA);
+  const numsB = extractNumericTokens(normB);
+  if (numsA.length !== numsB.length || numsA.some((n, idx) => n !== numsB[idx])) {
+    return false;
+  }
+
+  if (normA.length >= 24 && normB.length >= 24 && (normA.includes(normB) || normB.includes(normA))) {
+    return true;
+  }
+
+  const tokensA = tokenizeForMemorySimilarity(normA);
+  const tokensB = tokenizeForMemorySimilarity(normB);
+  if (tokensA.length < 4 || tokensB.length < 4) return false;
+
+  const setA = new Set(tokensA);
+  const setB = new Set(tokensB);
+  let intersection = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) intersection++;
+  }
+  const union = new Set([...tokensA, ...tokensB]).size;
+  return union > 0 && intersection / union >= 0.85;
+}
+
+const TRIVIAL_GREETING_RE =
+  /^(hi|hey|hello|yo|sup|hiya|howdy|ok|okay|k|kk|thanks|thank you|thx|ty|bye|goodbye|cya|see ya|good morning|good afternoon|good evening|good night|morning|night|hmm+|uh+|um+|yeah|yes|no|nah|yep|nope|cool|nice|great|sure|alright|lol|haha|testing|test|mic check|hello there|hey there)[!.,? ]*$/i;
+
+export function isTrivialMemoryTurn(userTurns: string[]): boolean {
+  const combined = userTurns.join(' ').replace(/\s+/g, ' ').trim();
+  if (!combined) return true;
+  if (TRIVIAL_GREETING_RE.test(combined)) return true;
+  const words = combined.split(/\s+/).filter(Boolean);
+  if (words.length <= 3) return true;
+  return false;
+}
+
+function readRawAllValidSummaries(): ConversationSummary[] {
   if (typeof localStorage === 'undefined') return [];
   cleanCorruptedConversationSummaries();
   try {
@@ -1776,8 +1838,9 @@ export function getConversationSummaries(): ConversationSummary[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
+
     const seenIds = new Set<string>();
-    const seenTexts = new Set<string>();
+    const seenKeys = new Set<string>();
     const validReversed: ConversationSummary[] = [];
 
     for (let i = parsed.length - 1; i >= 0; i--) {
@@ -1793,109 +1856,210 @@ export function getConversationSummaries(): ConversationSummary[] {
       ) {
         continue;
       }
+      const identity = normalizeSummaryIdentity(item.identity);
       const normId = item.id.trim();
       const normText = item.summary.replace(/\s+/g, ' ').trim().toLowerCase();
-      if (seenIds.has(normId) || seenTexts.has(normText)) {
+      const dedupKey = `${identity}::${normText}`;
+      if (seenIds.has(normId) || seenKeys.has(dedupKey)) {
         continue;
       }
       seenIds.add(normId);
-      seenTexts.add(normText);
-      validReversed.push(item);
+      seenKeys.add(dedupKey);
+      validReversed.push({
+        ...item,
+        id: normId,
+        identity,
+        summary: item.summary.replace(/\s+/g, ' ').trim().slice(0, MAX_SUMMARY_TEXT_CHARS),
+      });
     }
 
     const valid = validReversed.reverse();
-    if (valid.length !== parsed.length) {
+    // Enforce cap per identity while preserving chronological order across identities
+    const perIdentityCounts: Record<CompanionIdentity, number> = { sierra: 0, tyler: 0 };
+    const cappedReversed: ConversationSummary[] = [];
+    for (let i = valid.length - 1; i >= 0; i--) {
+      const idn = normalizeSummaryIdentity(valid[i].identity);
+      if (perIdentityCounts[idn] < MAX_CONVERSATION_SUMMARIES) {
+        perIdentityCounts[idn]++;
+        cappedReversed.push(valid[i]);
+      }
+    }
+    const capped = cappedReversed.reverse();
+
+    if (capped.length !== parsed.length) {
       try {
-        localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(valid.slice(-MAX_CONVERSATION_SUMMARIES)));
+        localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(capped));
       } catch {}
     }
-    return valid.slice(-MAX_CONVERSATION_SUMMARIES);
+    return capped;
   } catch {
     return [];
   }
 }
 
+function allocateNextMemorySeqId(existingSummaries: ConversationSummary[]): number {
+  let storedSeq = 0;
+  if (typeof localStorage !== 'undefined') {
+    const rawSeq = parseInt(localStorage.getItem(STORAGE_KEY_MEMORY_SEQ) || '0', 10);
+    if (!Number.isNaN(rawSeq) && rawSeq > 0) {
+      storedSeq = rawSeq;
+    }
+  }
+  const maxExistingSeq = existingSummaries.reduce(
+    (max, item) => (typeof item.seqId === 'number' && item.seqId > max ? item.seqId : max),
+    existingSummaries.length,
+  );
+  const nextSeq = Math.max(storedSeq, maxExistingSeq) + 1;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(STORAGE_KEY_MEMORY_SEQ, String(nextSeq));
+    } catch {}
+  }
+  return nextSeq;
+}
+
+/**
+ * Returns ALL stored conversation summaries across both Sierra and Tyler (for backups/management).
+ */
+export function getAllConversationSummaries(): ConversationSummary[] {
+  return readRawAllValidSummaries();
+}
+
+/**
+ * Retrieves short per-conversation summaries stored on-device in localStorage
+ * for the requested companion identity (capped at 30 per identity).
+ */
+export function getConversationSummaries(
+  identity: CompanionIdentity = getActiveIdentity(),
+): ConversationSummary[] {
+  const targetIdentity = normalizeSummaryIdentity(identity);
+  return readRawAllValidSummaries()
+    .filter((item) => normalizeSummaryIdentity(item.identity) === targetIdentity)
+    .slice(-MAX_CONVERSATION_SUMMARIES);
+}
+
+/**
+ * Deletes a single summary by ID and returns remaining summaries for the target identity.
+ */
+export function deleteConversationSummary(
+  id: string,
+  identity: CompanionIdentity = getActiveIdentity(),
+): ConversationSummary[] {
+  if (typeof localStorage === 'undefined' || !id) return getConversationSummaries(identity);
+  const all = readRawAllValidSummaries().filter((item) => item.id !== id);
+  try {
+    localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(all));
+    addDebugLog('Memory', `[Memory] Deleted summary id=${id}`);
+  } catch (err) {
+    console.warn('Failed to delete conversation summary:', err);
+  }
+  return getConversationSummaries(identity);
+}
+
 /**
  * Stores or updates a short per-conversation summary in localStorage,
- * enforcing MAX_CONVERSATION_SUMMARIES (30 entries max, oldest dropped).
- * Deduplicates by session ID and normalized summary text so each turn summary
- * is saved and logged at most once.
+ * enforcing MAX_CONVERSATION_SUMMARIES (30 entries max per identity, oldest dropped)
+ * and a <=200-character limit.
+ * Deduplicates exact and near-identical summary texts and assigns a monotonically incrementing seqId.
  */
 export function saveConversationSummary(entry: {
   id: string;
+  identity?: CompanionIdentity;
   source?: 'chat' | 'live';
   title?: string;
   summary: string;
   updatedAt?: number;
 }): ConversationSummary[] {
   if (typeof localStorage === 'undefined') return [];
-  const trimmedSummary = entry.summary.replace(/\s+/g, ' ').trim().slice(0, 300);
-  if (!entry.id || !trimmedSummary) return getConversationSummaries();
+  const targetIdentity = normalizeSummaryIdentity(entry.identity ?? getActiveIdentity());
+  const trimmedSummary = entry.summary
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_SUMMARY_TEXT_CHARS);
+  if (!entry.id || !trimmedSummary) return getConversationSummaries(targetIdentity);
 
   if (isPlaceholderOrErrorTurn(trimmedSummary)) {
     addDebugLog('Memory', `[Memory] Skipped saving summary containing placeholder or error text for id=${entry.id}`);
-    return getConversationSummaries();
+    return getConversationSummaries(targetIdentity);
   }
 
   if (containsNonLatinScript(trimmedSummary) || (entry.title && containsNonLatinScript(entry.title))) {
     addDebugLog('Memory', `[Memory] Skipped saving summary containing non-Latin script for id=${entry.id}`);
-    return getConversationSummaries();
+    return getConversationSummaries(targetIdentity);
   }
 
-  const current = getConversationSummaries();
-  const normalizedTarget = trimmedSummary.toLowerCase();
-  const alreadySaved = current.some(
+  const all = readRawAllValidSummaries();
+  const identityCurrent = all.filter((item) => normalizeSummaryIdentity(item.identity) === targetIdentity);
+
+  // Skip exact/near-duplicate matches for the same identity (or same id + identical text)
+  const duplicateMatch = identityCurrent.some(
     (item) =>
-      (item.id === entry.id && item.summary.replace(/\s+/g, ' ').trim().toLowerCase() === normalizedTarget) ||
-      item.summary.replace(/\s+/g, ' ').trim().toLowerCase() === normalizedTarget,
+      areSummariesNearDuplicate(item.summary, trimmedSummary) ||
+      (item.id === entry.id &&
+        item.summary.replace(/\s+/g, ' ').trim().toLowerCase() === trimmedSummary.toLowerCase()),
   );
-  if (alreadySaved) {
-    return current;
+  if (duplicateMatch) {
+    return identityCurrent;
   }
 
-  const existing = current.filter(
-    (item) =>
-      item.id !== entry.id &&
-      item.summary.replace(/\s+/g, ' ').trim().toLowerCase() !== normalizedTarget,
+  const nextSeqId = allocateNextMemorySeqId(all);
+
+  // Keep other identity's entries untouched; replace matching id on same identity if re-summarizing an explicit session id
+  const otherIdentityEntries = all.filter(
+    (item) => normalizeSummaryIdentity(item.identity) !== targetIdentity,
   );
+  const sameIdentityRemaining = identityCurrent.filter((item) => item.id !== entry.id);
+
   const nextEntry: ConversationSummary = {
     id: entry.id,
+    seqId: nextSeqId,
+    identity: targetIdentity,
     source: entry.source || 'chat',
     title: entry.title?.trim() || undefined,
     summary: trimmedSummary,
     updatedAt: entry.updatedAt ?? Date.now(),
   };
 
-  existing.push(nextEntry);
-  // Drop oldest entries if count exceeds MAX_CONVERSATION_SUMMARIES (30)
-  const capped =
-    existing.length > MAX_CONVERSATION_SUMMARIES
-      ? existing.slice(existing.length - MAX_CONVERSATION_SUMMARIES)
-      : existing;
+  sameIdentityRemaining.push(nextEntry);
+  const cappedIdentityEntries =
+    sameIdentityRemaining.length > MAX_CONVERSATION_SUMMARIES
+      ? sameIdentityRemaining.slice(sameIdentityRemaining.length - MAX_CONVERSATION_SUMMARIES)
+      : sameIdentityRemaining;
+
+  const combined = [...otherIdentityEntries, ...cappedIdentityEntries].sort(
+    (a, b) => a.updatedAt - b.updatedAt,
+  );
 
   try {
-    localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(capped));
-    addDebugLog('Memory', `[Memory] Saved summary #${capped.length}`);
+    localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(combined));
+    addDebugLog('Memory', `[Memory] Saved summary #${nextSeqId} (${targetIdentity})`);
   } catch (err) {
     console.warn('Failed to save conversation summary:', err);
   }
-  return capped;
+  return cappedIdentityEntries;
 }
 
 /**
- * Generates and stores a concise summary from a conversation's messages.
- * Requires at least one real user turn AND at least one real Sierra/model turn.
- * Filters out turns containing non-Latin script, placeholder transcripts, error/canned replies, or foreign/garbled language drift.
+ * Generates and stores a concise summary (<=200 chars) from a conversation's messages.
+ * Requires at least one substantive user turn AND at least one real spoken/replied companion turn.
+ * Skips trivial greetings/short filler, interrupted turns with no spoken audio, dropped echoes,
+ * placeholder transcripts, and foreign/garbled language drift.
  */
 export function summarizeAndSaveConversation(
   id: string,
-  messages: Array<{ role: string; content: string }>,
+  messages: Array<{ role: string; content: string; interrupted?: boolean }>,
   title?: string,
   source: 'chat' | 'live' = 'chat',
-  selectedLanguageCode?: string
+  selectedLanguageCode?: string,
+  options?: {
+    identity?: CompanionIdentity;
+    spokenReplyOverride?: string;
+    wasInterrupted?: boolean;
+  },
 ): ConversationSummary | null {
   if (!id || !Array.isArray(messages) || messages.length === 0) return null;
 
+  const targetIdentity = normalizeSummaryIdentity(options?.identity ?? getActiveIdentity());
   const targetLang =
     selectedLanguageCode ||
     (typeof localStorage !== 'undefined' && localStorage.getItem('sierra_live_language')) ||
@@ -1907,7 +2071,7 @@ export function summarizeAndSaveConversation(
       typeof m.content === 'string' &&
       m.content.trim().length > 0 &&
       !isPlaceholderOrErrorTurn(m.content) &&
-      !containsNonLatinScript(m.content)
+      !containsNonLatinScript(m.content),
   );
   if (nonEmpty.length === 0) return null;
 
@@ -1915,13 +2079,29 @@ export function summarizeAndSaveConversation(
     .filter((m) => m.role === 'user')
     .slice(-2)
     .map((m) => m.content.replace(/\s+/g, ' ').trim().slice(0, 90));
-  const modelTurns = nonEmpty
+
+  let modelTurns = nonEmpty
     .filter((m) => m.role === 'model' || m.role === 'assistant' || m.role === 'sierra')
     .slice(-1)
     .map((m) => m.content.replace(/\s+/g, ' ').trim().slice(0, 90));
 
-  // Save a summary only if at least one real user turn and one real Sierra turn exist
+  if (options?.wasInterrupted) {
+    const spokenOnly = (options.spokenReplyOverride || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+    if (!spokenOnly || isPlaceholderOrErrorTurn(spokenOnly) || containsNonLatinScript(spokenOnly)) {
+      addDebugLog('Memory', `[Memory] skipped summary: interrupted turn had no spoken companion audio`);
+      return null;
+    }
+    modelTurns = [spokenOnly];
+  }
+
+  // Save a summary only if at least one real user turn and one real companion turn exist
   if (userTurns.length === 0 || modelTurns.length === 0) {
+    return null;
+  }
+
+  // Skip trivial / greeting-only turns (<= 3 user words or pleasantry filler)
+  if (isTrivialMemoryTurn(userTurns)) {
+    addDebugLog('Memory', `[Memory] skipped summary: trivial user turn ("${userTurns.join(' / ')}")`);
     return null;
   }
 
@@ -1944,17 +2124,18 @@ export function summarizeAndSaveConversation(
     }
   }
 
-  const parts: string[] = [
-    `User: ${userTurns.join(' / ')}`,
-    `Reply: ${modelTurns.join(' / ')}`,
-  ];
+  const rawSummary = `User: ${userTurns.join(' / ')} | Reply: ${modelTurns.join(' / ')}`;
+  const summaryText =
+    rawSummary.length > MAX_SUMMARY_TEXT_CHARS
+      ? `${rawSummary.slice(0, MAX_SUMMARY_TEXT_CHARS - 3).trim()}...`
+      : rawSummary;
 
-  const summaryText = parts.join(' | ').slice(0, 260);
   if (!summaryText || isPlaceholderOrErrorTurn(summaryText) || containsNonLatinScript(summaryText)) return null;
 
   const safeTitle = title && !containsNonLatinScript(title) ? title : undefined;
   const updatedList = saveConversationSummary({
     id,
+    identity: targetIdentity,
     source,
     title: safeTitle,
     summary: summaryText,
@@ -2125,11 +2306,26 @@ ${assistantLine}`;
 }
 
 /**
- * Clears all stored conversation summaries.
+ * Clears stored conversation summaries (for a specific identity, or all identities when omitted).
  */
-export function clearConversationSummaries(): void {
+export function clearConversationSummaries(identity?: CompanionIdentity): void {
   if (typeof localStorage === 'undefined') return;
-  localStorage.removeItem(STORAGE_KEY_CONVERSATION_SUMMARIES);
+  if (!identity) {
+    localStorage.removeItem(STORAGE_KEY_CONVERSATION_SUMMARIES);
+    localStorage.removeItem(STORAGE_KEY_MEMORY_SEQ);
+    addDebugLog('Memory', `[Memory] Cleared all conversation summaries`);
+    return;
+  }
+  const target = normalizeSummaryIdentity(identity);
+  const remaining = readRawAllValidSummaries().filter(
+    (item) => normalizeSummaryIdentity(item.identity) !== target,
+  );
+  if (remaining.length === 0) {
+    localStorage.removeItem(STORAGE_KEY_CONVERSATION_SUMMARIES);
+  } else {
+    localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(remaining));
+  }
+  addDebugLog('Memory', `[Memory] Cleared conversation summaries for ${target}`);
 }
 
 export const STORAGE_KEY_MEMORY_INJECTION_ENABLED = 'sierra_memory_injection_enabled';
@@ -2218,24 +2414,23 @@ export function buildSierraSystemInstruction(
     );
   }
 
-  // Re-read summaries fresh from localStorage at each session start (capped at 3 most recent summaries & 600 chars max)
+  // Re-read summaries fresh from localStorage at each session start (scoped per identity, capped within char budget)
   const memoryEnabled = options?.injectMemory !== undefined ? options.injectMemory : isMemoryInjectionEnabled();
   const maxSummaries = options?.maxSummaries ?? MAX_INJECTED_MEMORY_SUMMARIES;
   const maxMemoryChars = options?.maxMemoryChars ?? MAX_INJECTED_MEMORY_CHARS;
 
   if (!memoryEnabled) {
-    addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars (memory injection disabled)`);
+    addDebugLog('Memory', `[Memory] Injected 0/0 summaries, 0 chars for ${activeIdentity} (memory injection disabled)`);
     sections.push(
       `\n---\nInjected Conversation Summaries (On-Device Memory):\nMemory injection is turned off in Settings.`
     );
   } else {
-    const recentSummaries = getConversationSummaries();
+    const recentSummaries = getConversationSummaries(activeIdentity);
+    const availableCount = recentSummaries.length;
     const candidates = recentSummaries.slice(-maxSummaries);
     if (candidates.length > 0) {
       const selectedLines: string[] = [];
       let totalChars = 0;
-      // Pick from most recent backwards or in chronological order within the 3 most recent,
-      // ensuring total formatted length never exceeds maxMemoryChars (600 chars)
       for (const item of candidates) {
         const dateStr = new Date(item.updatedAt).toISOString().split('T')[0];
         const label = item.title ? `${item.source.toUpperCase()}: ${item.title}` : item.source.toUpperCase();
@@ -2254,15 +2449,15 @@ export function buildSierraSystemInstruction(
       const formattedSummaries = selectedLines.join('\n').slice(0, maxMemoryChars);
       addDebugLog(
         'Memory',
-        `[Memory] Injected ${selectedLines.length} summaries, ${formattedSummaries.length} chars`
+        `[Memory] Injected ${selectedLines.length} summaries, ${formattedSummaries.length} chars (available=${availableCount}, identity=${activeIdentity})`
       );
       sections.push(
-        `\n---\nInjected Conversation Summaries (On-Device Memory):\n${formattedSummaries}`
+        `\n---\nInjected Conversation Summaries (On-Device Memory):\n(You only remember these short summaries, not full past conversations; say so plainly if asked.)\n${formattedSummaries}`
       );
     } else {
-      addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars`);
+      addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars (available=0, identity=${activeIdentity})`);
       sections.push(
-        `\n---\nInjected Conversation Summaries (On-Device Memory):\nNo prior conversation summaries stored on this device yet.`
+        `\n---\nInjected Conversation Summaries (On-Device Memory):\nNo prior conversation summaries stored on this device yet for ${activeIdentity === 'tyler' ? 'Tyler' : 'Sierra'}.`
       );
     }
   }

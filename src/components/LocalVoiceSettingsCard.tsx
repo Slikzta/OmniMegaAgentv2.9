@@ -40,6 +40,7 @@ import {
   type LocalModelArtifactSpec,
   type LocalModelDownloadItemState,
   type LocalVoiceMemoryAndSpeedStats,
+  type BargeInModeSetting,
 } from '../lib/localVoiceEngine';
 
 interface ModelRuntimeRowState {
@@ -615,7 +616,7 @@ export function LocalVoiceSettingsCard({
           <input
             type="range"
             min={0.3}
-            max={0.85}
+            max={0.95}
             step={0.05}
             value={settings.bargeInThreshold}
             onChange={(e) => handleUpdateSettings({ bargeInThreshold: Number(e.target.value) })}
@@ -630,13 +631,52 @@ export function LocalVoiceSettingsCard({
           </div>
           <input
             type="range"
-            min={180}
-            max={500}
-            step={20}
-            value={settings.bargeInSustainedMs}
+            min={800}
+            max={1500}
+            step={50}
+            value={Math.max(800, settings.bargeInSustainedMs)}
             onChange={(e) => handleUpdateSettings({ bargeInSustainedMs: Number(e.target.value) })}
             className="w-full accent-cyan-400"
           />
+        </div>
+      </div>
+
+      {/* Barge-in Mode Gating */}
+      <div className="p-3 rounded-xl bg-[#0A0E14]/80 border border-[#C8CDD3]/15 space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] text-[#C8CDD3]/70 uppercase font-semibold">
+            Barge-in
+          </span>
+          <span className="text-[10px] text-[#C8CDD3]/55">
+            Requires ≥800ms speech + mic RMS above playback
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-2">
+          {(
+            [
+              { id: 'off', label: 'Off' },
+              { id: 'headphones_only', label: 'Headphones only' },
+              { id: 'on', label: 'On' },
+            ] as Array<{ id: BargeInModeSetting; label: string }>
+          ).map((opt) => {
+            const active = (settings.bargeInMode || 'headphones_only') === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`barge-in-mode-${opt.id}`}
+                onClick={() => handleUpdateSettings({ bargeInMode: opt.id })}
+                className={cn(
+                  'min-h-[40px] rounded-xl text-xs font-semibold border transition-all px-2',
+                  active
+                    ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                    : 'bg-[#0F1520] border-[#C8CDD3]/20 text-[#C8CDD3]/75 hover:text-white'
+                )}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 

@@ -56,6 +56,11 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
 
     private LocalVoiceEngine engine;
     private final ExecutorService downloadExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService playbackExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "SierraAudioTrackPlaybackThread");
+        t.setPriority(Thread.NORM_PRIORITY + 1);
+        return t;
+    });
     private final Map<String, AtomicBoolean> activeDownloadPauseFlags = new ConcurrentHashMap<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private Runnable backgroundUnloadRunnable;
@@ -611,9 +616,10 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
         final int silenceTimeoutMs = call.getInt("silenceTimeoutMs", 600);
         final int minUtteranceMs = call.getInt("minUtteranceMs", 300);
         final int preRollMs = call.getInt("preRollMs", 300);
-        final int bargeInSustainedMs = call.getInt("bargeInSustainedMs", 250);
-        final float bargeInThreshold = call.getFloat("bargeInThreshold", 0.55f);
-        final float bargeInSpeakerBoost = call.getFloat("bargeInSpeakerBoost", 0.20f);
+        final int bargeInSustainedMs = call.getInt("bargeInSustainedMs", 800);
+        final float bargeInThreshold = call.getFloat("bargeInThreshold", 0.85f);
+        final float bargeInSpeakerBoost = call.getFloat("bargeInSpeakerBoost", 0.0f);
+        final String bargeInMode = call.getString("bargeInMode", "headphones_only");
         final String ttsEngine = call.getString("ttsEngine", "android_tts");
         final String chatTemplate = call.getString("chatTemplate", "llama3");
         final String systemPrefix = call.getString("systemPrefix", "");
@@ -639,7 +645,8 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                         bargeInThreshold,
                         bargeInSpeakerBoost,
                         ttsEngine,
-                        chatTemplate
+                        chatTemplate,
+                        bargeInMode
                 );
                 if (systemPrefix != null && !systemPrefix.isEmpty()) {
                     engine.warmSystemPrefixIfNeeded(systemPrefix, cacheKey);
@@ -651,6 +658,7 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
                 res.put("ok", true);
                 res.put("activeTtsEngine", engine.getActiveTtsEngine());
                 res.put("inferenceThreads", engine.getInferenceThreads());
+                res.put("hasHeadset", engine.isHeadsetConnected());
                 call.resolve(res);
             } catch (Exception e) {
                 localSessionRunning = false;
@@ -766,8 +774,49 @@ public class LocalVoicePlugin extends Plugin implements LocalVoiceEngine.EngineE
     }
 
     @PluginMethod
+    public void playPcmAudio(PluginCall call) {
+        final String pcmBase64 = call.getString("pcmBase64", "");
+        final int sampleRate = call.getInt("sampleRate", 44100);
+        final int turnId = call.getInt("turnId", 0);
+
+        if (engine == null || pcmBase64 == null || pcmBase64.isEmpty()) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("interrupted", false);
+            err.put("reason", "No PCM audio payload provided.");
+            call.resolve(err);
+            return;
+        }
+
+        playbackExecutor.submit(() -> {
+            try {
+                byte[] decoded = Base64.decode(pcmBase64, Base64.DEFAULT);
+                boolean completed = engine.playPcmOrWavAudio(decoded, sampleRate, turnId);
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put("interrupted", !completed);
+                call.resolve(res);
+            } catch (Throwable t) {
+                JSObject err = new JSObject();
+                err.put("ok", false);
+                err.put("interrupted", false);
+                err.put("reason", t.getMessage() != null ? t.getMessage() : t.toString());
+                call.resolve(err);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void isHeadsetConnected(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("connected", engine != null && engine.isHeadsetConnected());
+        call.resolve(res);
+    }
+
+    @PluginMethod
     public void stopAudioPlayback(PluginCall call) {
         if (engine != null) {
+            engine.stopNativeAudioPlayback();
             engine.setSpeakingState(false, 0);
         }
         JSObject res = new JSObject();

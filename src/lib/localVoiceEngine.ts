@@ -14,8 +14,9 @@ import {
   type ContentMode,
 } from './persona';
 import { addDebugLog } from './debugLogStore';
-import { getSettings, updateSettings } from './settingsStore';
+import { getSettings, updateSettings, type BargeInModeSetting } from './settingsStore';
 
+export type { BargeInModeSetting };
 export type LiveVoiceProviderId = 'gemini' | 'local' | 'openrouter';
 export type LocalLlmPresetId = 'small' | 'default' | 'large' | 'custom';
 export type LocalWhisperSizeId = 'base.en' | 'tiny.en';
@@ -71,6 +72,7 @@ export interface LocalVoiceSettings {
   bargeInSustainedMs: number;
   bargeInThreshold: number;
   bargeInSpeakerBoost: number;
+  bargeInMode?: BargeInModeSetting;
   injectMemory?: boolean;
 }
 
@@ -232,9 +234,10 @@ export const DEFAULT_LOCAL_VOICE_SETTINGS: LocalVoiceSettings = {
   silenceTimeoutMs: 600,
   minUtteranceMs: 300,
   preRollMs: 300,
-  bargeInSustainedMs: 250,
-  bargeInThreshold: 0.65,
-  bargeInSpeakerBoost: 0.15,
+  bargeInSustainedMs: 800,
+  bargeInThreshold: 0.85,
+  bargeInSpeakerBoost: 0,
+  bargeInMode: 'headphones_only',
   injectMemory: true,
 };
 
@@ -585,6 +588,10 @@ export interface LocalVoiceStateMachineConfig {
   speakerEchoMargin?: number;
   bargeInSpeakerBoost?: number;
   bargeInSustainedMs?: number;
+  bargeInMode?: BargeInModeSetting;
+  hasHeadset?: boolean;
+  postPlaybackCooldownMs?: number;
+  playbackRmsMultiplier?: number;
   maxHistoryTurns?: number;
 }
 
@@ -629,7 +636,14 @@ export class LocalVoiceTurnStateMachine {
   private readonly speakerEchoMargin: number;
   private readonly bargeInSustainedMs: number;
   private readonly maxHistoryTurns: number;
+  private readonly postPlaybackCooldownMs: number;
+  private readonly playbackRmsMultiplier: number;
   private readonly hooks: LocalVoiceStateMachineHooks;
+
+  private bargeInMode: BargeInModeSetting;
+  private hasHeadset: boolean;
+  private adaptivePlaybackRms = 0;
+  private lastPlaybackEndedAtMs = 0;
 
   private preRollFrames: Float32Array[] = [];
   private preRollSampleCount = 0;
@@ -654,11 +668,46 @@ export class LocalVoiceTurnStateMachine {
     this.silenceEndTimeoutMs = config.silenceEndTimeoutMs ?? config.silenceTimeoutMs ?? 600;
     this.minUtteranceDurationMs = config.minUtteranceDurationMs ?? config.minUtteranceMs ?? 300;
     this.vadThreshold = config.vadThreshold ?? 0.45;
-    this.bargeInThreshold = config.bargeInThreshold ?? 0.65;
-    this.speakerEchoMargin = config.speakerEchoMargin ?? config.bargeInSpeakerBoost ?? 0.15;
-    this.bargeInSustainedMs = config.bargeInSustainedMs ?? 250;
+    this.bargeInThreshold = config.bargeInThreshold ?? 0.85;
+    // Preserve explicit test speakerEchoMargin while keeping default runtime boost at 0 for unified threshold
+    this.speakerEchoMargin = config.speakerEchoMargin ?? config.bargeInSpeakerBoost ?? 0;
+    this.bargeInSustainedMs = config.bargeInSustainedMs ?? 800;
+    this.bargeInMode = config.bargeInMode ?? 'on';
+    this.hasHeadset = config.hasHeadset ?? false;
+    this.postPlaybackCooldownMs = config.postPlaybackCooldownMs ?? 400;
+    this.playbackRmsMultiplier = config.playbackRmsMultiplier ?? 1.25;
     this.maxHistoryTurns = config.maxHistoryTurns ?? 20;
     this.hooks = hooks;
+  }
+
+  public setBargeInMode(mode: BargeInModeSetting): void {
+    this.bargeInMode = mode;
+  }
+
+  public setHasHeadset(connected: boolean): void {
+    this.hasHeadset = connected;
+  }
+
+  public updatePlaybackLevel(rms: number): void {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(rms) ? rms : 0));
+    this.adaptivePlaybackRms =
+      clamped > this.adaptivePlaybackRms
+        ? this.adaptivePlaybackRms * 0.4 + clamped * 0.6
+        : this.adaptivePlaybackRms * 0.85 + clamped * 0.15;
+  }
+
+  public markPlaybackEnded(nowMs: number = Date.now()): void {
+    this.lastPlaybackEndedAtMs = nowMs;
+  }
+
+  public isBargeInAllowed(): boolean {
+    if (this.bargeInMode === 'off') return false;
+    if (this.bargeInMode === 'headphones_only') return this.hasHeadset;
+    return true;
+  }
+
+  public getEffectiveBargeInThreshold(): number {
+    return Math.min(0.95, this.bargeInThreshold + this.speakerEchoMargin);
   }
 
   public getState(): InternalTurnMachineState {
@@ -691,19 +740,43 @@ export class LocalVoiceTurnStateMachine {
     return out;
   }
 
+  private computeFrameRms(frame: Float32Array): number {
+    if (!frame || frame.length === 0) return 0;
+    let sumSq = 0;
+    for (let i = 0; i < frame.length; i++) {
+      const v = frame[i];
+      sumSq += v * v;
+    }
+    return Math.sqrt(sumSq / frame.length);
+  }
+
   public processFrame(
     pcmFrame: Float32Array,
     vadProb: number,
     frameDurationMs = 30,
+    nowMs = Date.now(),
   ): {
     state: InternalTurnMachineState;
     bargeInTriggered: boolean;
     utteranceCommitted: boolean;
   } {
-    // 1. If Sierra is currently speaking, monitor for Barge-In above raised threshold
+    // 1. If Sierra is currently speaking, check barge-in gating & sustained speech + mic RMS floor
     if (this.state === 'speaking') {
-      const effectiveThreshold = Math.min(0.95, this.bargeInThreshold + this.speakerEchoMargin);
-      if (vadProb >= effectiveThreshold) {
+      if (!this.isBargeInAllowed()) {
+        this.bargeInAccumulatedMs = 0;
+        this.bargeInFrames = [];
+        return {
+          state: this.state,
+          bargeInTriggered: false,
+          utteranceCommitted: false,
+        };
+      }
+
+      const effectiveThreshold = this.getEffectiveBargeInThreshold();
+      const frameRms = this.computeFrameRms(pcmFrame);
+      const requiredRms = this.adaptivePlaybackRms > 0.005 ? this.adaptivePlaybackRms * this.playbackRmsMultiplier : 0.01;
+
+      if (vadProb >= effectiveThreshold && frameRms >= requiredRms) {
         this.bargeInAccumulatedMs += frameDurationMs;
         this.bargeInFrames.push(new Float32Array(pcmFrame));
 
@@ -727,6 +800,7 @@ export class LocalVoiceTurnStateMachine {
             });
           }
           this.currentTurnSpokenSentences = [];
+          this.lastPlaybackEndedAtMs = nowMs;
 
           // (4) Transition immediately to capturing the new utterance including the pre-roll & trigger audio
           const triggerAudio = this.concatFrames([...this.preRollFrames, ...this.bargeInFrames]);
@@ -739,7 +813,6 @@ export class LocalVoiceTurnStateMachine {
           this.state = 'listening_utterance';
 
           if (this.hooks.onBargeInTriggered) {
-            // Support both Float32Array listener (unit test) and metadata listener (LiveVoice UI)
             try {
               (triggerAudio as any).spokenText = spokenPrefix;
               (triggerAudio as any).interruptedTurnId = this.activeTurnId;
@@ -767,8 +840,22 @@ export class LocalVoiceTurnStateMachine {
       };
     }
 
-    // 2. Idle state: accumulate pre-roll and detect speech onset
+    // 2. Idle state: honor 400ms post-playback cooldown when barge-in is disabled / speaker mode
     if (this.state === 'idle') {
+      const inPostPlaybackCooldown =
+        !this.isBargeInAllowed() &&
+        this.lastPlaybackEndedAtMs > 0 &&
+        nowMs - this.lastPlaybackEndedAtMs < this.postPlaybackCooldownMs;
+      if (inPostPlaybackCooldown) {
+        this.speechAccumulatedMs = 0;
+        this.utteranceFrames = [];
+        return {
+          state: this.state,
+          bargeInTriggered: false,
+          utteranceCommitted: false,
+        };
+      }
+
       if (vadProb >= this.vadThreshold) {
         this.speechAccumulatedMs += frameDurationMs;
         this.utteranceFrames.push(new Float32Array(pcmFrame));
@@ -972,6 +1059,7 @@ export class LocalVoiceTurnStateMachine {
         timestamp: Date.now(),
       });
     }
+    this.lastPlaybackEndedAtMs = Date.now();
     this.currentTurnSpokenSentences = [];
     this.state = 'idle';
     this.hooks.onStatusChange?.('listening');
@@ -1562,9 +1650,11 @@ export function buildCompactLocalSystemPrompt(params: {
 
   if (!memoryEnabled) {
     memoryBlock = 'Memory: On-device memory injection is turned off in Settings.';
-    addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars (memory injection disabled)`);
+    addDebugLog('Memory', `[Memory] Injected 0/0 summaries, 0 chars for ${params.identity} (memory injection disabled)`);
   } else {
-    const recent = getConversationSummaries().slice(-LOCAL_COMPACT_MAX_SUMMARIES);
+    const allForIdentity = getConversationSummaries(params.identity);
+    const availableCount = allForIdentity.length;
+    const recent = allForIdentity.slice(-LOCAL_COMPACT_MAX_SUMMARIES);
     if (recent.length > 0) {
       const lines: string[] = [];
       let usedChars = 0;
@@ -1582,10 +1672,13 @@ export function buildCompactLocalSystemPrompt(params: {
       const joined = lines.join('\n').slice(0, LOCAL_COMPACT_MAX_MEMORY_CHARS);
       summaryCount = lines.length;
       summaryChars = joined.length;
-      memoryBlock = `On-Device Memory Summaries (${summaryCount}):\n${joined}`;
-      addDebugLog('Memory', `[Memory] Injected ${summaryCount} summaries, ${summaryChars} chars`);
+      memoryBlock = `On-Device Memory Summaries (${summaryCount}/${availableCount}):\n${joined}`;
+      addDebugLog(
+        'Memory',
+        `[Memory] Injected ${summaryCount} summaries, ${summaryChars} chars (available=${availableCount}, identity=${params.identity})`,
+      );
     } else {
-      addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars`);
+      addDebugLog('Memory', `[Memory] Injected 0 summaries, 0 chars (available=0, identity=${params.identity})`);
     }
   }
 
@@ -1799,6 +1892,7 @@ export interface SierraLocalVoicePluginInterface {
     bargeInSustainedMs: number;
     bargeInThreshold: number;
     bargeInSpeakerBoost: number;
+    bargeInMode?: BargeInModeSetting;
     ttsEngine: LocalTtsEngineId;
     chatTemplate: LocalChatTemplateId;
     systemPrompt: string;
@@ -1808,6 +1902,7 @@ export interface SierraLocalVoicePluginInterface {
     ok: boolean;
     activeTtsEngine?: LocalTtsEngineId;
     inferenceThreads?: number;
+    hasHeadset?: boolean;
     reason?: string;
   }>;
   stopLocalSession(): Promise<{ ok: boolean }>;
@@ -1843,6 +1938,12 @@ export interface SierraLocalVoicePluginInterface {
     activeTtsEngine?: LocalTtsEngineId;
     reason?: string;
   }>;
+  playPcmAudio?(options: {
+    pcmBase64: string;
+    sampleRate?: number;
+    turnId?: number;
+  }): Promise<{ ok: boolean; interrupted?: boolean; reason?: string }>;
+  isHeadsetConnected?(): Promise<{ connected: boolean; deviceType?: string }>;
   stopAudioPlayback(): Promise<{ ok: boolean }>;
   getMemoryAndSpeedStats(): Promise<LocalVoiceMemoryAndSpeedStats>;
   addListener(
@@ -1930,6 +2031,12 @@ export function getSierraLocalVoicePlugin(): SierraLocalVoicePluginInterface {
     },
     async synthesizePiperSentence() {
       return { ok: false, activeTtsEngine: 'android_tts', reason: 'Piper ONNX requires Android runtime.' };
+    },
+    async playPcmAudio() {
+      return { ok: false, reason: 'Native AudioTrack playback requires Android runtime.' };
+    },
+    async isHeadsetConnected() {
+      return { connected: false, deviceType: 'speaker' };
     },
     async stopAudioPlayback() {
       return { ok: true };

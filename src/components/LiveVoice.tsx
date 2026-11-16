@@ -121,12 +121,19 @@ import {
   DEFAULT_LIVE_GEMINI_WS_URL,
   formatShortModelDisplayName,
   STORAGE_KEY_SETTINGS_V3,
+  type BargeInModeSetting,
 } from '../lib/settingsStore';
 import type { SettingsSectionId } from './Settings';
 import {
   speakLiveSentenceWithConfiguredProvider,
   stopSpeaking as stopTtsServiceSpeaking,
+  getEffectiveLiveVoiceLabel,
 } from '../lib/ttsService';
+import {
+  recordSpokenSegment,
+  shouldDropEchoTranscript,
+  type SpokenSegment,
+} from '../lib/echoFilter';
 import { streamChat, getNativeStoredKeys } from '../lib/providers';
 import { addDebugLog, clearDebugLogs, useDebugLogs, formatAllDebugLogsForCopy } from '../lib/debugLogStore';
 import { getContentMode, useContentMode } from '../lib/contentModeStore';
@@ -156,6 +163,9 @@ export function evaluateBargeInDecision(options: {
   multiple?: number;
   sustainedThresholdMs?: number;
   graceMs?: number;
+  bargeInMode?: BargeInModeSetting;
+  hasHeadset?: boolean;
+  timeSincePlaybackEndMs?: number;
 }): {
   shouldTrigger: boolean;
   decision: 'trigger' | 'ignored';
@@ -173,7 +183,38 @@ export function evaluateBargeInDecision(options: {
     floorRms = SPEAKER_BARGE_IN_FLOOR_RMS,
     multiple = SPEAKER_BARGE_IN_MULTIPLE,
     graceMs = SPEAKER_BARGE_IN_TURN_GRACE_MS,
+    bargeInMode,
+    hasHeadset,
+    timeSincePlaybackEndMs,
   } = options;
+
+  if (bargeInMode !== undefined) {
+    const effectiveHeadset = hasHeadset !== undefined ? hasHeadset : mode === 'headphones';
+    const bargeInPermitted =
+      bargeInMode === 'on' || (bargeInMode === 'headphones_only' && effectiveHeadset);
+    if (!bargeInPermitted) {
+      const inPostPlaybackCooldown =
+        timeSincePlaybackEndMs !== undefined &&
+        timeSincePlaybackEndMs >= 0 &&
+        timeSincePlaybackEndMs < graceMs;
+      if (isPlaying || inPostPlaybackCooldown) {
+        return {
+          shouldTrigger: false,
+          decision: 'ignored',
+          reason: 'within_grace',
+          requiredRms: Math.max(floorRms, multiple * playbackRms),
+          isWithinGrace: true,
+        };
+      }
+      return {
+        shouldTrigger: false,
+        decision: 'ignored',
+        reason: 'not_playing',
+        requiredRms: 0,
+        isWithinGrace: false,
+      };
+    }
+  }
 
   if (!isPlaying) {
     return {
@@ -430,22 +471,14 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
     selectedLanguageRef.current = selectedLanguage;
   }, [selectedLanguage]);
 
-  useEffect(() => {
-    if (isThinking || isSpeaking) return;
-    const validTranscripts = transcripts.filter(
-      (t) => t.text && t.text.trim().length > 0 && !isPlaceholderOrErrorTurn(t.text)
-    );
-    const lastEntry = validTranscripts[validTranscripts.length - 1];
-    if (validTranscripts.length >= 2 && lastEntry && lastEntry.sender !== 'user') {
-      summarizeAndSaveConversation(
-        liveSessionIdRef.current,
-        validTranscripts.map((t) => ({ role: t.sender === 'user' ? 'user' : 'model', content: t.text })),
-        'Live Voice Conversation',
-        'live',
-        selectedLanguageRef.current
-      );
-    }
-  }, [transcripts, isThinking, isSpeaking]);
+  const recentSpokenSegmentsRef = useRef<SpokenSegment[]>([]);
+  const lastPlaybackEndedAtRef = useRef<number>(0);
+  const hasHeadsetRef = useRef<boolean>(false);
+  const liveExchangeIndexRef = useRef<number>(0);
+  const savedTurnKeysRef = useRef<Set<string>>(new Set());
+  const pendingLiveUserTurnRef = useRef<string>('');
+  const spokenLiveTurnTextRef = useRef<string>('');
+
   const [userSpeechDetected, setUserSpeechDetected] = useState(false);
   const [selectedPersona, setSelectedPersona] = useState<string>(() => {
     return getActivePersonaId();
@@ -479,6 +512,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
 
   useEffect(() => {
     detectConnectedHeadphones().then((detected) => {
+      hasHeadsetRef.current = detected;
       if (detected && typeof localStorage !== 'undefined' && !localStorage.getItem(STORAGE_KEY_SETTINGS_V3)) {
         setAudioOutputMode('headphones');
         audioOutputModeRef.current = 'headphones';
@@ -488,6 +522,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
     if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
       const onDeviceChange = async () => {
         const detected = await detectConnectedHeadphones();
+        hasHeadsetRef.current = detected;
         addDebugLog('Diag', `[Diag] Media devices changed: headphonesDetected=${detected}, activeMode=${audioOutputModeRef.current}`);
       };
       navigator.mediaDevices.addEventListener('devicechange', onDeviceChange);
@@ -869,31 +904,71 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
     }
   }, [transcripts]);
 
+  const saveCompletedLiveExchange = (params: {
+    turnKey: string;
+    userText: string;
+    replyText: string;
+    wasInterrupted?: boolean;
+    spokenPrefix?: string;
+  }) => {
+    if (savedTurnKeysRef.current.has(params.turnKey)) return;
+    const cleanUser = (params.userText || '').trim();
+    const cleanReply = (params.wasInterrupted ? params.spokenPrefix || '' : params.replyText || '').trim();
+    if (!cleanUser || isPlaceholderOrErrorTurn(cleanUser)) return;
+    if (params.wasInterrupted && !cleanReply) {
+      return;
+    }
+    if (!cleanReply || isPlaceholderOrErrorTurn(cleanReply)) return;
+
+    liveExchangeIndexRef.current += 1;
+    savedTurnKeysRef.current.add(params.turnKey);
+    summarizeAndSaveConversation(
+      `${liveSessionIdRef.current}-ex-${liveExchangeIndexRef.current}`,
+      [
+        { role: 'user', content: cleanUser },
+        { role: 'model', content: cleanReply },
+      ],
+      'Live Voice Conversation',
+      'live',
+      selectedLanguageRef.current,
+      {
+        identity: companionIdentity,
+        spokenReplyOverride: params.wasInterrupted ? cleanReply : undefined,
+        wasInterrupted: params.wasInterrupted,
+      }
+    );
+  };
+
   const flushAndSaveLiveMemorySummary = (reason: string) => {
-    const items: Array<{ role: string; content: string }> = transcriptsRef.current
-      .filter((t) => t.text && t.text.trim().length > 0 && !isPlaceholderOrErrorTurn(t.text))
-      .map((t) => ({
-        role: t.sender === 'user' ? 'user' : 'model',
-        content: t.text,
-      }));
-    const pendingUser = userTranscriptBufferRef.current.trim();
-    if (pendingUser && pendingUser !== lastFinalizedUserTextRef.current && !isPlaceholderOrErrorTurn(pendingUser)) {
-      items.push({ role: 'user', content: pendingUser });
+    // 1. Save any pending in-progress turn ONLY if user spoke and assistant spoke at least part of the reply
+    const pendingUser = pendingLiveUserTurnRef.current.trim() || userTranscriptBufferRef.current.trim();
+    const spokenPartial = spokenLiveTurnTextRef.current.trim();
+    if (pendingUser && spokenPartial && !isPlaceholderOrErrorTurn(pendingUser) && !isPlaceholderOrErrorTurn(spokenPartial)) {
+      const endKey = `flush-${reason}-${liveSessionIdRef.current}-${pendingUser.slice(0, 32)}`;
+      saveCompletedLiveExchange({
+        turnKey: endKey,
+        userText: pendingUser,
+        replyText: spokenPartial,
+        wasInterrupted: true,
+        spokenPrefix: spokenPartial,
+      });
+      pendingLiveUserTurnRef.current = '';
+      spokenLiveTurnTextRef.current = '';
+      return;
     }
-    const pendingSierra = assistantTranscriptBufferRef.current.trim();
-    if (pendingSierra && !isPlaceholderOrErrorTurn(pendingSierra)) {
-      items.push({ role: 'model', content: pendingSierra });
-    }
-    const hasUser = items.some((m) => m.role === 'user' && m.content.trim().length > 0);
-    const hasSierra = items.some((m) => m.role !== 'user' && m.content.trim().length > 0);
-    if (hasUser && hasSierra) {
-      summarizeAndSaveConversation(
-        liveSessionIdRef.current,
-        items,
-        'Live Voice Conversation',
-        'live',
-        selectedLanguageRef.current
-      );
+
+    // 2. Otherwise save trailing completed pair from transcript if not already saved
+    const validItems = transcriptsRef.current.filter(
+      (t) => t.text && t.text.trim().length > 0 && !isPlaceholderOrErrorTurn(t.text)
+    );
+    const lastIdx = validItems.length - 1;
+    if (lastIdx >= 1 && validItems[lastIdx].sender !== 'user' && validItems[lastIdx - 1].sender === 'user') {
+      const turnKey = `trailing-${validItems[lastIdx - 1].id}-${validItems[lastIdx].id}`;
+      saveCompletedLiveExchange({
+        turnKey,
+        userText: validItems[lastIdx - 1].text,
+        replyText: validItems[lastIdx].text,
+      });
     }
   };
 
@@ -2590,6 +2665,13 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                   }]);
                   persistVoiceMessage('sierra', assistantText);
                   addDebugLog('LiveWS:SierraFinalized', `Finalized Sierra turn #${turnIndex}: "${assistantText}"`);
+                  if (!hasDriftThisTurn && lastFinalizedUserTextRef.current) {
+                    saveCompletedLiveExchange({
+                      turnKey: `ws-turn-${turnIndex}-${liveSessionIdRef.current}`,
+                      userText: lastFinalizedUserTextRef.current,
+                      replyText: assistantText,
+                    });
+                  }
                 }
 
                 // Reset buffer to ""
@@ -3044,7 +3126,24 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         }
         addDebugLog('OpenRouterLive:Stage', 'Whisper STT + Silero VAD models loaded; initializing pipeline...');
 
-        const stateMachine = new LocalVoiceTurnStateMachine(localCfg, {
+        const unifiedThreshold = Math.min(0.95, Math.max(0.2, localCfg.bargeInThreshold || 0.85));
+        const unifiedSustainedMs = Math.max(800, localCfg.bargeInSustainedMs || 800);
+        const unifiedBargeInMode = localCfg.bargeInMode || 'headphones_only';
+        const webHeadset = await detectConnectedHeadphones().catch(() => false);
+        const nativeHeadsetRes = await plugin.isHeadsetConnected?.().catch(() => ({ connected: false }));
+        const detectedHeadset = Boolean(nativeHeadsetRes?.connected ?? webHeadset);
+        hasHeadsetRef.current = detectedHeadset;
+
+        const unifiedLocalCfg = {
+          ...localCfg,
+          bargeInThreshold: unifiedThreshold,
+          bargeInSpeakerBoost: 0,
+          bargeInSustainedMs: unifiedSustainedMs,
+          bargeInMode: unifiedBargeInMode,
+          hasHeadset: detectedHeadset,
+        };
+
+        const stateMachine = new LocalVoiceTurnStateMachine(unifiedLocalCfg, {
           onStatusChange: (st, reason) => {
             setLocalVoiceStatus(st);
             setIsThinking(st === 'thinking');
@@ -3054,6 +3153,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             addDebugLog('OpenRouterLive:Status', `Status -> ${st}${reason ? ` (${reason})` : ''}`);
           },
           stopAndFlushAudioPlayback: () => {
+            lastPlaybackEndedAtRef.current = Date.now();
             if (openRouterAbortControllerRef.current) {
               openRouterAbortControllerRef.current.abort();
               openRouterAbortControllerRef.current = null;
@@ -3075,6 +3175,16 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             void localTtsQueueRef.current?.cancelAndClear();
           },
           onBargeInTriggered: ({ spokenText, interruptedTurnId, sustainedSpeechMs, effectiveThreshold }) => {
+            if (pendingLiveUserTurnRef.current && spokenText.trim()) {
+              saveCompletedLiveExchange({
+                turnKey: `or-turn-${interruptedTurnId}`,
+                userText: pendingLiveUserTurnRef.current,
+                replyText: spokenText,
+                wasInterrupted: true,
+                spokenPrefix: spokenText,
+              });
+              pendingLiveUserTurnRef.current = '';
+            }
             addDebugLog(
               'OpenRouterLive:BargeIn',
               `Barge-in interrupted turn #${interruptedTurnId} after ${sustainedSpeechMs}ms speech (threshold=${effectiveThreshold.toFixed(2)}). Partial spoken reply preserved: "${spokenText}"`,
@@ -3095,7 +3205,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             if (!sentenceText) return;
             await plugin.setSpeakingState({ speaking: true, turnId }).catch(() => {});
             const liveVoiceCfg = getLiveVoiceConfig(selectedPersona as PersonaId, companionIdentity);
-            await speakLiveSentenceWithConfiguredProvider({
+            const ttsRes = await speakLiveSentenceWithConfiguredProvider({
               sentence: sentenceText,
               identity: companionIdentity,
               personaId: selectedPersona as PersonaId,
@@ -3104,22 +3214,37 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
               tone: liveTone || liveVoiceCfg.tone,
               speed: getTtsRate(),
               pitch: getTtsPitch(),
+              turnId,
             });
+            if (ttsRes?.interrupted) {
+              lastPlaybackEndedAtRef.current = Date.now();
+              return;
+            }
           },
           onSentenceStarted: (sentence, idx, turnId) => {
             if (stateMachine.isTurnCancelled(turnId)) return;
             stateMachine.markSentencePlaybackStarted(sentence, turnId);
+            recentSpokenSegmentsRef.current = recordSpokenSegment(
+              recentSpokenSegmentsRef.current,
+              sentence,
+              Date.now(),
+            );
+            spokenLiveTurnTextRef.current = spokenLiveTurnTextRef.current
+              ? `${spokenLiveTurnTextRef.current} ${sentence}`
+              : sentence;
             addDebugLog(
               'OpenRouterLive:SentenceStart',
               `[Turn #${turnId} Sentence #${idx} voiceProvider=${getSelectedVoiceProvider()}] "${sentence}"`,
             );
           },
           onSentenceFinished: (sentence, idx, turnId) => {
+            lastPlaybackEndedAtRef.current = Date.now();
             if (stateMachine.isTurnCancelled(turnId)) return;
             stateMachine.markSentencePlaybackCompleted(sentence, turnId);
             addDebugLog('OpenRouterLive:SentenceDone', `[Turn #${turnId} Sentence #${idx}] finished`);
           },
           onQueueDrained: (turnId) => {
+            lastPlaybackEndedAtRef.current = Date.now();
             void plugin.setSpeakingState({ speaking: false, thinking: false, turnId }).catch(() => {});
             stateMachine.completeAssistantTurn(turnId);
           },
@@ -3134,6 +3259,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
               `Native status="${st}"${evt.stage ? ` stage="${evt.stage}"` : ''} detail="${evt.detail || ''}"`,
             );
             if (st === 'interrupted') {
+              lastPlaybackEndedAtRef.current = Date.now();
               stateMachine.handleNativeBargeIn(evt.interruptedTurnId, evt.sustainedMs, evt.threshold);
               return;
             }
@@ -3159,6 +3285,26 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         const transcriptListener = await plugin.addListener('localTranscriptCommitted', async (evt) => {
           const text = String(evt?.transcript || '').trim();
           if (!text || isPlaceholderOrErrorTurn(text)) return;
+
+          const echoCheck = shouldDropEchoTranscript({
+            transcript: text,
+            recentSegments: recentSpokenSegmentsRef.current,
+            nowMs: Date.now(),
+            isSpeaking: isSpeakingRef.current || stateMachine.getState() === 'speaking',
+            lastPlaybackEndedAtMs: lastPlaybackEndedAtRef.current,
+          });
+          if (echoCheck.drop) {
+            addDebugLog(
+              'Echo:Dropped',
+              `[Echo:Dropped] (${echoCheck.reason}, overlap=${Math.round(echoCheck.overlapRatio * 100)}%) "${text}"`,
+            );
+            void plugin.setSpeakingState({ speaking: false, thinking: false, turnId: 0 }).catch(() => {});
+            setLocalVoiceStatus('listening');
+            setIsThinking(false);
+            isThinkingRef.current = false;
+            return;
+          }
+
           if (evt?.fromBargeIn) {
             stateMachine.handleNativeBargeIn(stateMachine.getActiveTurnId());
           }
@@ -3180,6 +3326,8 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           const priorHistory = stateMachine.getChatHistory();
           stateMachine.recordUserUtteranceInHistory(text);
           const turnId = stateMachine.beginAssistantThinking();
+          pendingLiveUserTurnRef.current = text;
+          spokenLiveTurnTextRef.current = '';
           void plugin.setSpeakingState({ speaking: false, turnId }).catch(() => {});
           ttsQueue.beginTurn(turnId);
 
@@ -3231,6 +3379,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           if (!turnRes.ok) {
             const realErr = turnRes.errorText || 'OpenRouter request failed';
             addDebugLog('OpenRouterLive:TurnError', `[Turn #${turnId}] ${realErr}`);
+            pendingLiveUserTurnRef.current = '';
             void plugin.setSpeakingState({ speaking: false, thinking: false, turnId }).catch(() => {});
             stateMachine.completeAssistantTurn(turnId);
             if (
@@ -3257,6 +3406,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
 
           if (!queuedAnySentence || !turnRes.replyText?.trim()) {
             addDebugLog('OpenRouterLive:EmptyReply', `[Turn #${turnId}] Model returned no spoken sentences; resuming listening.`);
+            pendingLiveUserTurnRef.current = '';
             void plugin.setSpeakingState({ speaking: false, thinking: false, turnId }).catch(() => {});
             stateMachine.completeAssistantTurn(turnId);
           }
@@ -3272,6 +3422,24 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                 model: actualAnsweredModel,
               },
             ]);
+            saveCompletedLiveExchange({
+              turnKey: `or-turn-${turnId}`,
+              userText: text,
+              replyText: turnRes.replyText,
+            });
+            pendingLiveUserTurnRef.current = '';
+          } else if (turnRes.interrupted || stateMachine.isTurnCancelled(turnId)) {
+            const partialSpoken = spokenLiveTurnTextRef.current.trim();
+            if (partialSpoken) {
+              saveCompletedLiveExchange({
+                turnKey: `or-turn-${turnId}`,
+                userText: text,
+                replyText: partialSpoken,
+                wasInterrupted: true,
+                spokenPrefix: partialSpoken,
+              });
+            }
+            pendingLiveUserTurnRef.current = '';
           }
         });
 
@@ -3294,12 +3462,13 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
 
         addDebugLog('OpenRouterLive:Stage', 'Starting native 16kHz AudioRecord + SileroVAD + Whisper session...');
         const startRes = await plugin.startLocalSession({
-          silenceTimeoutMs: localCfg.silenceTimeoutMs,
-          minUtteranceMs: localCfg.minUtteranceMs,
-          preRollMs: localCfg.preRollMs,
-          bargeInSustainedMs: localCfg.bargeInSustainedMs,
-          bargeInThreshold: localCfg.bargeInThreshold,
-          bargeInSpeakerBoost: localCfg.bargeInSpeakerBoost,
+          silenceTimeoutMs: unifiedLocalCfg.silenceTimeoutMs,
+          minUtteranceMs: unifiedLocalCfg.minUtteranceMs,
+          preRollMs: unifiedLocalCfg.preRollMs,
+          bargeInSustainedMs: unifiedLocalCfg.bargeInSustainedMs,
+          bargeInThreshold: unifiedLocalCfg.bargeInThreshold,
+          bargeInSpeakerBoost: 0,
+          bargeInMode: unifiedLocalCfg.bargeInMode,
           ttsEngine: 'android_tts',
           chatTemplate: 'llama3',
           systemPrompt: '',
@@ -3315,6 +3484,11 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           return;
         }
 
+        if (typeof startRes.hasHeadset === 'boolean') {
+          hasHeadsetRef.current = startRes.hasHeadset;
+          stateMachine.setHasHeadset(startRes.hasHeadset);
+        }
+
         stateMachine.startListening();
         setLocalVoiceStatus('listening');
         setIsActive(true);
@@ -3324,7 +3498,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         const activeOrModel = resolveEffectiveOpenRouterModel(getOpenRouterModelSettings(), openRouterFreeModels, contentMode);
         addDebugLog(
           'OpenRouterLive:SessionActive',
-          `OpenRouter Live session active: model=${activeOrModel}, STT=Whisper(${whisperSpec.filename})+SileroVAD, TTS=${getSelectedVoiceProvider()}`,
+          `OpenRouter Live session active: model=${activeOrModel}, STT=Whisper(${whisperSpec.filename})+SileroVAD, TTS=${getSelectedVoiceProvider()}, bargeInMode=${unifiedLocalCfg.bargeInMode}, headset=${hasHeadsetRef.current}, threshold=${unifiedLocalCfg.bargeInThreshold.toFixed(2)}`,
         );
         toast.success(`OpenRouter Live active (${activeOrModel.split('/').pop()})!`);
         return;
@@ -3431,7 +3605,24 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           actualTtsEngine === 'piper' ? new PiperLocalTtsEngine() : new AndroidSystemLocalTtsEngine();
         const fallbackTts = new AndroidSystemLocalTtsEngine();
 
-        const stateMachine = new LocalVoiceTurnStateMachine(localCfg, {
+        const unifiedThreshold = Math.min(0.95, Math.max(0.2, localCfg.bargeInThreshold || 0.85));
+        const unifiedSustainedMs = Math.max(800, localCfg.bargeInSustainedMs || 800);
+        const unifiedBargeInMode = localCfg.bargeInMode || 'headphones_only';
+        const webHeadset = await detectConnectedHeadphones().catch(() => false);
+        const nativeHeadsetRes = await plugin.isHeadsetConnected?.().catch(() => ({ connected: false }));
+        const detectedHeadset = Boolean(nativeHeadsetRes?.connected ?? webHeadset);
+        hasHeadsetRef.current = detectedHeadset;
+
+        const unifiedLocalCfg = {
+          ...localCfg,
+          bargeInThreshold: unifiedThreshold,
+          bargeInSpeakerBoost: 0,
+          bargeInSustainedMs: unifiedSustainedMs,
+          bargeInMode: unifiedBargeInMode,
+          hasHeadset: detectedHeadset,
+        };
+
+        const stateMachine = new LocalVoiceTurnStateMachine(unifiedLocalCfg, {
           onStatusChange: (st, reason) => {
             setLocalVoiceStatus(st);
             setIsThinking(st === 'thinking');
@@ -3441,6 +3632,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             addDebugLog('LocalVoice:Status', `Status -> ${st}${reason ? ` (${reason})` : ''}`);
           },
           stopAndFlushAudioPlayback: () => {
+            lastPlaybackEndedAtRef.current = Date.now();
             stopPlayback();
             if (Capacitor.isNativePlatform()) {
               void TextToSpeech.stop().catch(() => {});
@@ -3459,6 +3651,16 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             void localTtsQueueRef.current?.cancelAndClear();
           },
           onBargeInTriggered: ({ spokenText, interruptedTurnId, sustainedSpeechMs, effectiveThreshold }) => {
+            if (pendingLiveUserTurnRef.current && spokenText.trim()) {
+              saveCompletedLiveExchange({
+                turnKey: `local-turn-${interruptedTurnId}`,
+                userText: pendingLiveUserTurnRef.current,
+                replyText: spokenText,
+                wasInterrupted: true,
+                spokenPrefix: spokenText,
+              });
+              pendingLiveUserTurnRef.current = '';
+            }
             addDebugLog(
               'LocalVoice:BargeIn',
               `Barge-in interrupted turn #${interruptedTurnId} after ${sustainedSpeechMs}ms speech (threshold=${effectiveThreshold.toFixed(2)}). Spoken prefix recorded: "${spokenText}"`,
@@ -3524,17 +3726,27 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           onSentenceStarted: (sentence, idx, turnId) => {
             if (stateMachine.isTurnCancelled(turnId)) return;
             stateMachine.markSentencePlaybackStarted(sentence, turnId);
+            recentSpokenSegmentsRef.current = recordSpokenSegment(
+              recentSpokenSegmentsRef.current,
+              sentence,
+              Date.now(),
+            );
+            spokenLiveTurnTextRef.current = spokenLiveTurnTextRef.current
+              ? `${spokenLiveTurnTextRef.current} ${sentence}`
+              : sentence;
             addDebugLog(
               'LocalTTS:SentenceStart',
               `[Turn #${turnId} Sentence #${idx} engine=${actualTtsEngine}] "${sentence}"`,
             );
           },
           onSentenceFinished: (sentence, idx, turnId) => {
+            lastPlaybackEndedAtRef.current = Date.now();
             if (stateMachine.isTurnCancelled(turnId)) return;
             stateMachine.markSentencePlaybackCompleted(sentence, turnId);
             addDebugLog('LocalTTS:SentenceDone', `[Turn #${turnId} Sentence #${idx}] finished`);
           },
           onQueueDrained: (turnId) => {
+            lastPlaybackEndedAtRef.current = Date.now();
             void plugin.setSpeakingState({ speaking: false, turnId }).catch(() => {});
             stateMachine.completeAssistantTurn(turnId);
           },
@@ -3546,6 +3758,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             const st = evt.status as LocalVoiceStatus;
             addDebugLog('LocalVoice:NativeStatus', `Native status="${st}" detail="${evt.detail || ''}"`);
             if (st === 'interrupted') {
+              lastPlaybackEndedAtRef.current = Date.now();
               stateMachine.handleNativeBargeIn(evt.interruptedTurnId, evt.sustainedMs, evt.threshold);
               return;
             }
@@ -3572,6 +3785,26 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
             }
             return;
           }
+
+          const echoCheck = shouldDropEchoTranscript({
+            transcript: text,
+            recentSegments: recentSpokenSegmentsRef.current,
+            nowMs: Date.now(),
+            isSpeaking: isSpeakingRef.current || stateMachine.getState() === 'speaking',
+            lastPlaybackEndedAtMs: lastPlaybackEndedAtRef.current,
+          });
+          if (echoCheck.drop) {
+            addDebugLog(
+              'Echo:Dropped',
+              `[Echo:Dropped] (${echoCheck.reason}, overlap=${Math.round(echoCheck.overlapRatio * 100)}%) "${text}"`,
+            );
+            void plugin.setSpeakingState({ speaking: false, thinking: false, turnId: 0 }).catch(() => {});
+            setLocalVoiceStatus('listening');
+            setIsThinking(false);
+            isThinkingRef.current = false;
+            return;
+          }
+
           if (evt?.fromBargeIn) {
             stateMachine.handleNativeBargeIn(stateMachine.getActiveTurnId());
           }
@@ -3593,6 +3826,8 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           const priorHistory = stateMachine.getChatHistory();
           stateMachine.recordUserUtteranceInHistory(text);
           const turnId = stateMachine.beginAssistantThinking();
+          pendingLiveUserTurnRef.current = text;
+          spokenLiveTurnTextRef.current = '';
           setConnectionError(null);
           void plugin.setSpeakingState({ speaking: false, turnId }).catch(() => {});
           ttsQueue.beginTurn(turnId);
@@ -3685,6 +3920,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
               const rawReason =
                 genRes?.reason || genRes?.lastNativeError || 'Local LLM generation returned an error';
               const cleanErrReason = rawReason.replace(/^\[LocalLLM:Stall\]\s*/i, '');
+              pendingLiveUserTurnRef.current = '';
               setLocalVoiceStatus('error');
               setIsThinking(false);
               isThinkingRef.current = false;
@@ -3726,13 +3962,43 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
                     timestamp: Date.now(),
                   },
                 ]);
+                saveCompletedLiveExchange({
+                  turnKey: `local-turn-${turnId}`,
+                  userText: text,
+                  replyText: genRes.replyText,
+                });
+                pendingLiveUserTurnRef.current = '';
+              } else if (turnCancelled) {
+                const partialSpoken = spokenLiveTurnTextRef.current.trim();
+                if (partialSpoken) {
+                  saveCompletedLiveExchange({
+                    turnKey: `local-turn-${turnId}`,
+                    userText: text,
+                    replyText: partialSpoken,
+                    wasInterrupted: true,
+                    spokenPrefix: partialSpoken,
+                  });
+                }
+                pendingLiveUserTurnRef.current = '';
               }
             } else if (turnCancelled) {
+              const partialSpoken = spokenLiveTurnTextRef.current.trim();
+              if (partialSpoken) {
+                saveCompletedLiveExchange({
+                  turnKey: `local-turn-${turnId}`,
+                  userText: text,
+                  replyText: partialSpoken,
+                  wasInterrupted: true,
+                  spokenPrefix: partialSpoken,
+                });
+              }
+              pendingLiveUserTurnRef.current = '';
               addDebugLog(
                 'LocalLLM:Cancelled',
                 `[Turn #${turnId}] Generation cancelled before producing reply text (stopReason=${genRes.stopReason || 'cancelled'})`,
               );
             } else {
+              pendingLiveUserTurnRef.current = '';
               const emptyErr = `[Turn #${turnId}] LLM returned empty replyText without cancellation (stopReason=${genRes.stopReason || 'unknown'})`;
               setLocalVoiceStatus('error');
               setIsThinking(false);
@@ -3742,6 +4008,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
               toast.error(emptyErr);
             }
           } catch (genErr: any) {
+            pendingLiveUserTurnRef.current = '';
             const rawErrMsg = genErr?.message || String(genErr) || 'Exception in generateLocalReply';
             const cleanErrMsg = rawErrMsg.replace(/^\[LocalLLM:Stall\]\s*/i, '');
             setLocalVoiceStatus('error');
@@ -3770,7 +4037,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           personaId: selectedPersona as PersonaId,
           contentMode,
           customDirectives,
-          injectMemory: localCfg.injectMemory ?? true,
+          injectMemory: unifiedLocalCfg.injectMemory ?? true,
         });
         const formattedPrefix = formatLocalSystemPrefix(
           compactSys.systemPrompt,
@@ -3793,12 +4060,13 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         }
 
         const startRes = await plugin.startLocalSession({
-          silenceTimeoutMs: localCfg.silenceTimeoutMs,
-          minUtteranceMs: localCfg.minUtteranceMs,
-          preRollMs: localCfg.preRollMs,
-          bargeInSustainedMs: localCfg.bargeInSustainedMs,
-          bargeInThreshold: localCfg.bargeInThreshold,
-          bargeInSpeakerBoost: localCfg.bargeInSpeakerBoost,
+          silenceTimeoutMs: unifiedLocalCfg.silenceTimeoutMs,
+          minUtteranceMs: unifiedLocalCfg.minUtteranceMs,
+          preRollMs: unifiedLocalCfg.preRollMs,
+          bargeInSustainedMs: unifiedLocalCfg.bargeInSustainedMs,
+          bargeInThreshold: unifiedLocalCfg.bargeInThreshold,
+          bargeInSpeakerBoost: 0,
+          bargeInMode: unifiedLocalCfg.bargeInMode,
           ttsEngine: actualTtsEngine,
           chatTemplate: llmSpec.chatTemplate || 'llama3',
           systemPrompt: compactSys.systemPrompt,
@@ -3816,6 +4084,11 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
           return;
         }
 
+        if (typeof startRes.hasHeadset === 'boolean') {
+          hasHeadsetRef.current = startRes.hasHeadset;
+          stateMachine.setHasHeadset(startRes.hasHeadset);
+        }
+
         const sessionTtsEngine: LocalTtsEngineId = startRes.activeTtsEngine || actualTtsEngine;
         stateMachine.startListening();
         setLocalVoiceStatus('listening');
@@ -3825,7 +4098,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
         setConnectionError(null);
         addDebugLog(
           'LocalVoice:SessionActive',
-          `Local (on-phone) session active: LLM=${llmSpec.filename}, Whisper=${whisperSpec.filename}, TTS=${sessionTtsEngine}, threads=${startRes.inferenceThreads ?? loadRes.inferenceThreads ?? 6}`,
+          `Local (on-phone) session active: LLM=${llmSpec.filename}, Whisper=${whisperSpec.filename}, TTS=${sessionTtsEngine}, threads=${startRes.inferenceThreads ?? loadRes.inferenceThreads ?? 6}, bargeInMode=${unifiedLocalCfg.bargeInMode}, headset=${hasHeadsetRef.current}`,
         );
         toast.success('Local (on-phone) Voice active — 100% offline!');
         return;
@@ -5030,13 +5303,16 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
       sustainedMs,
       timeSinceTurnStartMs,
       mode: audioOutputModeRef.current,
+      bargeInMode: settings.live.local.bargeInMode || 'headphones_only',
+      hasHeadset: hasHeadsetRef.current,
+      timeSincePlaybackEndMs: lastPlaybackEndedAtRef.current > 0 ? now - lastPlaybackEndedAtRef.current : -1,
     });
 
     // Requirement: [Diag] BargeIn lines MUST be logged on every evaluation during model playback
     if (isPlaying) {
       addDebugLog(
         'Diag',
-        `[Diag] BargeIn: micRMS=${rms.toFixed(4)}, playbackRMS=${playbackRms.toFixed(4)}, sustainedMs=${sustainedMs}ms, decision=${bargeInResult.decision} (${bargeInResult.reason}), reqRMS=${bargeInResult.requiredRms.toFixed(4)}, mode=${audioOutputModeRef.current}`
+        `[Diag] BargeIn: micRMS=${rms.toFixed(4)}, playbackRMS=${playbackRms.toFixed(4)}, sustainedMs=${sustainedMs}ms, decision=${bargeInResult.decision} (${bargeInResult.reason}), reqRMS=${bargeInResult.requiredRms.toFixed(4)}, mode=${audioOutputModeRef.current}, bargeInMode=${settings.live.local.bargeInMode || 'headphones_only'}`
       );
     }
 
@@ -5397,6 +5673,7 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
   };
 
   const stopPlayback = () => {
+    lastPlaybackEndedAtRef.current = Date.now();
     modelTurnAudioStartTimeRef.current = 0;
     if (Capacitor.isNativePlatform()) {
       TextToSpeech.stop().catch(() => {});
@@ -5626,6 +5903,26 @@ export default function LiveVoice({ autoStartTrigger, onOpenSettings }: LiveVoic
               Change in Settings
             </span>
           </button>
+
+          {(() => {
+            const voiceLabelInfo = getEffectiveLiveVoiceLabel({
+              liveProvider,
+              ttsProvider: getSelectedVoiceProvider(),
+              requestedVoice: selectedVoice,
+              accent: liveAccent,
+              tone: liveTone,
+            });
+            return (
+              <div
+                data-testid="live-effective-voice-label"
+                className="text-[10.5px] text-[#C8CDD3]/75 font-mono max-w-[340px] truncate px-2"
+                title={voiceLabelInfo.note || voiceLabelInfo.label}
+              >
+                Voice: {voiceLabelInfo.label}
+                {voiceLabelInfo.note ? ` · ${voiceLabelInfo.note}` : ''}
+              </div>
+            );
+          })()}
         </div>
 
         {/* Interactive Mic Orb — Always centered and never pushed off-screen */}

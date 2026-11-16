@@ -361,15 +361,17 @@ export function parseOpenRouterErrorResponse(
 
 /**
  * Builds a compact memory block for Cloud (OpenRouter) Live prompts:
- * at most 3 memory summaries and at most 500 chars total.
+ * at most 3 memory summaries and at most 500 chars total, scoped per companion identity.
  */
 export function buildCompactOpenRouterMemoryBlock(
   maxSummaries = OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES,
   maxChars = OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS,
-): { block: string; count: number; chars: number } {
-  const all = getConversationSummaries();
+  identity?: CompanionIdentity,
+): { block: string; count: number; availableCount: number; chars: number } {
+  const all = identity ? getConversationSummaries(identity) : getConversationSummaries();
+  const availableCount = all ? all.length : 0;
   if (!all || all.length === 0 || maxSummaries <= 0 || maxChars <= 0) {
-    return { block: '', count: 0, chars: 0 };
+    return { block: '', count: 0, availableCount, chars: 0 };
   }
   const recent = all.slice(-maxSummaries);
   const lines: string[] = [];
@@ -391,12 +393,13 @@ export function buildCompactOpenRouterMemoryBlock(
   }
 
   if (lines.length === 0) {
-    return { block: '', count: 0, chars: 0 };
+    return { block: '', count: 0, availableCount, chars: 0 };
   }
   const joined = lines.join('\n').slice(0, maxChars);
   return {
-    block: `[Recent Memory Summaries (${lines.length}, <=${maxChars} chars)]:\n${joined}`,
+    block: `[Recent Memory Summaries (${lines.length}/${availableCount}, <=${maxChars} chars)]:\n${joined}`,
     count: lines.length,
+    availableCount,
     chars: joined.length,
   };
 }
@@ -475,7 +478,7 @@ export function buildOpenRouterSystemPrompt(params: BuildOpenRouterPromptParams)
 
   const honestySection = [
     `[HONESTY & GROUNDING RULE]:`,
-    `- Strict Epistemic Honesty: You only know what is in the injected summaries and current chat, must not claim to remember everything, and must not claim abilities you lack (for example a wake word).`,
+    `- Strict Epistemic Honesty: You only know what is in the injected summaries and current chat—not full past conversations; say so plainly if asked. Do not claim abilities you lack (for example a wake word).`,
     `- Grounded Companion: Never fabricate fake past conversations, unverified external facts, or physical sensory experiences you do not have, while engaging wholeheartedly and imaginatively with the user's ideas, stories, and hypotheticals.`,
   ].join('\n');
 
@@ -511,6 +514,7 @@ export function buildOpenRouterSystemPrompt(params: BuildOpenRouterPromptParams)
     const compactMem = buildCompactOpenRouterMemoryBlock(
       OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES,
       OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS,
+      identity,
     );
     memorySection = compactMem.block;
   }
@@ -637,20 +641,29 @@ export async function streamOpenRouterLiveTurn(
     params.onSentence?.(s, idx);
   };
 
+  const resolvedIdentity: CompanionIdentity = params.identity || 'sierra';
   const compactMem =
     params.injectMemory !== false
       ? buildCompactOpenRouterMemoryBlock(
           OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES,
           OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS,
+          resolvedIdentity,
         )
-      : { block: '', count: 0, chars: 0 };
+      : { block: '', count: 0, availableCount: 0, chars: 0 };
+
+  if (params.injectMemory !== false) {
+    addDebugLog(
+      'Memory',
+      `[Memory] Injected ${compactMem.count}/${compactMem.availableCount} summaries (${compactMem.chars} chars) for ${resolvedIdentity}`,
+    );
+  }
 
   const resolvedSystemPrompt =
     params.systemPrompt ||
     buildOpenRouterSystemPrompt({
       personaId: params.personaId || 'classy',
       contentMode: effectiveContentMode,
-      companionIdentity: params.identity || 'sierra',
+      companionIdentity: resolvedIdentity,
       customDirectives: params.customDirectives,
       languageCode: params.languageCode || 'en-US',
       accent: params.accent,
@@ -698,7 +711,7 @@ export async function streamOpenRouterLiveTurn(
 
   addDebugLog(
     'OpenRouterLive:PromptBudget',
-    `[Turn #${turnId}] model=${activeModel}, promptTokens=${promptTokens}, historyMsgs=${recentHistory.length}/${OPENROUTER_CLOUD_LIVE_MAX_HISTORY_MESSAGES}, memorySummaries=${compactMem.count}/${OPENROUTER_CLOUD_LIVE_MAX_SUMMARIES}, memoryChars=${compactMem.chars}/${OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS}`,
+    `[Turn #${turnId}] model=${activeModel}, promptTokens=${promptTokens}, historyMsgs=${recentHistory.length}/${OPENROUTER_CLOUD_LIVE_MAX_HISTORY_MESSAGES}, memorySummaries=${compactMem.count}/${compactMem.availableCount}, memoryChars=${compactMem.chars}/${OPENROUTER_CLOUD_LIVE_MAX_MEMORY_CHARS}`,
   );
 
   const turnStartMs = Date.now();

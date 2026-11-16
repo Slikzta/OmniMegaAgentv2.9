@@ -1,9 +1,12 @@
 import { ChatMessage } from '../types';
 import {
+  getAllConversationSummaries,
   getConversationSummaries,
   summarizeAndSaveConversation,
+  getActiveIdentity,
   STORAGE_KEY_CONVERSATION_SUMMARIES,
   MAX_CONVERSATION_SUMMARIES,
+  MAX_SUMMARY_TEXT_CHARS,
   ConversationSummary,
   isValidThinkingLevel,
   setGeminiThinkingLevel,
@@ -164,7 +167,9 @@ export function saveStoredMessages(sessionId: string, messages: ChatMessage[]) {
         sessionId,
         messages.map((m) => ({ role: m.role, content: m.content })),
         sessionTitle,
-        'chat'
+        'chat',
+        undefined,
+        { identity: getActiveIdentity() },
       );
     }
 
@@ -284,7 +289,7 @@ export interface LocalBackupPayload {
  * Exports all local on-device conversation summaries, chat history, voice configs, and non-secret preferences as a JSON string.
  */
 export function exportLocalBackupData(): string {
-  const summaries = getConversationSummaries();
+  const summaries = getAllConversationSummaries();
   const sessions = getStoredChatSessions();
   const messagesBySession: Record<string, ChatMessage[]> = {};
   for (const s of sessions) {
@@ -401,15 +406,16 @@ export function importLocalBackupData(jsonText: string): { summariesCount: numbe
         .filter((item: any) => item && typeof item.id === 'string' && typeof item.summary === 'string' && item.summary.trim().length > 0)
         .map((item: any) => ({
           id: String(item.id),
+          seqId: typeof item.seqId === 'number' ? item.seqId : undefined,
+          identity: item.identity === 'tyler' ? 'tyler' : 'sierra',
           source: item.source === 'live' ? 'live' : 'chat',
           title: item.title ? String(item.title) : undefined,
-          summary: String(item.summary).slice(0, 300),
+          summary: String(item.summary).slice(0, MAX_SUMMARY_TEXT_CHARS),
           updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : Date.now(),
-        }))
-        .slice(-MAX_CONVERSATION_SUMMARIES);
+        }));
 
       localStorage.setItem(STORAGE_KEY_CONVERSATION_SUMMARIES, JSON.stringify(validSummaries));
-      summariesCount = validSummaries.length;
+      summariesCount = getConversationSummaries().length || validSummaries.length;
     }
 
     if (Array.isArray(parsed.sessions) && parsed.sessions.length > 0) {
